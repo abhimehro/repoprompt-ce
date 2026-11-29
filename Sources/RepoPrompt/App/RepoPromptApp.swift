@@ -173,6 +173,12 @@ struct RepoPromptSwiftUIApp: App {
             UpdateMenu(sparkleManager: appDelegate.sparkleManager)
             CommandCenterCommands()
 
+            CommandGroup(before: .windowList) {
+                Button("MCP Connections…") {
+                    MCPBackgroundModeCoordinator.shared.showConnectionsDashboard()
+                }
+            }
+
             // Replace SwiftUI's automatic Cmd-N; otherwise it keeps reserving the key after a remap.
             MainWindowCommands(title: shortcutDisplay.title("New Workspace Window", for: .newWorkspaceWindow))
 
@@ -248,6 +254,7 @@ public enum RepoPromptApplication {
 
     public static func main() {
         if let code = ClaudeCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
+        if let code = AntigravityCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
         // Before defaults migration, provider launch snapshots, property wrappers,
         // or any settings/session singleton can observe or normalize this profile.
         let bootstrapSpan = StartupPhaseLog.begin(.bootstrap)

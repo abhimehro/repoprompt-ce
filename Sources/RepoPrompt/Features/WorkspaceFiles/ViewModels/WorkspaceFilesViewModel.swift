@@ -121,8 +121,12 @@ struct FileHierarchyIndex {
     }
 
     mutating func insertFolder(_ folder: FolderViewModel, rootKey: String? = nil) {
-        let path = folder.standardizedFullPath
         let ownerRootKey = rootKey.map(StandardizedPath.absolute) ?? StandardizedPath.absolute(folder.rootPath)
+        insertFolder(folder, standardizedOwnerRootKey: ownerRootKey)
+    }
+
+    mutating func insertFolder(_ folder: FolderViewModel, standardizedOwnerRootKey ownerRootKey: String) {
+        let path = folder.standardizedFullPath
         if let existing = foldersByFullPath.updateValue(folder, forKey: path) {
             if foldersByID[existing.id] === existing {
                 foldersByID.removeValue(forKey: existing.id)
@@ -162,8 +166,12 @@ struct FileHierarchyIndex {
     }
 
     mutating func insertFile(_ file: FileViewModel, rootKey: String? = nil) {
-        let path = file.standardizedFullPath
         let ownerRootKey = rootKey.map(StandardizedPath.absolute) ?? file.standardizedRootFolderPath
+        insertFile(file, standardizedOwnerRootKey: ownerRootKey)
+    }
+
+    mutating func insertFile(_ file: FileViewModel, standardizedOwnerRootKey ownerRootKey: String) {
+        let path = file.standardizedFullPath
         if let existing = filesByFullPath.updateValue(file, forKey: path) {
             if filesByID[existing.id] === existing {
                 filesByID.removeValue(forKey: existing.id)
@@ -1332,11 +1340,13 @@ class WorkspaceFilesViewModel: ObservableObject {
     private let automaticCodemapSelectionWaiter: WorkspaceCodemapAutomaticSelectionWaiter
     private let automaticCodemapReadinessRetryDelay: Duration
     private let defaultApplicationOpener: DefaultApplicationOpener
+    private let settingsStore: GlobalSettingsStore
     let restorePerfRecorder: any WorkspaceRestorePerfRecording
 
     init(
         alwaysReadableHomeDirectoryURL: URL? = nil,
         workspaceFileContextStore: WorkspaceFileContextStore,
+        settingsStore: GlobalSettingsStore = .shared,
         automaticCodemapSelectionRequestPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy = .default,
         automaticCodemapReadinessRetryPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy = .init(
             maximumReadinessRounds: 16,
@@ -1350,6 +1360,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
     ) {
         self.restorePerfRecorder = restorePerfRecorder
+        self.settingsStore = settingsStore
         self.alwaysReadableHomeDirectoryURL = (alwaysReadableHomeDirectoryURL ?? FileManager.default.homeDirectoryForCurrentUser).standardizedFileURL
         self.workspaceFileContextStore = workspaceFileContextStore
         self.automaticCodemapSelectionRequestPolicy = automaticCodemapSelectionRequestPolicy
@@ -3001,6 +3012,32 @@ class WorkspaceFilesViewModel: ObservableObject {
         )
     }
 
+    @MainActor
+    func ownsActiveVisibleRootShell(rootID: UUID) -> Bool {
+        workspaceFileContextRootsByRootKey.values.contains { $0.id == rootID }
+            || preloadedWorkspaceFileContextRootsByRootKey.values.contains { $0.id == rootID }
+    }
+
+    @MainActor
+    func detachRootPresentationsIfUnowned(ids rootIDs: [UUID]) async {
+        let unownedIDs = rootIDs.filter { !ownsActiveVisibleRootShell(rootID: $0) }
+        guard !unownedIDs.isEmpty else { return }
+        await workspaceFileContextStore.detachRootPresentations(ids: unownedIDs)
+    }
+
+    @MainActor
+    func settleRootPresentation(
+        _ presentation: WorkspaceFileContextStore.RootPresentationHandoff,
+        attached: Bool,
+        mayDetach: Bool = true
+    ) async {
+        await workspaceFileContextStore.settleRootPresentation(
+            presentation,
+            attached: attached,
+            detachIfUnowned: mayDetach && !ownsActiveVisibleRootShell(rootID: presentation.root.id)
+        )
+    }
+
     /// Detaches only the root shell/projection state. Store unloading is optional so later workspace
     /// switch code can separate UI shell lifecycle from catalog ownership.
     @MainActor
@@ -3134,7 +3171,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         let loadTask = Task {
             let rootPath = url.path
             let stdRootPath = (rootPath as NSString).standardizingPath
-            var loadedWorkspaceRootRecord: WorkspaceRootRecord?
+            var pendingPresentation: WorkspaceFileContextStore.RootPresentationHandoff?
             var appendedRootFolder: FolderViewModel?
             var attachedRootFolder: FolderViewModel?
             do {
@@ -3146,7 +3183,7 @@ class WorkspaceFilesViewModel: ObservableObject {
                 #if DEBUG
                     let storeLoadStartMS = restorePerfRecorder.timestampMSIfEnabled()
                 #endif
-                let workspaceRootRecord = try await workspaceFileContextStore.loadRoot(
+                let presentation = try await workspaceFileContextStore.loadRootForPresentation(
                     path: rootPath,
                     isSystemRoot: rootKind == .supplementalSystem,
                     kind: workspaceRootKind(for: rootKind, url: url),
@@ -3154,8 +3191,10 @@ class WorkspaceFilesViewModel: ObservableObject {
                     respectCursorignore: self.respectCursorignore,
                     skipSymlinks: self.skipSymlinks,
                     enableHierarchicalIgnores: self.enableHierarchicalIgnores,
-                    cancelUnderlyingLoadOnCallerCancellation: true
+                    cancellationOwnerID: loadTaskID
                 )
+                pendingPresentation = presentation
+                let workspaceRootRecord = presentation.root
                 #if DEBUG
                     restorePerfRecorder.event(
                         "folderLoad.storeLoad",
@@ -3170,7 +3209,6 @@ class WorkspaceFilesViewModel: ObservableObject {
                         ]
                     )
                 #endif
-                loadedWorkspaceRootRecord = workspaceRootRecord
                 try validateRootLoadToken(loadToken)
 
                 #if DEBUG
@@ -3228,6 +3266,7 @@ class WorkspaceFilesViewModel: ObservableObject {
                 isLoading = false
                 folderBeingAdded = nil
                 folderDidFinishLoadingPublisher.send(rootFolderVM)
+                await settleRootPresentation(presentation, attached: true)
                 #if DEBUG
                     restorePerfRecorder.event(
                         "folderLoad.total",
@@ -3242,8 +3281,8 @@ class WorkspaceFilesViewModel: ObservableObject {
                 #endif
             } catch {
                 let tokenIsCurrent = isRootLoadTokenCurrent(loadToken)
-                let loadedRootIsCurrent = loadedWorkspaceRootRecord.map {
-                    workspaceFileContextRootsByRootKey[rootKey]?.id == $0.id
+                let loadedRootIsCurrent = pendingPresentation.map {
+                    workspaceFileContextRootsByRootKey[rootKey]?.id == $0.root.id
                 } ?? false
                 let shouldRetainLoadedRoot = error is FileSystemWatcherActivationError
                     && tokenIsCurrent
@@ -3270,6 +3309,9 @@ class WorkspaceFilesViewModel: ObservableObject {
                     #endif
                     print("Loaded folder without active watcher: \(error)")
                     self.error = .failedToLoadFolder(error)
+                    if let pendingPresentation {
+                        await settleRootPresentation(pendingPresentation, attached: true)
+                    }
                     throw error
                 }
 
@@ -3280,27 +3322,46 @@ class WorkspaceFilesViewModel: ObservableObject {
                 } else {
                     currentRootGeneration != nil
                 }
-                let canCleanSharedRootState = tokenIsCurrent || !hasNewerRootLoadForKey
+                let hasNewerShellInNewerLifecycle = !lifecycleIsCurrent
+                    && workspaceFileContextRootsByRootKey[rootKey] != nil
+                let canCleanSharedRootState = tokenIsCurrent
+                    || (!hasNewerRootLoadForKey && !hasNewerShellInNewerLifecycle)
                 let loadOwnsRootShell = appendedRootFolder != nil || !hadRootShellBeforeLoad
                 if canCleanSharedRootState {
-                    await workspaceFileContextStore.cancelRootLoad(path: rootPath)
+                    await workspaceFileContextStore.cancelRootLoad(path: rootPath, ownerID: loadTaskID)
                 }
-                if let loadedWorkspaceRootRecord {
+                let lifecycleStillMatchesAfterCancel = rootLoadLifecycleGeneration == loadToken.lifecycleGeneration
+                if let pendingPresentation {
+                    let rootID = pendingPresentation.root.id
                     if canCleanSharedRootState, loadOwnsRootShell {
-                        if workspaceFileContextRootsByRootKey[rootKey]?.id == loadedWorkspaceRootRecord.id {
+                        if lifecycleStillMatchesAfterCancel,
+                           workspaceFileContextRootsByRootKey[rootKey]?.id == rootID
+                        {
                             workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
+                            rootShellPersistenceKeysByRootKey.removeValue(forKey: rootKey)
                         }
-                        if preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id == loadedWorkspaceRootRecord.id {
+                        if lifecycleStillMatchesAfterCancel,
+                           preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id == rootID
+                        {
                             preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
                         }
-                        rootShellPersistenceKeysByRootKey.removeValue(forKey: rootKey)
-                        await workspaceFileContextStore.unloadRoot(id: loadedWorkspaceRootRecord.id)
                     }
-                } else if canCleanSharedRootState, loadOwnsRootShell, let workspaceRoot = workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey) {
+                    await settleRootPresentation(
+                        pendingPresentation,
+                        attached: false,
+                        mayDetach: canCleanSharedRootState && loadOwnsRootShell
+                    )
+                } else if canCleanSharedRootState,
+                          loadOwnsRootShell,
+                          lifecycleStillMatchesAfterCancel,
+                          let workspaceRoot = workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
+                {
                     rootShellPersistenceKeysByRootKey.removeValue(forKey: rootKey)
-                    await workspaceFileContextStore.unloadRoot(id: workspaceRoot.id)
+                    await detachRootPresentationsIfUnowned(ids: [workspaceRoot.id])
                 }
-                if canCleanSharedRootState {
+                let canCleanShellState = canCleanSharedRootState
+                    && (lifecycleStillMatchesAfterCancel || workspaceFileContextRootsByRootKey[rootKey] == nil)
+                if canCleanShellState {
                     await workspaceFileContextStore.unregisterDeferredReplayRootGeneration(forRootKey: rootKey)
                     self.currentSlicesByRoot.removeValue(forKey: stdRootPath)
                     self.requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
@@ -3310,11 +3371,11 @@ class WorkspaceFilesViewModel: ObservableObject {
                     removePartiallyLoadedRoot(
                         appendedRootFolder,
                         notifyWorkspaceManager: false,
-                        cleanupSharedRootState: canCleanSharedRootState
+                        cleanupSharedRootState: canCleanShellState
                     )
                 } else if let attachedRootFolder, !loadOwnsRootShell {
                     resetRootShellToUnmaterializedProjection(attachedRootFolder)
-                } else if canCleanSharedRootState {
+                } else if canCleanShellState {
                     removeFolderBeingAdded()
                 }
 
@@ -3357,7 +3418,7 @@ class WorkspaceFilesViewModel: ObservableObject {
                 if self.currentFolderLoadingTaskID == loadTaskID {
                     self.currentFolderLoadingTask?.cancel()
                 }
-                await self.workspaceFileContextStore.cancelRootLoad(path: loadRootPath)
+                await self.workspaceFileContextStore.cancelRootLoad(path: loadRootPath, ownerID: loadTaskID)
             }
         }
     }
@@ -3771,10 +3832,13 @@ class WorkspaceFilesViewModel: ObservableObject {
         )
         #if DEBUG
             let cleanupFolderRemovalDurationMS = debugPerfElapsedMS(since: folderRemovalStartMS)
-
-            var stats = ReindexTraversalStats()
             let traversalStartMS = debugPerfTimestampMS()
-            reindexFolderRecursively(rootFolder, into: &fileHierarchyIndex, rootKey: rootKey, stats: &stats)
+        #endif
+        // Compute the owner key the insertion overload used to derive for each node.
+        let standardizedOwnerRootKey = StandardizedPath.absolute(rootKey)
+        #if DEBUG
+            var stats = ReindexTraversalStats()
+            reindexFolderRecursively(rootFolder, into: &fileHierarchyIndex, standardizedOwnerRootKey: standardizedOwnerRootKey, stats: &stats)
             let reindexTraversalDurationMS = debugPerfElapsedMS(since: traversalStartMS)
 
             let totalDurationMS = debugPerfElapsedMS(since: totalStartMS)
@@ -3801,7 +3865,7 @@ class WorkspaceFilesViewModel: ObservableObject {
                 totalDurationMS: totalDurationMS
             )
         #else
-            reindexFolderRecursively(rootFolder, into: &fileHierarchyIndex, rootKey: rootKey)
+            reindexFolderRecursively(rootFolder, into: &fileHierarchyIndex, standardizedOwnerRootKey: standardizedOwnerRootKey)
         #endif
     }
 
@@ -3816,14 +3880,14 @@ class WorkspaceFilesViewModel: ObservableObject {
         private func reindexFolderRecursively(
             _ folder: FolderViewModel,
             into index: inout FileHierarchyIndex,
-            rootKey: String,
+            standardizedOwnerRootKey: String,
             stats: inout ReindexTraversalStats
         ) {
             var visitedFolderIDs = Set<UUID>()
             reindexFolderRecursively(
                 folder,
                 into: &index,
-                rootKey: rootKey,
+                standardizedOwnerRootKey: standardizedOwnerRootKey,
                 visitedFolderIDs: &visitedFolderIDs,
                 stats: &stats
             )
@@ -3833,13 +3897,13 @@ class WorkspaceFilesViewModel: ObservableObject {
         private func reindexFolderRecursively(
             _ folder: FolderViewModel,
             into index: inout FileHierarchyIndex,
-            rootKey: String,
+            standardizedOwnerRootKey: String,
             visitedFolderIDs: inout Set<UUID>,
             stats: inout ReindexTraversalStats
         ) {
             guard visitedFolderIDs.insert(folder.id).inserted else { return }
             stats.visitedFolderCount += 1
-            index.insertFolder(folder, rootKey: rootKey)
+            index.insertFolder(folder, standardizedOwnerRootKey: standardizedOwnerRootKey)
 
             for child in folder.children {
                 switch child {
@@ -3847,13 +3911,13 @@ class WorkspaceFilesViewModel: ObservableObject {
                     reindexFolderRecursively(
                         subFolder,
                         into: &index,
-                        rootKey: rootKey,
+                        standardizedOwnerRootKey: standardizedOwnerRootKey,
                         visitedFolderIDs: &visitedFolderIDs,
                         stats: &stats
                     )
                 case let .file(fileVM):
                     stats.visitedFileCount += 1
-                    index.insertFile(fileVM, rootKey: rootKey)
+                    index.insertFile(fileVM, standardizedOwnerRootKey: standardizedOwnerRootKey)
                 }
             }
         }
@@ -3862,13 +3926,13 @@ class WorkspaceFilesViewModel: ObservableObject {
         private func reindexFolderRecursively(
             _ folder: FolderViewModel,
             into index: inout FileHierarchyIndex,
-            rootKey: String
+            standardizedOwnerRootKey: String
         ) {
             var visitedFolderIDs = Set<UUID>()
             reindexFolderRecursively(
                 folder,
                 into: &index,
-                rootKey: rootKey,
+                standardizedOwnerRootKey: standardizedOwnerRootKey,
                 visitedFolderIDs: &visitedFolderIDs
             )
         }
@@ -3877,11 +3941,11 @@ class WorkspaceFilesViewModel: ObservableObject {
         private func reindexFolderRecursively(
             _ folder: FolderViewModel,
             into index: inout FileHierarchyIndex,
-            rootKey: String,
+            standardizedOwnerRootKey: String,
             visitedFolderIDs: inout Set<UUID>
         ) {
             guard visitedFolderIDs.insert(folder.id).inserted else { return }
-            index.insertFolder(folder, rootKey: rootKey)
+            index.insertFolder(folder, standardizedOwnerRootKey: standardizedOwnerRootKey)
 
             for child in folder.children {
                 switch child {
@@ -3889,11 +3953,11 @@ class WorkspaceFilesViewModel: ObservableObject {
                     reindexFolderRecursively(
                         subFolder,
                         into: &index,
-                        rootKey: rootKey,
+                        standardizedOwnerRootKey: standardizedOwnerRootKey,
                         visitedFolderIDs: &visitedFolderIDs
                     )
                 case let .file(fileVM):
-                    index.insertFile(fileVM, rootKey: rootKey)
+                    index.insertFile(fileVM, standardizedOwnerRootKey: standardizedOwnerRootKey)
                 }
             }
         }
@@ -6565,11 +6629,15 @@ class WorkspaceFilesViewModel: ObservableObject {
     func unloadAllRootFolders() async {
         let signpost = WorkspaceExitPerf.begin("unloadAllRootFolders")
         defer { WorkspaceExitPerf.end("unloadAllRootFolders", signpost) }
-        await unloadAllRootFoldersFast()
+        await unloadAllRootFoldersFast(preservingRetainedLifetimes: false)
+    }
+
+    func detachAllRootFolderPresentations() async {
+        await unloadAllRootFoldersFast(preservingRetainedLifetimes: true)
     }
 
     @MainActor
-    private func unloadAllRootFoldersFast() async {
+    private func unloadAllRootFoldersFast(preservingRetainedLifetimes: Bool) async {
         invalidateAllRootLoadTokens()
         currentFolderLoadingTask?.cancel()
         currentFolderLoadingTask = nil
@@ -6630,7 +6698,11 @@ class WorkspaceFilesViewModel: ObservableObject {
         await clearPathResolutionCaches()
         await Task.yield()
 
-        await workspaceFileContextStore.unloadRoots(ids: storeRootsToUnload.map(\.id))
+        if preservingRetainedLifetimes {
+            await workspaceFileContextStore.detachRootPresentations(ids: storeRootsToUnload.map(\.id))
+        } else {
+            await workspaceFileContextStore.unloadRoots(ids: storeRootsToUnload.map(\.id))
+        }
 
         // Identity-pinned teardowns own their Store unloads; join them before the final reset.
         while let teardown = rootTeardownsByRootKey.values.first {
@@ -10750,11 +10822,7 @@ extension WorkspaceFilesViewModel {
 
     /// Lexical load identity for configured workspace roots; not filesystem or symlink identity.
     func workspaceRootIdentity(for input: String) -> String? {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("\0"),
-              !trimmed.lowercased().hasPrefix("file://") else { return nil }
-        let normalized = normalizeUserInputPath(input)
-        return URL(fileURLWithPath: normalized, isDirectory: true).standardizedFileURL.path
+        StandardizedPath.canonicalWorkspaceRootPath(input)
     }
 
     func canonicalURL(for path: String, assumingDirectory: Bool = false) -> URL {
@@ -13451,7 +13519,7 @@ extension WorkspaceFilesViewModel {
 
     @MainActor
     private func syncFileSystemPreferencesFromGlobalSettings() {
-        let settings = GlobalSettingsStore.shared.fileSystemSettingsSnapshot()
+        let settings = settingsStore.fileSystemSettingsSnapshot()
         respectRepoIgnore = settings.respectRepoIgnore
         respectCursorignore = settings.respectCursorignore
         enableHierarchicalIgnores = settings.enableHierarchicalIgnores

@@ -24,6 +24,13 @@ extension AgentSessionLinkExecutionRuntime {
             currentReferences: Set(snapshot.autoWakeLanes.map(\.reference))
         )
 
+        // A held conversation cannot reserve even a parked attempt. Retraction uses the
+        // existing tombstone rules; the canonical queue remains owned by the reducer.
+        if session.claudeContextBlocksAutoWake {
+            cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
+            return
+        }
+
         if let attempt = session.oversight.pendingAutoWake,
            attempt.isPeriodic,
            attempt.observerEndpoint == endpoint
@@ -321,7 +328,11 @@ extension AgentSessionLinkExecutionRuntime {
 
             agentSelfCompactSettleStaleParkedNote(session)
             if attempt.isPeriodic {
-                await agentSessionLinkRunPeriodicAttempt(attempt, session: session)
+                switch await agentSessionLinkPrepareClaudeWake(attempt, session: session) {
+                case .unchanged: await agentSessionLinkRunPeriodicAttempt(attempt, session: session)
+                case .recheckAfterCompaction: continue
+                case .withholdWake: cancelWakeAfterClaudeMaintenance(wakeID: wakeID, endpoint: endpoint, session: session)
+                }
                 return
             }
             guard let route = agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) else {
@@ -366,6 +377,15 @@ extension AgentSessionLinkExecutionRuntime {
             ) else {
                 cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
                 return
+            }
+            if route == .idleFollowUp, let current = session.oversight.pendingAutoWake {
+                switch await agentSessionLinkPrepareClaudeWake(current, session: session) {
+                case .unchanged: break
+                case .recheckAfterCompaction: continue
+                case .withholdWake:
+                    cancelWakeAfterClaudeMaintenance(wakeID: wakeID, endpoint: endpoint, session: session)
+                    return
+                }
             }
             // Reserve the exact rendered lane batch before provider preparation. Budget omission,
             // receipt competition, revocation, and membership drift therefore remain definite
@@ -457,6 +477,17 @@ extension AgentSessionLinkExecutionRuntime {
                 endpoint: endpoint
             )
             return
+        }
+    }
+
+    private func cancelWakeAfterClaudeMaintenance(
+        wakeID: UUID, endpoint: DomainAgentSessionLinkEndpointIdentity, session: TabSession
+    ) {
+        guard agentSessionLinkAutoWakeSession(for: endpoint) === session,
+              session.oversight.pendingAutoWake?.wakeID == wakeID else { return }
+        cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
+        if session.oversight.periodicIdleWakeEnabled {
+            agentSessionLinkReconcilePeriodicWake(for: endpoint)
         }
     }
 
@@ -1083,6 +1114,7 @@ extension AgentSessionLinkExecutionRuntime {
             displayAttribution: claim.passive?.displayAttribution
         )
         guard marker.id == wakeID, session.appendAcceptedHostMarker(marker) else { return }
+        AgentSessionLinkRuntimeBridge.shared.recordAcceptedWake(claim, at: acceptedAt)
         session.isDirty = true
         requestUIRefresh(tabID: endpoint.tabID)
         scheduleSave(for: endpoint.tabID)
@@ -1248,6 +1280,7 @@ extension AgentSessionLinkExecutionRuntime {
         session: TabSession,
         endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentMonitorWakeNowRefusal? {
+        if session.claudeContextBlocksAutoWake { return .claudeSizeFailure }
         guard let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint),
               snapshot.isDeliverable,
               snapshot.hasDeliverableContent
@@ -1447,7 +1480,7 @@ extension AgentSessionLinkExecutionRuntime {
         case let .set(durationSeconds):
             // The cap is a per-operation *remaining horizon*, never a lifetime cap: the deadline only
             // ever moves forward, so repeated operations may extend indefinitely while no single one
-            // of them leaves more than an hour on the clock.
+            // of them leaves more than 24 hours on the clock.
             let candidate = now.advanced(
                 by: .seconds(AgentSessionLinkAutoWakeSnooze.clampedDurationSeconds(durationSeconds))
             )
@@ -1744,6 +1777,7 @@ extension AgentSessionLinkExecutionRuntime {
 
     /// First refusing predicate, shared by routing and its bounded release-safe diagnostic.
     private func agentSessionLinkAutoWakeRouteRefusal(_ session: TabSession) -> AutoWakeRouteRefusal? {
+        guard !session.claudeContextBlocksAutoWake else { return .claudeSizeFailure }
         guard !session.bindingTransitionInProgress else { return .bindingTransitionInProgress }
         guard session.permitsBoundOperationAndSave else { return .hasLoadedPersistedState }
         guard !session.terminalCommitInProgress else { return .terminalCommitInProgress }
@@ -1908,7 +1942,7 @@ extension AgentSessionLinkExecutionRuntime {
                 return nil
             }
             if let suppressed,
-               admissionFingerprint(suppressed) == admissionFingerprint(fingerprint)
+               !addsAdmissionContent(fingerprint, after: suppressed)
             {
                 return nil
             }
@@ -1957,33 +1991,26 @@ extension AgentSessionLinkExecutionRuntime {
             hasConcreteAdmittingEntry || overflowAloneMayWake
         }
 
-        private var admittingAttentionOccurrenceSet:
-            Set<AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity>
-        {
-            Set(admittingAttentionOccurrences)
+        /// A receipt can shrink the queue without producing a new wake reason. Compare the
+        /// current occurrences against the failure, so settling edges cannot re-arm survivors.
+        private func addsRoutineContent(
+            _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+            after suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
+        ) -> Bool {
+            if fingerprint.queueEpoch != suppressed.queueEpoch || fingerprint.overflowProduced > suppressed.overflowProduced {
+                return true
+            }
+            guard !fingerprint.edges.isEmpty, fingerprint.edges != suppressed.edges else { return false }
+            let previousEdges = Set(suppressed.edges)
+            return fingerprint.edges.contains { !previousEdges.contains($0) }
         }
 
-        private func admissionFingerprint(
-            _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
-        ) -> AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint {
-            let admitted = admittingAttentionOccurrenceSet
-            return AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint(
-                queueEpoch: fingerprint.queueEpoch,
-                edges: fingerprint.edges,
-                attentionOccurrences: fingerprint.attentionOccurrences.filter(admitted.contains),
-                overflowProduced: fingerprint.overflowProduced
-            )
-        }
-
-        private func attentionFreeFingerprint(
-            _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
-        ) -> AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint {
-            AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint(
-                queueEpoch: fingerprint.queueEpoch,
-                edges: fingerprint.edges,
-                attentionOccurrences: [],
-                overflowProduced: fingerprint.overflowProduced
-            )
+        private func addsAdmissionContent(
+            _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+            after suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
+        ) -> Bool {
+            addsRoutineContent(fingerprint, after: suppressed)
+                || !unsuppressedAdmittingAttentionOccurrences(suppressed: suppressed).isEmpty
         }
 
         func unsuppressedAdmittingAttentionOccurrences(
@@ -2001,7 +2028,7 @@ extension AgentSessionLinkExecutionRuntime {
             suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
         ) -> Bool {
             guard hasOrdinaryAdmissionBasis, let suppressed else { return false }
-            return attentionFreeFingerprint(suppressed) == attentionFreeFingerprint(fingerprint)
+            return !addsRoutineContent(fingerprint, after: suppressed)
         }
 
         /// Whether the publication has a basis that is not the exact structural failure already
@@ -2020,7 +2047,7 @@ extension AgentSessionLinkExecutionRuntime {
             guard hasAdmissionBasis else { return false }
             if isManual { return true }
             guard let suppressed else { return true }
-            return admissionFingerprint(suppressed) != admissionFingerprint(fingerprint)
+            return addsAdmissionContent(fingerprint, after: suppressed)
         }
 
         /// Attention is required when no ordinary basis admits, or when attention is the only thing
@@ -2040,13 +2067,9 @@ extension AgentSessionLinkExecutionRuntime {
                     return newlyAdmitting
                 }
                 guard let suppressed else { return first }
-                // If the queue reverted to the exact projected failure, the old occurrence is not
-                // a replacement basis. Returning nil preserves the already-required successor so
-                // preparation fails closed. A distinct non-attention structural change retains the
-                // legacy fingerprint re-arm and may still use the rendered occurrence.
-                guard admissionFingerprint(suppressed) != admissionFingerprint(fingerprint) else {
-                    return nil
-                }
+                // A newly produced status or overflow may still re-arm this occurrence. A receipt
+                // settling existing content cannot replace the attempt's required successor.
+                guard addsRoutineContent(fingerprint, after: suppressed) else { return nil }
                 return first
             }
             guard ordinaryAdmissionBasisIsSuppressed(
@@ -2154,6 +2177,7 @@ extension AgentSessionLinkExecutionRuntime {
         _ attempt: AgentSessionLinkAutoWakeAttempt,
         session: TabSession
     ) -> Bool {
+        guard !session.claudeContextBlocksAutoWake else { return false }
         if attempt.isPeriodic {
             return agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint, requiresReadyCatalog: false)
         }

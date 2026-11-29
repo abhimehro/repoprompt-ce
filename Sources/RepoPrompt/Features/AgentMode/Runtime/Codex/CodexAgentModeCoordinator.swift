@@ -291,6 +291,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private var toolTrackingByTabID: [UUID: AgentToolTrackingController] = [:]
     private let windowID: Int
     private let routingOwner: MCPHostRouteResources?
+    private var originatingContextSource: MCPHostRouteResources.ProviderContextSource?
+
+    func installOriginatingContextSource(_ source: @escaping MCPHostRouteResources.ProviderContextSource) {
+        precondition(originatingContextSource == nil)
+        originatingContextSource = source
+    }
+
     private let runtimeWorkspacePathsProvider: (AgentTabSession) throws -> CodexRuntimeWorkspacePaths
     private let codexControllerFactory: CodexControllerFactory
     private let codexCapabilitiesForLaunch: (_ isMCPRelated: Bool) -> CodexCapabilitySettings
@@ -597,7 +604,12 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     private func resetCodexWatchdogState(_ session: AgentTabSession) {
+        clearCodexWatchdogOwnedStatus(for: session)
+        // Controller replacement can keep the same turn alive; its capacity notice stays shown
+        // once. The key names a unique turn, so carrying it across resets never hides a new turn.
+        let capacityNoticeTurnKey = session.codexWatchdogState.capacityNoticeTurnKey
         session.codexWatchdogState = .init()
+        session.codexWatchdogState.capacityNoticeTurnKey = capacityNoticeTurnKey
     }
 
     private func recordCodexWatchdogProgress(
@@ -610,6 +622,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         session.codexWatchdogState.lastAmbiguousProbeKind = nil
         session.codexWatchdogState.lastAmbiguousProbeFingerprint = nil
         session.codexWatchdogState.ambiguousActiveProbeCount = 0
+        session.codexWatchdogState.activeTurnGrace = nil
+        clearCodexWatchdogOwnedStatus(for: session)
         guard session.runState.isActive else {
             return
         }
@@ -620,6 +634,108 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             ?? session.codexLastEventAt
             ?? session.lastUserMessageAt
             ?? session.lastActivityAt
+    }
+
+    static let codexStillInProgressStatusText = "Still working — no updates from Codex for 5 min."
+    static let codexCapacityRetryNoticeText =
+        "Model at capacity. Codex is retrying automatically; this can take several minutes."
+
+    static func codexCapacityRetryStatusText(attempt: Int, maxAttempts: Int) -> String {
+        "Model at capacity. Codex retries automatically (\(attempt)/\(maxAttempts))."
+    }
+
+    /// How long an unchanged active turn may stay silent before reattach: a silent extension
+    /// or a provider capacity backoff. Twice the recovery threshold (600 s in production).
+    private var codexActiveTurnGraceInterval: TimeInterval {
+        codexStallWatchdogRecoveryThreshold * 2
+    }
+
+    /// Codex marks a provider capacity rejection in a retry notice's details
+    /// ("Selected model is at capacity. …") or, structurally, as `serverOverloaded`.
+    static func isCodexCapacityRetryNotification(
+        _ notification: CodexNativeSessionController.ErrorNotification
+    ) -> Bool {
+        if let details = notification.additionalDetails,
+           details.range(of: "selected model is at capacity", options: .caseInsensitive) != nil
+        {
+            return true
+        }
+        guard let info = notification.codexErrorInfo else { return false }
+        let normalized = info.lowercased().filter { $0 != "_" && $0 != "-" }
+        return normalized.contains("serveroverloaded")
+    }
+
+    /// Parses Codex's "Reconnecting... n/m" retry notice into its retry number and limit.
+    static func codexRetryAttempt(fromReconnectMessage message: String) -> (attempt: Int, maxAttempts: Int)? {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("reconnecting"),
+              let range = trimmed.range(of: #"(\d+)\s*/\s*(\d+)"#, options: .regularExpression)
+        else {
+            return nil
+        }
+        let parts = trimmed[range].split(separator: "/").map {
+            Int($0.trimmingCharacters(in: .whitespaces))
+        }
+        guard parts.count == 2,
+              let attempt = parts[0],
+              let maxAttempts = parts[1],
+              attempt >= 1,
+              attempt <= maxAttempts
+        else {
+            return nil
+        }
+        return (attempt, maxAttempts)
+    }
+
+    private func setCodexWatchdogOwnedStatus(
+        _ text: String,
+        source: AgentTabSession.RunningStatusSource,
+        session: AgentTabSession
+    ) {
+        setRunningStatus(text, source: source, session: session, urgent: true)
+        session.codexWatchdogState.ownedStatusText = text
+    }
+
+    /// Removes a watchdog-owned pill unless another status already replaced it.
+    private func clearCodexWatchdogOwnedStatus(for session: AgentTabSession) {
+        guard let owned = session.codexWatchdogState.ownedStatusText else { return }
+        session.codexWatchdogState.ownedStatusText = nil
+        if session.runningStatusText == owned {
+            setRunningStatus(nil, source: nil, session: session, urgent: true)
+        }
+    }
+
+    /// Renews the active-turn grace for a provider capacity retry and appends the capacity
+    /// notice once per turn. Runs after the event preamble recorded progress.
+    private func noteCodexCapacityRetry(
+        session: AgentTabSession,
+        notificationTurnID: String?,
+        now: Date = Date()
+    ) {
+        session.codexWatchdogState.activeTurnGrace = .init(
+            until: now.addingTimeInterval(codexActiveTurnGraceInterval),
+            reason: .capacityRetry
+        )
+        recordCodexWatchdogTransition("capacityGraceRenewed", session: session)
+        let turnKey = Self.nonEmptyTrimmed(session.codexAuthoritativeActiveTurn?.turnID)
+            ?? Self.nonEmptyTrimmed(notificationTurnID)
+            ?? session.activeRunAttemptID.map { "attempt:\($0.uuidString)" }
+            ?? "run"
+        guard session.codexWatchdogState.capacityNoticeTurnKey != turnKey else { return }
+        session.codexWatchdogState.capacityNoticeTurnKey = turnKey
+        session.appendItem(AgentChatItem.system(
+            Self.codexCapacityRetryNoticeText,
+            sequenceIndex: session.nextSequenceIndex
+        ))
+        presentationRuntime.requestUIRefresh(for: session, urgent: true)
+        persistenceRuntime?.scheduleSave(for: session)
+    }
+
+    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     private func codexWatchdogAttemptRemainsCurrent(
@@ -879,10 +995,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         invocationID: UUID?,
         argsJSON: String?
     ) -> NativeToolLivenessState.Key? {
-        if let invocationID,
-           let exact = state.inFlight.first(where: { $0.key.invocationID == invocationID })?.key
-        {
-            return exact
+        if let invocationID {
+            return state.inFlight.first(where: { $0.key.invocationID == invocationID })?.key
         }
         let fallbackSignature = canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
         let candidate = state.inFlight
@@ -943,7 +1057,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         session: AgentTabSession,
         at timestamp: Date
     ) {
-        guard !AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
+        // RepoPrompt MCP calls are included: Codex can start one before the app registers it
+        // as an active tool, and only this span lets a probe corroborate it as in flight.
         let key = Self.matchingNativeToolLivenessKey(
             in: session.codexNativeToolLiveness,
             toolName: toolName,
@@ -1000,7 +1115,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         argsJSON: String?,
         session: AgentTabSession
     ) {
-        guard !AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
         guard let key = Self.matchingNativeToolLivenessKey(
             in: session.codexNativeToolLiveness,
             toolName: toolName,
@@ -1041,6 +1155,23 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
     }
 
+    /// Snapshot MCP items carry the bare tool name (`apply_edits`) while lifecycle events carry
+    /// the server-qualified one (`mcp__RepoPromptCE__apply_edits`). Identity still comes from the
+    /// item's invocation ID; this only keeps the name check from rejecting a matching span.
+    private static func snapshotRepoPromptToolNameMatches(
+        _ snapshotToolName: String?,
+        executionToolName: String
+    ) -> Bool {
+        guard AgentToolTrackingSupport.isRepoPromptTool(executionToolName),
+              let snapshotToolName = AgentToolNamePolicy.accepted(snapshotToolName),
+              AgentToolTrackingSupport.isRepoPromptTool(snapshotToolName)
+        else {
+            return false
+        }
+        return MCPIntegrationHelper.normalizedRepoPromptToolName(snapshotToolName)
+            == MCPIntegrationHelper.normalizedRepoPromptToolName(executionToolName)
+    }
+
     private func snapshotToolKindIsCompatible(
         _ item: CodexNativeSessionController.ThreadSnapshot.ToolItemObservation,
         execution: AgentModeViewModel.CodexNativeToolLivenessState.Execution
@@ -1049,7 +1180,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         return switch item.kind {
         case .commandExecution:
             Self.isSnapshotCommandExecutionToolName(normalizedToolName)
-        case .mcpToolCall, .dynamicToolCall:
+        case .mcpToolCall:
+            normalizedToolName != "bash"
+                && (
+                    Self.normalizedExternalToolName(item.toolName).map { $0 == normalizedToolName } == true
+                        || Self.snapshotRepoPromptToolNameMatches(item.toolName, executionToolName: execution.toolName)
+                )
+        case .dynamicToolCall:
             normalizedToolName != "bash"
                 && Self.normalizedExternalToolName(item.toolName).map { $0 == normalizedToolName } == true
         case .fileChange:
@@ -1303,11 +1440,46 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             )
             return false
         }
+        if activeTurnGraceDefersReattach(session: session, referenceDate: referenceDate, now: now) {
+            return false
+        }
         _ = deferCodexWatchdogUntilNextProbeWindow(
             for: session,
             reason: "active-reattach",
             now: now
         )
+        return true
+    }
+
+    /// An unchanged active turn may be healthy but silent, e.g. while Codex sleeps through a
+    /// provider retry backoff. A live grace keeps probing every probe window instead of
+    /// reattaching; the first silent stretch of each progress generation earns one extension.
+    /// Expired grace falls through to the existing reattach path.
+    private func activeTurnGraceDefersReattach(
+        session: AgentTabSession,
+        referenceDate: Date,
+        now: Date
+    ) -> Bool {
+        let state = session.codexWatchdogState
+        let grace: AgentModeViewModel.CodexWatchdogState.ActiveTurnGrace
+        if let existing = state.activeTurnGrace {
+            guard existing.until > now else { return false }
+            grace = existing
+            recordCodexWatchdogTransition("activeTurnGraceDeferred", session: session)
+        } else {
+            guard state.stillInProgressGraceGeneration != state.progressGeneration else { return false }
+            let until = referenceDate.addingTimeInterval(codexActiveTurnGraceInterval)
+            guard until > now else { return false }
+            grace = .init(until: until, reason: .stillInProgress)
+            setCodexWatchdogOwnedStatus(Self.codexStillInProgressStatusText, source: .transport, session: session)
+            session.codexWatchdogState.activeTurnGrace = grace
+            session.codexWatchdogState.stillInProgressGraceGeneration = state.progressGeneration
+            recordCodexWatchdogTransition("activeTurnGraceGranted", session: session)
+        }
+        _ = deferCodexWatchdogUntilNextProbeWindow(for: session, reason: "active-turn-grace", now: now)
+        if let suppressUntil = session.codexWatchdogState.suppressUntil, suppressUntil > grace.until {
+            session.codexWatchdogState.suppressUntil = grace.until
+        }
         return true
     }
 
@@ -1878,7 +2050,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     @discardableResult
     private func stageCodexComputerUseActivationIfNeeded(session: AgentTabSession) -> UUID? {
         guard session.pendingCodexComputerUseActivation == nil else { return nil }
-        let activation = AgentModeViewModel.CodexComputerUseActivation(id: UUID(), createdAt: Date())
+        let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
         session.pendingCodexComputerUseActivation = activation
         return activation.id
     }
@@ -3171,6 +3343,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             return false
         }
         session.noteAcceptedTaskInput() // Fallback replay on reused/new ownership remains ordinary.
+        await controller.prepareUserTurnPermissions()
         let inputProof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
         // Managed metadata and quiet qualification can suspend too, even without local input.
         guard ownsFallbackDispatch()
@@ -3216,7 +3389,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let ordinaryText = released?.text(head.providerText) ?? monitoring?.text ?? head.providerText
-            _ = try await controller.startUserTurn(
+            _ = try await controller.startUserTurnWithPreparedPermissions(
                 text: oracle?.decorating(ordinaryText) ?? ordinaryText,
                 attachments: head.attachments,
                 model: head.model,
@@ -3965,6 +4138,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         controller: (any CodexSessionControlling)?,
         existingRef: CodexNativeSessionController.SessionRef?,
         baseInstructions: String,
+        developerInstructions: CodexDeveloperInstructionPlan,
         model: String?,
         reasoningEffort: String?,
         serviceTier: String?,
@@ -3983,6 +4157,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             let ref = try await controller.startOrResume(
                 existing: existingRef,
                 baseInstructions: baseInstructions,
+                developerInstructions: existingRef == nil ? developerInstructions.newThread : developerInstructions.resume,
                 model: model,
                 reasoningEffort: reasoningEffort,
                 serviceTier: serviceTier
@@ -4004,6 +4179,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 let ref = try await controller.startOrResume(
                     existing: nil,
                     baseInstructions: baseInstructions,
+                    developerInstructions: developerInstructions.newThread,
                     model: model,
                     reasoningEffort: reasoningEffort,
                     serviceTier: serviceTier
@@ -4111,7 +4287,19 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             conversationID: session.codexConversationID ?? "",
             rolloutPath: session.codexRolloutPath,
             model: session.codexModel,
-            reasoningEffort: session.codexReasoningEffort
+            reasoningEffort: session.codexReasoningEffort,
+            instructionMode: session.codexInstructionMode
+        )
+    }
+
+    /// RepoPrompt developer instructions for this session's next bind. Eligibility decides whether a
+    /// new thread may use Codex's own base instructions; a resume follows the conversation's
+    /// recorded mode, so later role or parent changes cannot strip a native thread's guidance.
+    static func codexDeveloperInstructionPlan(for session: AgentTabSession) -> CodexDeveloperInstructionPlan {
+        CodexDeveloperInstructionPlan.resolve(
+            note: AgentModePrompts.codexNativeDeveloperNote(),
+            eligibleForNativeStart: session.mcpControlContext?.taskLabelKind == nil && session.parentSessionID == nil,
+            conversationMode: session.codexInstructionMode
         )
     }
 
@@ -4218,6 +4406,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             policyInstaller: MCPBootstrapLease.agentModePolicyInstaller(connectionPolicyInstaller),
             routingStateOwner: routingStateOwner,
             routingOwner: routingOwner,
+            originatingContextSource: originatingContextSource,
             processRegistrationProvider: { await (reusingController as? CodexNativeSessionController)?.routingProcessRegistration() }
         )
     }
@@ -4501,6 +4690,20 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         codexStartupClaimsByTabID[session.tabID]?.sessionID == ObjectIdentifier(session)
     }
 
+    /// Cold compaction resumes the controller before it can begin a turn attempt. Capture
+    /// that exact controller startup claim so provider routing can admit the initial connection.
+    func captureProviderStartupClaim(for session: AgentTabSession) -> (@MainActor @Sendable () -> Bool)? {
+        let tabID = session.tabID
+        guard session.selectedAgent == .codexExec,
+              let claim = codexStartupClaimsByTabID[tabID], claim.sessionID == ObjectIdentifier(session)
+        else { return nil }
+        return { [weak self, weak session] in
+            guard let session, session.selectedAgent == .codexExec,
+                  let current = self?.codexStartupClaimsByTabID[tabID] else { return false }
+            return current.sessionID == claim.sessionID && current.token == claim.token
+        }
+    }
+
     private func stageCodexNativeSessionStartResult(
         _ result: CodexNativeSessionStartResult,
         for session: AgentTabSession,
@@ -4606,6 +4809,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             cancelCodexTransportClosedFallback(for: session.tabID)
             session.codexConversationID = ref.conversationID
             session.codexRolloutPath = ref.rolloutPath
+            session.codexInstructionMode = ref.instructionMode
             session.providerCleanupHandle = ProviderConversationCleanupHandle(
                 provider: AgentProviderKind.codexExec.rawValue,
                 conversationID: ref.conversationID,
@@ -5408,11 +5612,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 deleteDeferredFilesWhenFailureHasNoInFlight: true
             )
             return true
-        case let .executableUnavailable(message):
+        case let .executableUnavailable(message), let .temporarilyUnavailable(message):
             await finalizeCodexRun(
                 session,
                 turnStatus: .failed,
-                reason: "codex-executable-unavailable",
+                reason: "managed-auth-verification-unavailable",
                 errorMessage: message,
                 notifyOnCompleted: false,
                 deleteDeferredFilesWhenFailureHasNoInFlight: true
@@ -5497,6 +5701,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     )
                 }
             }
+            let replayAttemptID = session.activeRunAttemptID
+            await controller.prepareUserTurnPermissions()
             let finalReadiness = if routeReadiness == .notRequired,
                                     linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: routeReadiness) != true
             {
@@ -5504,13 +5710,15 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             } else {
                 routeReadiness
             }
-            let inputRouteIsCurrent = linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: finalReadiness) == true
-            guard session.runState.isActive,
-                  session.runID == runID,
-                  let activeController = session.codexController,
-                  Self.sameCodexControllerInstance(activeController, controller),
-                  inputRouteIsCurrent
-            else {
+            func ownsReplayInput() -> Bool {
+                !Task.isCancelled && session.runState.isActive
+                    && computerUseRecoveryStopFence.permitsStart(of: session)
+                    && session.runID == runID && session.activeRunAttemptID == replayAttemptID
+                    && session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller)
+                    && linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: finalReadiness) == true
+            }
+
+            guard ownsReplayInput() else {
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                     for: session,
                     dispatchID: replayDispatchID
@@ -5606,11 +5814,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             if let replayClaim, !replayClaim.managedMetadataRequirements.isEmpty {
                 guard let linkExecutionRuntime else { return false }
                 replayProof = await linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: replayClaim)
-                guard !Task.isCancelled, session.runState.isActive,
-                      computerUseRecoveryStopFence.permitsStart(of: session), session.runID == runID,
-                      session.activeRunAttemptID == computerUseRecoveryAttemptID,
-                      session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller),
-                      linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: finalReadiness) else { return false }
+                guard ownsReplayInput(), session.activeRunAttemptID == computerUseRecoveryAttemptID else { return false }
             } else {
                 replayProof = nil
             }
@@ -5641,14 +5845,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     persistenceRuntime?.scheduleSave(for: session)
                 }
                 guard await validateCodexComputerUseScope(session: session, controller: controller, activationID: computerUseActivationID) else { throw CancellationError() }
-                if computerUseActivationID != nil {
-                    guard !Task.isCancelled,
-                          session.runState.isActive, computerUseRecoveryStopFence.permitsStart(of: session),
-                          session.runID == runID,
-                          session.activeRunAttemptID == computerUseRecoveryAttemptID,
-                          session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller),
-                          linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: finalReadiness) == true else { throw CancellationError() }
-                }
+                guard ownsReplayInput(),
+                      computerUseActivationID == nil || session.activeRunAttemptID == computerUseRecoveryAttemptID
+                else { throw CancellationError() }
                 var finalReplayText = replayText
                 if let replayClaim {
                     let requiresLaneBatch = replayTurn.monitoringDispatchContext?.isPeriodic != true
@@ -5660,7 +5859,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 }
                 let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
-                let receipt = try await controller.startUserTurn(
+                let receipt = try await controller.startUserTurnWithPreparedPermissions(
                     text: oracle?.decorating(finalReplayText) ?? finalReplayText,
                     attachments: replayTurn.attachments,
                     model: replayTurn.model,
@@ -6914,6 +7113,20 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
             let expectedControllerID = pendingStart.controllerID
             if shouldWaitForRouting {
+                // The committed connection belongs to this startup lease, not the window census.
+                // Keep the compatibility validator only for originless legacy leases.
+                let registration = await lease.originatingRoutingCleanupReceipts()?.last
+                func validateRoutingProcess() async -> Bool {
+                    guard let routingOwner else {
+                        return await routeOwnerValidator(expectedController, runID, windowID, session.tabID)
+                    }
+                    guard let registration, registration.routeOwner === routingOwner,
+                          let pid = await expectedController.routingProcessID() else { return false }
+                    return await ServerNetworkManager.shared.isRunRouteAuthoritativelyCommitted(
+                        runID: runID, windowID: windowID, tabID: session.tabID,
+                        expectedAgentPID: pid, registration: registration
+                    )
+                }
                 do {
                     try await lease.requireRouting(
                         timeoutMs: codexLeaseRoutingTimeoutMs,
@@ -6932,12 +7145,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                             guard readiness.allowsDispatch else { return false }
                             // Validate inside the lease boundary: a stale .routed outcome
                             // cannot retain an unconsumed policy for another process.
-                            let routeBelongsToController = await routeOwnerValidator(
-                                expectedController,
-                                runID,
-                                windowID,
-                                session.tabID
-                            )
+                            let routeBelongsToController = await validateRoutingProcess()
                             return !Task.isCancelled
                                 && routeBelongsToController
                                 && linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness)
@@ -6958,7 +7166,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     // that exact process/run route before publishing a companion-enabled thread.
                     if computerUseActivationID != nil {
                         let readiness = await linkExecutionRuntime?.qualifyProviderInputRoute(for: session) ?? .unavailable
-                        let routeIsOwned = await routeOwnerValidator(expectedController, runID, windowID, session.tabID)
+                        let routeIsOwned = await validateRoutingProcess()
                         guard !Task.isCancelled, computerUseStartupStopFence.permitsStart(of: session), routeIsOwned,
                               session.runID == runID, session.activeRunAttemptID == runAttemptIDAtEntry,
                               session.codexController.map(ObjectIdentifier.init) == expectedControllerID,
@@ -7074,6 +7282,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             taskLabelKind: session.mcpControlContext?.taskLabelKind,
             codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
         )
+        let developerInstructions = Self.codexDeveloperInstructionPlan(for: session)
         let resumeCandidate = Self.codexResumeCandidate(
             for: session,
             skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory
@@ -7087,6 +7296,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 controller: startController,
                 existingRef: existingRef,
                 baseInstructions: basePrompt,
+                developerInstructions: developerInstructions,
                 model: selection.model,
                 reasoningEffort: selection.reasoningEffort,
                 serviceTier: selection.serviceTier,
@@ -7148,7 +7358,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 case let .requiresUserLogin(guidance):
                     _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-required-during-start")
                     effectiveError = AIProviderError.invalidConfiguration(detail: guidance)
-                case let .executableUnavailable(message):
+                case let .executableUnavailable(message), let .temporarilyUnavailable(message):
                     effectiveError = AIProviderError.invalidConfiguration(detail: message)
                 case .recovered:
                     let expectedController = session.codexController
@@ -7168,6 +7378,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                             controller: recoveredController,
                             existingRef: existingRef,
                             baseInstructions: basePrompt,
+                            developerInstructions: developerInstructions,
                             model: selection.model,
                             reasoningEffort: selection.reasoningEffort,
                             serviceTier: selection.serviceTier,
@@ -7926,7 +8137,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
 
         @MainActor func ownsPhysicalSendAfterProof(allowSelfNote: Bool) -> Bool {
-            inputResourcesAreCurrent() && !Task.isCancelled && effectiveStopFence.permitsStart(of: session)
+            writerReceipt.disposition(for: session) == .current
+                && inputResourcesAreCurrent() && !Task.isCancelled && effectiveStopFence.permitsStart(of: session)
                 && session.runID == sendRunID && session.activeRunAttemptID == sendRunAttemptIDAtEntry
                 && session.codexController.map(ObjectIdentifier.init) == expectedControllerID
                 && session.pendingCodexComputerUseActivation?.id == computerUseActivationID
@@ -7982,6 +8194,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                         controller: controller,
                         session: session
                     ) {
+                        await controller.prepareUserTurnPermissions()
+                        guard ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote) else { throw CancellationError() }
                         let physicalSelection = autoEffortSelection == nil
                             ? (model: selection.model, reasoningEffort: selection.reasoningEffort, serviceTier: selection.serviceTier, isAuto: false)
                             : turnSelection()
@@ -8046,7 +8260,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                             let dispatchText = parkedNote.map { $0.frame + "\n\n" + baseText } ?? baseText
                             oracleAwareness = isSelfNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                             attemptedPhysicalSend = true
-                            receipt = try await controller.startUserTurn(
+                            receipt = try await controller.startUserTurnWithPreparedPermissions(
                                 text: oracleAwareness?.decorating(dispatchText) ?? dispatchText,
                                 attachments: attachments,
                                 model: physicalSelection.model,
@@ -9766,10 +9980,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             let toolName = AgentToolNamePolicy.accepted(toolName) ?? AgentToolNamePolicy.fallbackName
             clearCodexPendingAuthRetryTurn(session)
             sealAssistantBoundary(session)
-            if AgentToolTrackingSupport.isExplicitRepoPromptTool(toolName) {
-                AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] skip native explicit RepoPrompt toolResult tool=\(toolName)")
-                return
-            }
             let parsedBashResult = Self.normalizedExternalToolName(toolName) == "bash"
                 ? BashToolResultParser.parseLivenessMetadata(raw: resultJSON)
                 : nil
@@ -9794,6 +10004,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     argsJSON: argsJSON,
                     session: session
                 )
+            }
+            // Transcript suppression only; the liveness span above must still close.
+            if AgentToolTrackingSupport.isExplicitRepoPromptTool(toolName) {
+                AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] skip native explicit RepoPrompt toolResult tool=\(toolName)")
+                return
             }
             guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
             if Self.normalizedExternalToolName(toolName) == "bash" {
@@ -10054,7 +10269,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             }
             await handleCodexErrorEvent(
                 notification.message, willRetry: willRetry, session: session, sourceController: sourceController,
-                cancelEventTask: !dispatchedOnEventTask
+                cancelEventTask: !dispatchedOnEventTask,
+                isCapacityRetry: Self.isCodexCapacityRetryNotification(notification),
+                notificationTurnID: notification.turnID
             )
         case let .error(message):
             let willRetry = Self.isRetriableStreamErrorMessage(message)
@@ -10070,9 +10287,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
     }
 
+    /// `isCapacityRetry` marks a notice Codex attributes to a provider capacity rejection.
     private func handleCodexErrorEvent(
         _ message: String, willRetry: Bool, session: AgentTabSession,
-        sourceController: (any CodexSessionControlling)?, cancelEventTask: Bool
+        sourceController: (any CodexSessionControlling)?, cancelEventTask: Bool,
+        isCapacityRetry: Bool = false, notificationTurnID: String? = nil
     ) async {
         if willRetry, session.runState.isActive {
             if let ownership = session.activeRunOwnership {
@@ -10083,7 +10302,20 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                     retryIntent: .providerManaged
                 )
             }
-            setRunningStatus(message, source: .reconnect, session: session, urgent: true)
+            if isCapacityRetry {
+                noteCodexCapacityRetry(session: session, notificationTurnID: notificationTurnID)
+            }
+            if isCapacityRetry,
+               let retry = Self.codexRetryAttempt(fromReconnectMessage: message)
+            {
+                setCodexWatchdogOwnedStatus(
+                    Self.codexCapacityRetryStatusText(attempt: retry.attempt, maxAttempts: retry.maxAttempts),
+                    source: .reconnect,
+                    session: session
+                )
+            } else {
+                setRunningStatus(message, source: .reconnect, session: session, urgent: true)
+            }
             presentationRuntime.setAgentRunActive(session, isActive: true)
             presentationRuntime.requestUIRefresh(for: session, urgent: true, scope: .runtimeMetrics)
             return
@@ -11657,6 +11889,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         session: AgentTabSession,
         force: Bool = false
     ) {
+        guard !session.subscriptionAccountBinding.blocksProviderOperations else { return }
         if !force {
             guard !session.hasReconciledPersistedCodexCommandStatus else { return }
         }

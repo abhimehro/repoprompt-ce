@@ -87,6 +87,17 @@ extension AIModel {
         ModelInfo(model: .gpt54MiniXHigh, rawValue: "gpt-5.4-mini-xhigh", actualName: "gpt-5.4-mini", displayName: "GPT-5.4 Mini XHigh", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt54Nano, rawValue: "gpt-5.4-nano", actualName: nil, displayName: "GPT-5.4 Nano", provider: ProviderIndex.openAI),
 
+        ModelInfo(model: .gpt62Sol, rawValue: "gpt-6.2-sol", actualName: nil, displayName: "GPT-6.2 Sol Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62SolLow, rawValue: "gpt-6.2-sol-low", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62SolHigh, rawValue: "gpt-6.2-sol-high", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62SolXHigh, rawValue: "gpt-6.2-sol-xhigh", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62SolMax, rawValue: "gpt-6.2-sol-max", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol Max", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62Astra, rawValue: "gpt-6.2-astra", actualName: nil, displayName: "GPT-6.2 Astra Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62AstraLow, rawValue: "gpt-6.2-astra-low", actualName: "gpt-6.2-astra", displayName: "GPT-6.2 Astra Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62AstraHigh, rawValue: "gpt-6.2-astra-high", actualName: "gpt-6.2-astra", displayName: "GPT-6.2 Astra High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62AstraXHigh, rawValue: "gpt-6.2-astra-xhigh", actualName: "gpt-6.2-astra", displayName: "GPT-6.2 Astra XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62AstraMax, rawValue: "gpt-6.2-astra-max", actualName: "gpt-6.2-astra", displayName: "GPT-6.2 Astra Max", provider: ProviderIndex.openAI),
+
         // GPT-6 family. GPT-6.1 Sol has no none/minimal effort; GPT-6 Sol is retained for pinning.
         ModelInfo(model: .gpt61Sol, rawValue: "gpt-6.1-sol", actualName: nil, displayName: "GPT-6.1 Sol Med", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt61SolLow, rawValue: "gpt-6.1-sol-low", actualName: "gpt-6.1-sol", displayName: "GPT-6.1 Sol Low", provider: ProviderIndex.openAI),
@@ -431,6 +442,8 @@ extension AIModel {
             return "cursor_custom_\(n)"
         case let .grokBuildCustom(n):
             return "grokbuild_custom_\(n)"
+        case let .antigravityCustom(n):
+            return "antigravity_custom_\(n)"
         case let .devinCustom(n):
             return "devin_custom_\(n)"
         case let .customProvider(_, _, model):
@@ -503,6 +516,9 @@ extension AIModel {
         if case let .grokBuildCustom(n) = self {
             return ACPAIModelCatalog.grokBuildModelOption(for: n)?.displayName ?? n
         }
+        if case let .antigravityCustom(n) = self {
+            return ACPAIModelCatalog.antigravityModelOption(for: n)?.displayName ?? n
+        }
         if case let .devinCustom(n) = self {
             return ACPAIModelCatalog.devinModelOption(for: n)?.displayName ?? n
         }
@@ -535,6 +551,7 @@ extension AIModel {
         case .openCode: OpenCodeCLIProvider.self
         case .cursor: CursorCLIProvider.self
         case .grokBuild: GrokBuildCLIProvider.self
+        case .antigravity: AntigravityChatProvider.self
         case .devin: DevinCLIProvider.self
         }
     }
@@ -565,6 +582,7 @@ extension AIModel {
         case .openCodeCustom: return .openCode
         case .cursorCustom: return .cursor
         case .grokBuildCustom: return .grokBuild
+        case .antigravityCustom: return .antigravity
         case .devinCustom: return .devin
         case .customProviderUser: return .customProvider
         // or, if you prefer the old modelGroups approach:
@@ -622,6 +640,7 @@ extension AIModel {
              let .openCodeCustom(n),
              let .cursorCustom(n),
              let .grokBuildCustom(n),
+             let .antigravityCustom(n),
              let .devinCustom(n):
             return n
         case let .customProviderUser(name):
@@ -873,6 +892,16 @@ extension AIModel {
             .gpt54MiniHigh,
             .gpt54MiniXHigh,
             .gpt54Nano,
+            .gpt62Sol,
+            .gpt62SolLow,
+            .gpt62SolHigh,
+            .gpt62SolXHigh,
+            .gpt62SolMax,
+            .gpt62Astra,
+            .gpt62AstraLow,
+            .gpt62AstraHigh,
+            .gpt62AstraXHigh,
+            .gpt62AstraMax,
             .gpt61Sol,
             .gpt61SolLow,
             .gpt61SolHigh,
@@ -1078,10 +1107,15 @@ extension AIModel {
         case .gpt5Low, .gpt54Low, .gpt5CodexLow, .o3Low: return "low"
         // GPT-6 family (API)
         case .gpt61TerraNone: return "none"
+        case .gpt62SolMax, .gpt62AstraMax: return "max"
         case .gpt6AstraProMax, .gpt61TerraMax, .gpt61SolMax, .gpt6AstraMax: return "max"
+        case .gpt62SolXHigh, .gpt62AstraXHigh: return "xhigh"
         case .gpt6AstraProXHigh, .gpt61TerraXHigh, .gpt61SolXHigh, .gpt6AstraXHigh, .gpt6LunaXHigh: return "xhigh"
+        case .gpt62SolHigh, .gpt62AstraHigh: return "high"
         case .gpt6AstraProHigh, .gpt61TerraHigh, .gpt61SolHigh, .gpt6AstraHigh, .gpt6LunaHigh: return "high"
+        case .gpt62Sol, .gpt62Astra: return "medium"
         case .gpt6AstraPro, .gpt61Terra, .gpt61Sol, .gpt6Astra, .gpt6Luna, .gpt6Sol: return "medium"
+        case .gpt62SolLow, .gpt62AstraLow: return "low"
         case .gpt6AstraProLow, .gpt61TerraLow, .gpt61SolLow, .gpt6AstraLow, .gpt6LunaLow: return "low"
         // Codex CLI models
         case .codexCliGpt61SolUltra, .codexCliGpt56SolUltra, .codexCliGpt56TerraUltra: return "ultra"
@@ -1155,7 +1189,7 @@ extension AIModel {
             return SwiftOpenAI.Model.custom(modelName)
         case .anthropic:
             return SwiftAnthropic.Model.other(modelName)
-        case .azure, .openRouter, .customProvider, .claudeCode, .codex, .openCode, .cursor, .grokBuild, .devin:
+        case .azure, .openRouter, .customProvider, .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity, .devin:
             // For these providers, use the actual model name when available
             if let modelInfo = Self.modelDefinitions.first(where: { $0.model == self }),
                let actualName = modelInfo.actualName
@@ -1249,6 +1283,9 @@ extension AIModel {
         }
         if normalizedRawValue.hasPrefix("grokbuild_custom_") {
             return .grokBuildCustom(name: String(normalizedRawValue.dropFirst("grokbuild_custom_".count)))
+        }
+        if normalizedRawValue.hasPrefix("antigravity_custom_") {
+            return .antigravityCustom(name: String(normalizedRawValue.dropFirst("antigravity_custom_".count)))
         }
         if normalizedRawValue.hasPrefix("devin_custom_") {
             return .devinCustom(name: String(normalizedRawValue.dropFirst("devin_custom_".count)))
@@ -1367,6 +1404,8 @@ extension AIModel {
             models = ACPAIModelCatalog.cursorModelsFromStore()
         case .grokBuild:
             models = ACPAIModelCatalog.grokBuildModelsFromStore()
+        case .antigravity:
+            models = ACPAIModelCatalog.antigravityModelsFromStore()
         case .devin:
             models = ACPAIModelCatalog.devinModelsFromStore()
         }
@@ -1727,6 +1766,7 @@ extension AIModel {
                 models.append(contentsOf: group)
             }
         }
+        models.append(contentsOf: ACPAIModelCatalog.antigravityModelsFromStore())
         models.append(contentsOf: ACPAIModelCatalog.devinModelsFromStore())
         models.append(.ollama)
         // Filter out models that are not yet available based on their release date

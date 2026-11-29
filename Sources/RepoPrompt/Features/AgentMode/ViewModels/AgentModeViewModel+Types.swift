@@ -1,70 +1,8 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-
-/// Qualifies transcript presentation facts by owner, tab, session object, binding
-/// incarnation and transition. Presentation-only; never an authorization token.
-struct AgentSessionPresentationScope: Equatable {
-    let owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier?
-    let binding: AgentPersistentSessionBindingIdentity?
-    let bindingTransitionGeneration: UInt64
-}
-
-struct AgentPersistedLoadAttempt: Equatable {
-    let scope: AgentSessionPresentationScope
-    let attemptID: UUID
-    let sourceItemsRevision: Int
-    /// The loader's existing commit fence for this bound attempt (never a new authority).
-    let commitToken: AgentModeViewModel.PersistedHydrationCommitToken?
-    /// The settled attempt an explicit Retry admitted this replacement for.
-    let retriedAttemptID: UUID?
-
-    init(
-        scope: AgentSessionPresentationScope,
-        attemptID: UUID,
-        sourceItemsRevision: Int,
-        commitToken: AgentModeViewModel.PersistedHydrationCommitToken? = nil,
-        retriedAttemptID: UUID? = nil
-    ) {
-        self.scope = scope
-        self.attemptID = attemptID
-        self.sourceItemsRevision = sourceItemsRevision
-        self.commitToken = commitToken
-        self.retriedAttemptID = retriedAttemptID
-    }
-}
-
-enum AgentPersistedLoadExit: Equatable {
-    case payloadApplied
-    case missingPayload
-    case loadFailed
-    case cancelled
-    case sourceRevisionSuperseded
-    case persistenceSuppressed
-}
-
-struct AgentSessionPresentationRecord: Equatable {
-    enum Origin: Equatable {
-        case fresh
-        case saved
-    }
-
-    enum Phase: Equatable {
-        /// Saved load is scheduled/deferred for this scope but has not installed an attempt.
-        case notStarted
-        case loading(AgentPersistedLoadAttempt)
-        case settled(AgentPersistedLoadAttempt, AgentPersistedLoadExit)
-        /// Local state owns the scope (fresh creation, already-loaded or competing local transaction).
-        case settledLocal
-    }
-
-    let scope: AgentSessionPresentationScope
-    let origin: Origin
-    let phase: Phase
-}
 
 enum AgentSidebarThreadKey: Hashable, Equatable {
     case session(UUID)
@@ -136,11 +74,6 @@ extension AgentModeViewModel {
     }
 
     typealias PersistentBindingTransitionToken = AgentPersistentBindingTransitionToken
-
-    struct PersistedHydrationCommitToken: Equatable {
-        let transition: PersistentBindingTransitionToken
-        let requestedSessionID: UUID
-    }
 
     struct RemovalPreflightSessionClaim: Equatable {
         let tabID: UUID
@@ -390,10 +323,7 @@ extension AgentModeViewModel {
         case afterProviderSend
     }
 
-    enum ActiveProviderSteeringRoute: Equatable {
-        case acpPrompt
-        case claudeNativeInterrupt
-    }
+    typealias ActiveProviderSteeringRoute = AgentSessionInputRouting.ActiveSteeringRoute
 
     typealias MCPInstructionDispatch = AgentMCPInstructionDispatch
     typealias MCPActiveInstructionDispatchPlan = AgentMCPActiveInstructionDispatchPlan
@@ -500,11 +430,6 @@ extension AgentModeViewModel {
         case consumed(reservationID: UUID, attachments: [AgentFileAttachment])
     }
 
-    struct CodexComputerUseActivation: Equatable {
-        let id: UUID
-        let createdAt: Date
-    }
-
     struct NativeSlashPreparedUserTurn: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
         let argumentsText: String
@@ -526,6 +451,25 @@ extension AgentModeViewModel {
         var lastAmbiguousProbeKind: String?
         var lastAmbiguousProbeFingerprint: String?
         var ambiguousActiveProbeCount: Int = 0
+        /// Extra time granted to an unchanged active turn before the watchdog may reattach.
+        /// Read only by the active-turn probe decision; real Codex progress clears it.
+        var activeTurnGrace: ActiveTurnGrace?
+        /// Progress generation that already used the one-time "still in progress" extension.
+        var stillInProgressGraceGeneration: UInt64?
+        /// Watchdog-owned status pill text, cleared with the grace when Codex progresses.
+        var ownedStatusText: String?
+        /// Turn that already received the capacity transcript notice; survives watchdog resets.
+        var capacityNoticeTurnKey: String?
+
+        struct ActiveTurnGrace: Equatable {
+            enum Reason: Equatable {
+                case stillInProgress
+                case capacityRetry
+            }
+
+            var until: Date
+            var reason: Reason
+        }
     }
 
     enum CodexNativeStartupDisposition: Equatable {
@@ -831,10 +775,7 @@ extension AgentModeViewModel {
         }
     }
 
-    enum ExecutionLocationChangeConfirmation: Equatable {
-        case startedThreadRestart
-        case activeRunStop
-    }
+    typealias ExecutionLocationChangeConfirmation = AgentSessionWorktreeRuntime.Confirmation
 
     enum ExecutionLocationChangeResult: Equatable {
         case applied
@@ -852,11 +793,7 @@ extension AgentModeViewModel {
         let provider: AgentProviderKind
     }
 
-    enum WorktreeBindingTransitionIntent {
-        case initialSend
-        case userExecutionLocationChange(confirmation: ExecutionLocationChangeConfirmation?)
-        case externalManagement
-    }
+    typealias WorktreeBindingTransitionIntent = AgentSessionWorktreeRuntime.Intent
 
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     struct PendingUserTurnState: Equatable {

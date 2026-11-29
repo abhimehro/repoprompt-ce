@@ -40,13 +40,15 @@ private struct AgentProviderSwitchChrome: View {
         VStack(spacing: 0) {
             if let tabID, let session = viewModel.sessions[tabID] {
                 AgentProviderSwitchBanner(viewModel: viewModel, session: session)
+                ClaudeOverflowRecoveryBanner(viewModel: viewModel, session: session)
+                    .id(session.currentRestorationBindingToken)
             }
         }
         .sheet(isPresented: Binding(
             get: {
                 guard let tabID, let session = viewModel.sessions[tabID],
                       let preview = viewModel.providerSwitchPreview else { return false }
-                return preview.session === session
+                return preview.matches(session)
             },
             set: { if !$0 { viewModel.cancelProviderSwitchPreview() } }
         )) {
@@ -66,6 +68,42 @@ private extension View {
     }
 }
 
+private struct ClaudeOverflowRecoveryBanner: View {
+    let viewModel: AgentModeViewModel
+    @ObservedObject var session: AgentTabSession
+    @State private var preparing = false
+    @State private var refused = false
+
+    var body: some View {
+        if session.pendingHandoff.awaitsLocalClaudeOverflowInput {
+            Text("Fresh Claude conversation prepared. Send a new message to continue; Auto-wake is paused until then.")
+                .providerSwitchBannerStyle()
+        } else if let hold = session.activeClaudeContextAutoWakeHold, session.providerSessionID != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                if session.selfCompactState.active?.claudeOverflowHoldID == hold.id {
+                    Text("Recovering Claude context… Auto-wake is paused.")
+                } else {
+                    Text("Claude rejected the request because of a size limit. Auto-wake is paused.")
+                    Text("Your next message can start a fresh Claude conversation without replaying prior work.")
+                    Button("Continue fresh in this session") {
+                        preparing = true
+                        refused = false
+                        Task { @MainActor in
+                            refused = await !viewModel.continueFreshAfterClaudeOverflow(session, expectedHoldID: hold.id)
+                            preparing = false
+                        }
+                    }
+                    .disabled(preparing || session.runState.isActive || session.selfCompactState.active != nil)
+                    if refused {
+                        Text("Couldn't prepare a fresh conversation. Check that the session is idle and try again.")
+                    }
+                }
+            }
+            .providerSwitchBannerStyle()
+        }
+    }
+}
+
 private struct AgentProviderSwitchBanner: View {
     @ObservedObject var viewModel: AgentModeViewModel
     @ObservedObject var session: AgentTabSession
@@ -79,7 +117,7 @@ private struct AgentProviderSwitchBanner: View {
             .providerSwitchBannerStyle()
         }
         if let outcome = viewModel.providerSwitchBackgroundOutcome,
-           outcome.session === session, outcome.binding == session.currentRestorationBindingToken
+           outcome.matches(session)
         {
             HStack {
                 Text("Change didn't finish. Check this chat before trying again.")
@@ -119,7 +157,7 @@ struct AgentProviderSwitchPreview: View {
     @State private var armedPreviewKey: String?
 
     private func forceKey(_ preview: AgentModeViewModel.ProviderSwitchPreview) -> String {
-        "\(preview.session.tabID.uuidString)|\(preview.destination.rawValue)|\(preview.model)|\(preview.isReview)"
+        "\(preview.tabID.uuidString)|\(preview.destination.rawValue)|\(preview.model)|\(preview.isReview)"
     }
 
     /// View-only copy: never echo transport errors or agent-directed refusal text.

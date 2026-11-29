@@ -34,9 +34,9 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
     }
 
-    func testInvocationBridgeMissingContextFailsClosedWithInjectedDiagnostic() throws {
+    func testInvocationBridgeMissingContextFailsClosedWithInjectedDiagnostic() async throws {
         let diagnostics = InvocationDiagnostics()
-        try MCPInvocationContextBridge.$diagnosticSink.withValue({ diagnostics.record($0) }) {
+        try await MCPInvocationContextBridge.withDiagnosticSink({ diagnostics.record($0) }) {
             try MCPInvocationContextBridge.currentTaskLocal.withValue(nil) {
                 XCTAssertThrowsError(try MCPInvocationContextBridge.require(toolName: "ask_oracle")) { error in
                     XCTAssertEqual(error as? MCPInvocationContextFailure, .missingExpectedContext)
@@ -1612,7 +1612,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         XCTAssertTrue(organizer.setPinned(true, sessionIDs: [target]).isEmpty)
         XCTAssertTrue(organizer.setGroup("Rejected replica group", order: 1, sessionIDs: [target]).isEmpty)
         let archived = await organizer.archive([target], isAuthorized: { _ in true })
-        XCTAssertTrue(archived.isEmpty)
+        XCTAssertTrue(archived.archived.isEmpty)
         XCTAssertEqual(windows.map(\.workspaceManager.workspaces), beforeWorkspaces)
         XCTAssertEqual(windows.map(\.agentModeViewModel.sessionIndex), beforeIndexes)
         XCTAssertEqual(undoTokens, 0)
@@ -1808,7 +1808,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         // one writable physical carrier after its awaited preflight.
         let archived = await organizer.archive([target], isAuthorized: { _ in true })
         XCTAssertEqual(preflightVisits, 1)
-        XCTAssertTrue(archived.isEmpty)
+        XCTAssertTrue(archived.archived.isEmpty)
         XCTAssertEqual(owner.workspaceManager.activeWorkspace, settledOwnerWorkspace)
         XCTAssertEqual(peer.workspaceManager.activeWorkspace, try XCTUnwrap(beforePeerWorkspace))
         XCTAssertEqual(owner.agentModeViewModel.sessionIndex, beforeOwnerIndex)
@@ -2035,8 +2035,9 @@ final class DelegationMembershipCensusTests: XCTestCase {
         XCTAssertEqual(scopes.usageIncludingReservations(usage), usage)
         installCarrierIndex([creator: entry], workspace: workspace, on: replica)
 
-        // Inject legacy corruption only after proving that ordinary admission refused it.
-        contender.testInstallPersistentSessionBinding(sessionID: creator)
+        // Inject a second writer at the same carrier after ordinary admission rejects it.
+        _ = contender.beginPersistentBindingTransition()
+        contender.installPersistentSessionBinding(.init(tabID: contender.tabID, sessionID: creator, workspaceID: workspace.id))
         contender.hasLoadedPersistedState = true
         replica.agentModeViewModel.test_installLiveSession(contender)
         guard case .conflicting = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: creator) else {
@@ -2192,7 +2193,7 @@ final class DelegationMembershipCensusTests: XCTestCase {
         XCTAssertTrue(organizer.setPinned(true, sessionIDs: [sessionID]).isEmpty, context)
         XCTAssertTrue(organizer.setGroup("Must not regroup", order: 1, sessionIDs: [sessionID]).isEmpty, context)
         let archived = await organizer.archive([sessionID], isAuthorized: { _ in true })
-        XCTAssertTrue(archived.isEmpty, context)
+        XCTAssertTrue(archived.archived.isEmpty, context)
         XCTAssertEqual(windows.map(\.workspaceManager.workspaces), beforeWorkspaces, context)
         XCTAssertEqual(windows.map(\.agentModeViewModel.sessionIndex), beforeIndexes, context)
     }

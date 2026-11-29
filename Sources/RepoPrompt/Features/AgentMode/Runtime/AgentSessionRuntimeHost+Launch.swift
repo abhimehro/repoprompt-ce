@@ -35,30 +35,31 @@ extension AgentSessionRuntimeHost {
                   let activation = workspaceActivation, activation.isCurrent,
                   let links = scope.linkExecution, requestIsCurrent(), !route.isClosing
             else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-            let rootIDs = try await activation.loadedRootIDs(for: command, route: route)
-            try Task.checkCancellation()
-            try command.requireCurrent()
-            guard requestIsCurrent() else {
-                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
-            }
-            let resources = try await captureStartupResources(for: command, rootIDs: rootIDs)
+            let resources = try await captureStartupResources(for: command)
             try Task.checkCancellation()
             try command.requireCurrent()
             guard requestIsCurrent(), resources.isCurrent else {
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
             }
-            return try await scope.startup.start(
+            let result = try await scope.startup.start(
                 session: session, initialMessage: message, attachments: attachments,
                 taggedFileAttachments: taggedFileAttachments, codexFallbackContext: codexFallbackContext,
-                autoEffortSelection: autoEffortSelection, directStartOptions: options,
+                autoEffortSelection: autoEffortSelection ?? options.autoEffortSelection, directStartOptions: options,
                 startOutcome: outcome, providerSwitchPreparation: providerSwitchPreparation,
                 claudeCoordinator: claudeCoordinator, links: links,
                 environment: makeStartupEnvironment(resources: resources)
             )
+            if agent == .codexExec, result == nil {
+                let message = "The originating session did not reach Codex dispatch."
+                outcome?.recordStartFailure(message: message)
+                return .preDispatchRejected(message: message)
+            }
+            return result
         } catch {
-            let message = "The originating session or its canonical launch resources are no longer available."
+            let message = (error as? AgentHostWorkspaceResources.Failure)?.errorDescription
+                ?? "The originating session or its canonical launch resources are no longer available."
             outcome?.recordStartFailure(message: message)
-            return .failed(message: message)
+            return .preDispatchRejected(message: message)
         }
     }
 

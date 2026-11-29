@@ -62,24 +62,19 @@ extension AgentComposerActions {
             },
             storeDraft: { tabID, text, sequence in
                 guard isCurrent() else { return }
+                // A departing current-tab editor can deliver a delayed draft write after selection
+                // changes. It no longer has edit authority over a running rewrite's draft.
+                if active, tabID != agentModeVM.currentTabID, agentModeVM.repromptOperations[tabID]?.phase.isBusy == true {
+                    return
+                }
                 agentModeVM.storeDraftText(for: tabID, text, acknowledgingThrough: sequence)
             },
             loadDraft: { tabID in guard isCurrent() else { return .init(text: "", restorationSequence: 0) }
                 return agentModeVM.draftRuntime.loadSnapshot(tabID: tabID)
             },
-            claimSubmit: { attempt in
+            send: { attempt, text in
                 guard isCurrent() else { return .rejected(.missingSession) }
-                return agentModeVM.claimComposerSubmitForImmediatePresentation(attempt, requireActiveTabOwnership: active, presentationStore: composerUI)
-            },
-            executeSubmit: { claim, text in
-                defer { if composerUI !== agentModeVM.ui.composer { composerUI.pendingSubmissions[claim.attempt.id] = nil } }
-                // A successful claim is already canonical authority. Always let its executor
-                // settle/release it, even after UI navigation/close; do not leak an unentered claim.
-                if active { return await agentModeVM.executePresentedComposerSubmitAttempt(text: text, claim: claim) }
-                let result = await agentModeVM.executeComposerSubmitAttempt(text: text, claim: claim, createAndActivateSessionTab: { nil })
-                agentModeVM.finishPresentedComposerSubmitAttempt(claim, result: result)
-                guard isCurrent() else { return .blocked(message: "Delivery uncertain: the session owner changed. Open the session to confirm before resending.") }
-                return result
+                return agentModeVM.enqueuePresentedComposerInput(attempt, text: text, active: active, presentationStore: composerUI)
             },
             cancelRun: { target in guard isCurrent() else { return }
                 _ = await agentModeVM.cancelAgentRun(target: target)
@@ -164,7 +159,7 @@ extension AgentComposerActions {
                 isCurrent() && agentModeVM.canMutateCursorComposerModel(expectedSession: cursorSession, expectedTabID: tabID)
             },
             setAutoEditEnabled: { enabled in guard isCurrent() else { return }
-                if active { agentModeVM.setAutoEditEnabled(enabled) } else if let session = exactSession { _ = agentModeVM.runtimeSessionStore.interactions(routeID: windowID, approvalStore: agentModeVM.applyEditsApprovalStore).setAutoEditEnabled(enabled, for: session) }
+                if active { agentModeVM.setAutoEditEnabled(enabled) } else if let session = exactSession { _ = agentModeVM.interactionRuntime.setAutoEditEnabled(enabled, for: session) }
             },
             setProviderPermissionLevel: { id in guard isCurrent() else { return }
                 agentModeVM.setProviderPermissionLevel(id)
@@ -207,8 +202,7 @@ extension AgentComposerActions {
             submitDraft: send, sendTitle: sendTitle, presentationIdentity: presentationIdentity,
             storeDraft: { _, text, _ in if isCurrent() { store(text) } },
             loadDraft: { _ in .init(text: load(), restorationSequence: 0) },
-            claimSubmit: { _ in .rejected(.missingSession) },
-            executeSubmit: { _, _ in .blocked(message: "Choose a project and use Open & Send to create this human session.") },
+            send: { _, _ in .rejected(.missingSession) },
             cancelRun: { _ in notify("No session is running for this draft.") },
             cancelBackground: { _ in notify("No background work belongs to this unbound draft.") },
             cancelRouting: { _ in notify("No routing operation belongs to this draft.") },

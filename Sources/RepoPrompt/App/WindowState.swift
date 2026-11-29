@@ -87,6 +87,9 @@ struct CoherentWindowTitlePresentation: Equatable {
     let tabID: UUID?
     let workspaceDisplayName: String
     let renderedTitle: String
+    /// Colour of the workspace this title shows; nil for None, System, or no workspace. Resolved
+    /// with the title so the sticker never describes a different workspace than the text.
+    var workspaceColor: WorkspaceColor?
 
     static let appDefault = CoherentWindowTitlePresentation(
         workspaceID: nil,
@@ -94,6 +97,29 @@ struct CoherentWindowTitlePresentation: Equatable {
         workspaceDisplayName: WindowTitleFormatter.defaultTitle,
         renderedTitle: WindowTitleFormatter.defaultTitle
     )
+}
+
+/// The active workspace's title-relevant model facts. A window re-resolves its title only when these
+/// change, so a same-ID edit (colour, rename) repaints while edits to any other workspace — about 40
+/// windows each hold this subscription — emit nothing.
+struct ActiveWorkspaceTitleFacts: Equatable {
+    let name: String
+    let color: WorkspaceColor?
+
+    static func publisher(
+        workspaces: some Publisher<[WorkspaceModel], Never>,
+        activeWorkspaceID: some Publisher<UUID?, Never>
+    ) -> AnyPublisher<ActiveWorkspaceTitleFacts?, Never> {
+        workspaces
+            .combineLatest(activeWorkspaceID)
+            .map { workspaces, activeWorkspaceID in
+                activeWorkspaceID
+                    .flatMap { id in workspaces.first { $0.id == id } }
+                    .map { ActiveWorkspaceTitleFacts(name: $0.name, color: $0.workspaceColor) }
+            }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
 }
 
 enum PendingInteractionSurface {
@@ -217,7 +243,7 @@ class WindowState: ObservableObject {
     // MARK: - Shared Services
 
     /// Single shared MCP service instance across all windows
-    static let sharedMCPService = MCPService()
+    static let sharedMCPService = AppGlobalMCPServiceComposition.transport
 
     // MARK: - Window identification
 
@@ -324,6 +350,9 @@ class WindowState: ObservableObject {
     private var isAgentSidebarCollapsed = false
     /// Narrow titlebar state observed only by the principal toolbar title cluster.
     let agentChatTitleCluster = AgentChatTitleClusterModel(title: WindowTitleFormatter.defaultTitle)
+    /// The workspace colour sticker and its picker, fed from the resolved title; observed only by
+    /// the sticker buttons in the sidebar's titlebar cluster and the leading titlebar accessory.
+    let workspaceSticker = WorkspaceStickerModel()
 
     /// The sticky instance number assigned for this window's workspace, qualified by that workspace.
     /// Installed only by `setWorkspaceInstanceAssignment(_:)`; never allocated here.
@@ -436,7 +465,8 @@ class WindowState: ObservableObject {
             workspaceID: workspaceID,
             tabID: selectedTab?.id,
             workspaceDisplayName: label,
-            renderedTitle: WindowTitleFormatter.applyingOverseerPrefix(to: baseTitle, isOverseer: isOverseer)
+            renderedTitle: WindowTitleFormatter.applyingOverseerPrefix(to: baseTitle, isOverseer: isOverseer),
+            workspaceColor: workspace.isSystemWorkspace ? nil : workspace.workspaceColor
         )
     }
 
@@ -453,6 +483,7 @@ class WindowState: ObservableObject {
         case activeComposeTabChanged
         case agentSessionNameChanged
         case agentSessionOverseerProjectionChanged
+        case activeWorkspaceModelChanged
         case explicit
         case unspecified
     }
@@ -559,15 +590,25 @@ class WindowState: ObservableObject {
         isClosing || WindowStatesManager.shared.isTerminating
     }
 
+    private var detachedAgentExecutionAtClose: (
+        host: AgentSessionRuntimeHost, switchProvider: AgentModeWorkspaceSwitchSessionProvider?
+    )?
+    private var isRequestingWorkspaceDeletionClose = false
+
     func beginClose(preservingOversightIntent: Bool = true) {
         guard !isClosing else { return }
         let manager = windowStatesManager ?? WindowStatesManager.shared
         if !manager.isTerminating, preservingOversightIntent {
             AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: windowID)
         }
-        if !isPreparedSessionOwner { manager.detachPreparedRuntimeCarriers(from: self) }
         isClosing = true
-        agentModeViewModel.closeOracleBackgroundWindowAdmission()
+        if !manager.isTerminating, !isPreparedSessionOwner, preservingOversightIntent, !isRequestingWorkspaceDeletionClose,
+           let host = agentModeViewModel.detachExecutionForWindowClose()
+        {
+            detachedAgentExecutionAtClose = (host, workspaceManager.agentSwitchSessionProvider)
+        } else {
+            agentModeViewModel.closeOracleBackgroundWindowAdmission()
+        }
         failUnstartedCommandsForWindowClose()
 
         if !manager.isTerminating, !isPreparedSessionOwner {
@@ -675,6 +716,14 @@ class WindowState: ObservableObject {
             await domainWorkspacePresentationBridge?.stopAndJoinForTesting()
         }
 
+        convenience init(domainRuntime: MCPDomainRuntime, visibleAgentProviderResources: AgentRunProviderComposition, mcpTransport: MCPService) {
+            self.init(
+                contextBuilderProviderFactory: nil, loadStoredAPISettingsDataOnInit: false,
+                codexModelPollingService: .shared, automaticProviderModelDiscoveryEnabled: false,
+                domainRuntimeOverride: domainRuntime, visibleAgentProviderResources: visibleAgentProviderResources, mcpTransport: mcpTransport
+            )
+        }
+
         func restartDomainWorkspaceProjectionForTesting() {
             domainWorkspacePresentationBridge?.start()
         }
@@ -734,68 +783,9 @@ class WindowState: ObservableObject {
 
     #endif
 
-    /// Runtime composition only: no NSWindow, restore claim, UI registration or automatic provider
-    /// reconnect. The borrowed workspace is an immutable placement projection, not a document owner.
-    static func makePreparedSessionOwner(
-        workspace: WorkspaceModel,
-        borrowing source: WindowState,
-        agentModeViewModelFactory: WindowStateCompositionFactory.AgentModeViewModelFactory? = nil
-    ) -> WindowState {
-        guard let settingsLease = APISettingsRuntimeLease.acquire(from: source.apiSettingsViewModel) else {
-            preconditionFailure("Prepared owner requires live settings")
-        }
-        return WindowState(
-            contextBuilderProviderFactory: nil, loadStoredAPISettingsDataOnInit: false,
-            codexModelPollingService: .shared, domainRuntimeOverride: source.compositionDomainRuntime,
-            keyManager: source.keyManager,
-            agentModeViewModelFactory: agentModeViewModelFactory, sessionRuntimeWorkspace: workspace,
-            borrowedAPISettingsViewModel: source.apiSettingsViewModel,
-            managedSettingsLease: settingsLease
-        )
-    }
-
-    let isPreparedSessionOwner: Bool
-    private let compositionDomainRuntime: MCPDomainRuntime?
-    private var didReleaseManagedSettings = false
-    private let managedSettingsLease: APISettingsRuntimeLease?
-    private var preparedSessionTeardownTask: Task<Bool, Never>?
-    var isPreparedSessionTeardownInFlight: Bool {
-        preparedSessionTeardownTask != nil
-    }
-
-    /// Retire the private route and its provider/session work, not the app-wide MCP listener or
-    /// borrowed API settings. This owner has no window settings or placement document to persist.
-    @discardableResult
-    func tearDownPreparedSessionOwner() async -> Bool {
-        guard isPreparedSessionOwner else { return false }
-        if let preparedSessionTeardownTask { return await preparedSessionTeardownTask.value }
-        if didReleaseManagedSettings { return true }
-        agentModeViewModel.beginPreparedOversightRetirement()
-        beginClose()
-        let task = Task { @MainActor in
-            // beginClose cancels reconciliation; join it before releasing this private owner so a
-            // late root load cannot outlive failed-command cleanup and observe a removed repository.
-            await self.workspaceManager.awaitRootReconciliationShutdown()
-            guard await self.agentModeViewModel.finishPreparedOversightRuntime() else { return false }
-            await self.mcpServer.unregisterDomainRoutingWindow()
-            self.mcpServer.stopServiceObservation()
-            await self.promptManager.gitViewModel.shutdownForWindowClose()
-            self.aiQueriesService.cancelQuery()
-            guard self.agentModeViewModel.releasePreparedOversightWriterAfterDrain() else { return false }
-            // This adapter has no visible window. Retire its private roots/observers as well as
-            // the writer; do not leave metadata reconciliation running until eventual deallocation.
-            await self.workspaceFilesViewModel.unloadAllRootFolders()
-            if !self.didReleaseManagedSettings {
-                self.didReleaseManagedSettings = true
-                self.managedSettingsLease?.release()
-            }
-            return true
-        }
-        preparedSessionTeardownTask = task
-        let saved = await task.value
-        preparedSessionTeardownTask = nil
-        return saved
-    }
+    /// Compatibility for visible-presentation lifetime callers pending their census cleanup.
+    /// All WindowStates are now presenters; saved execution never constructs one.
+    let isPreparedSessionOwner = false
 
     private init(
         contextBuilderProviderFactory: ContextBuilderAgentViewModel.ProviderFactory?,
@@ -807,19 +797,15 @@ class WindowState: ObservableObject {
         domainRuntimeOverride: MCPDomainRuntime?,
         keyManager injectedKeyManager: KeyManager? = nil,
         agentModeViewModelFactory: WindowStateCompositionFactory.AgentModeViewModelFactory? = nil,
-        sessionRuntimeWorkspace: WorkspaceModel? = nil,
-        borrowedAPISettingsViewModel: APISettingsViewModel? = nil,
-        managedSettingsLease: APISettingsRuntimeLease? = nil
+        visibleAgentProviderResources: AgentRunProviderComposition? = nil,
+        mcpTransport: MCPService? = nil
     ) {
-        self.managedSettingsLease = managedSettingsLease
-        isPreparedSessionOwner = sessionRuntimeWorkspace != nil
-        compositionDomainRuntime = domainRuntimeOverride
         // Assign a unique window ID
         windowID = WindowState.allocateWindowID()
         let manager = WindowStatesManager.shared
 
-        let claimedInitialRefreshDeferral = sessionRuntimeWorkspace == nil ? manager.claimInitialRefreshDeferralForNewWindow() : nil
-        let deferredInitialAgentSystemWorkspaceRefresh = sessionRuntimeWorkspace != nil || claimedInitialRefreshDeferral != nil
+        let claimedInitialRefreshDeferral = manager.claimInitialRefreshDeferralForNewWindow()
+        let deferredInitialAgentSystemWorkspaceRefresh = claimedInitialRefreshDeferral != nil
         claimedInitialRefreshDeferralID = claimedInitialRefreshDeferral?.id
         claimedInitialRefreshDeferralWaiterID = claimedInitialRefreshDeferral?.waiterID
 
@@ -830,7 +816,7 @@ class WindowState: ObservableObject {
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
             deferredInitialAgentSystemWorkspaceRefresh: deferredInitialAgentSystemWorkspaceRefresh,
-            sharedMCPService: Self.sharedMCPService,
+            sharedMCPService: mcpTransport ?? Self.sharedMCPService,
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
             keyManager: injectedKeyManager,
@@ -840,8 +826,7 @@ class WindowState: ObservableObject {
             automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
             codexModelPollingService: codexModelPollingService,
             agentModeViewModelFactory: agentModeViewModelFactory,
-            sessionRuntimeWorkspace: sessionRuntimeWorkspace,
-            borrowedAPISettingsViewModel: borrowedAPISettingsViewModel
+            visibleAgentProviderResources: visibleAgentProviderResources
         )
         compositionSpan.end()
 
@@ -868,9 +853,12 @@ class WindowState: ObservableObject {
         workspaceManager = composition.workspaceManager
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
 
-        // A prepared session is deliberately absent from the UI window/restore registry. The
-        // ordinary run, save, endpoint and MCP owners above are retained without UI startup work.
-        if isPreparedSessionOwner { return }
+        workspaceSticker.onSelectColor = { [weak self] workspaceID, color in
+            self?.setTitleWorkspaceColor(color, expectedWorkspaceID: workspaceID)
+        }
+        workspaceManager.isUnusedAutomaticChat = { [weak oracleViewModel] id in
+            oracleViewModel?.isUnusedImplicitDefaultChat(id) == true
+        }
 
         // Set up additional actions
         oracleViewModel.setupSendPromptAction()
@@ -968,6 +956,17 @@ class WindowState: ObservableObject {
                 self?.requestWindowTitleUpdate(reason: .workspaceChanged)
             }
             .store(in: &cancellables)
+        // Same-ID model edits (colour, rename) do not republish the active ID. The initial value is
+        // covered by the active-ID subscription above.
+        ActiveWorkspaceTitleFacts.publisher(
+            workspaces: workspaceManager.$workspaces,
+            activeWorkspaceID: workspaceManager.$activeWorkspaceID
+        )
+        .dropFirst()
+        .sink { [weak self] _ in
+            self?.requestWindowTitleUpdate(reason: .activeWorkspaceModelChanged)
+        }
+        .store(in: &cancellables)
         // A queued owner adoption ends when the pane publishes its installed target (awaiting owner →
         // owner); reevaluate a title retained for it. Stable targets do not retrigger on content.
         agentModeViewModel.ui.transcript.$snapshot
@@ -1079,6 +1078,7 @@ class WindowState: ObservableObject {
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
             let oldWindow = nsWindow
+            dismissStickerPickerBeforeLosingAnchor()
             detachTitlebarAccessoryControllers(from: oldWindow)
             nsWindow = nil
             removeFocusObservers()
@@ -1104,6 +1104,7 @@ class WindowState: ObservableObject {
         }
 
         if let oldWindow = nsWindow, oldWindow !== window {
+            dismissStickerPickerBeforeLosingAnchor()
             detachTitlebarAccessoryControllers(from: oldWindow)
         }
         nsWindow = window
@@ -1124,6 +1125,13 @@ class WindowState: ObservableObject {
         // Install Agent mode titlebar accessory if requested before window was attached
         applyAgentTitlebarAccessoryIfPossible()
         StartupPhaseLog.mark(.windowAttached, window: windowID)
+    }
+
+    /// A live detach or window replacement removes the sticker's anchors, and the next window's
+    /// hosts must not inherit an open picker. A true close publishes nothing.
+    private func dismissStickerPickerBeforeLosingAnchor() {
+        guard !shouldSuppressObservationSideEffects else { return }
+        workspaceSticker.dismissPicker()
     }
 
     private func configureWindowChrome(for window: NSWindow) {
@@ -1172,6 +1180,7 @@ class WindowState: ObservableObject {
                 guard let self else { return }
                 let appIsActive = NSApplication.shared.isActive
                 scheduleFocusUpdate(appIsActive)
+                if appIsActive { workspaceManager.refreshWorkspaceOpeningAvailability() }
             }
             .store(in: &focusCancellables)
 
@@ -1187,6 +1196,7 @@ class WindowState: ObservableObject {
             .sink { [weak self, weak window] _ in
                 guard let self, let window else { return }
                 scheduleFocusUpdate(window.isKeyWindow)
+                if window.isKeyWindow { workspaceManager.refreshWorkspaceOpeningAvailability() }
             }
             .store(in: &focusCancellables)
 
@@ -1363,7 +1373,7 @@ class WindowState: ObservableObject {
             if await MainActor.run(body: { agentModeViewModel.shouldSwallowNewSessionClick(for: activeTabID) }) {
                 return
             }
-            await agentModeViewModel.createAndActivateSessionTab()
+            await agentModeViewModel.openNewAgentComposer()
         }
     }
 
@@ -1412,6 +1422,10 @@ class WindowState: ObservableObject {
     }
 
     func requestClose(authorization: WindowCloseAuthorization? = nil) {
+        // A vetoed deletion close must not turn a subsequent ordinary close into retirement.
+        let wasRequestingDeletionClose = isRequestingWorkspaceDeletionClose
+        isRequestingWorkspaceDeletionClose = wasRequestingDeletionClose || authorization?.source == .workspaceDelete
+        defer { isRequestingWorkspaceDeletionClose = wasRequestingDeletionClose }
         if let authorization {
             closeCoordinator.enqueueAuthorization(authorization)
         }
@@ -1602,6 +1616,35 @@ class WindowState: ObservableObject {
             title: displayedWindowTitle,
             showsChatOptions: currentAgentTitlebarChatOptionsTarget() != nil
         )
+        let stickerVisibilityChanged = workspaceSticker.update(
+            workspaceID: titleColorableWorkspace()?.id,
+            color: coherentTitlePresentation.workspaceColor
+        )
+        // The collapsed accessory's width depends on whether it shows the sticker.
+        if stickerVisibilityChanged, isAgentSidebarCollapsed {
+            applyAgentTitlebarAccessoryIfPossible()
+        }
+    }
+
+    /// The workspace the installed title shows, when it can be coloured (not System).
+    private func titleColorableWorkspace() -> WorkspaceModel? {
+        guard let workspaceID = coherentTitlePresentation.workspaceID,
+              let workspace = workspaceManager.workspace(withID: workspaceID),
+              !workspace.isSystemWorkspace
+        else { return nil }
+        return workspace
+    }
+
+    /// Sticker picker action: colours the workspace whose name the title shows, only while it is
+    /// still the workspace the picker was opened for. Once the title shows another workspace the
+    /// click writes nothing; while a switch is still pending the title still shows the original
+    /// workspace, so the click colours that one.
+    func setTitleWorkspaceColor(_ color: WorkspaceColor?, expectedWorkspaceID: UUID) {
+        guard !isClosing,
+              let workspace = titleColorableWorkspace(),
+              workspace.id == expectedWorkspaceID
+        else { return }
+        workspaceManager.setWorkspaceColor(workspace, color: color)
     }
 
     private func toggleAgentChatPinFromTitlebar(target: AgentChatOptionsMenuTarget) {
@@ -1771,6 +1814,8 @@ class WindowState: ObservableObject {
         } else {
             wantsAgentTitlebarAccessory = false
             agentNewSessionAction = nil
+            // Leaving Agent mode hides both sticker hosts; an open picker must not survive the return.
+            workspaceSticker.dismissPicker()
             removeAgentTitlebarAccessory()
             refreshAgentChatTitleCluster()
         }
@@ -1780,6 +1825,8 @@ class WindowState: ObservableObject {
     func setAgentSidebarCollapsed(_ collapsed: Bool) {
         guard isAgentSidebarCollapsed != collapsed else { return }
         isAgentSidebarCollapsed = collapsed
+        // The sticker moves to the other host, so an open picker would lose its anchor.
+        workspaceSticker.dismissPicker()
         applyAgentTitlebarAccessoryIfPossible()
     }
 
@@ -1804,6 +1851,7 @@ class WindowState: ObservableObject {
         if let existing = agentTitlebarAccessory {
             existing.update(
                 isSidebarCollapsed: isAgentSidebarCollapsed,
+                workspaceSticker: workspaceSticker,
                 onToggleSidebar: toggleSidebar,
                 onNewSession: action
             )
@@ -1813,6 +1861,7 @@ class WindowState: ObservableObject {
         } else {
             let accessory = AgentModeTitlebarAccessoryViewController(
                 isSidebarCollapsed: isAgentSidebarCollapsed,
+                workspaceSticker: workspaceSticker,
                 onToggleSidebar: toggleSidebar,
                 onNewSession: action
             )
@@ -2303,75 +2352,45 @@ class WindowState: ObservableObject {
     }
 
     @MainActor
-    func routeToAgentSession(_ route: AgentSessionDeepLinkRoute) async -> AgentSessionRouteResult {
-        await waitForWorkspaceInitializationForRouting()
-
-        guard let targetWorkspace = workspaceManager.workspace(withID: route.workspaceID) else {
-            return .workspaceUnavailable
+    func routeToAgentSession(_ route: AgentSessionDeepLinkRoute, validatedWorkspace: WorkspaceModel) async -> AgentSessionRouteResult {
+        let departure = workspaceManager.activeWorkspaceID
+        func canNavigate() -> Bool {
+            !Task.isCancelled && !isClosing && !hasUnfinishedRestoreExecution && workspaceManager.isInitialized
+                && !workspaceManager.isSwitchingWorkspace && workspaceManager.activeWorkspaceSwitch == nil
         }
+        guard canNavigate(), validatedWorkspace.id == route.workspaceID else { return .workspaceUnavailable }
+        let workspace = departure == route.workspaceID ? workspaceManager.activeWorkspace : validatedWorkspace
+        guard let workspace, workspace.id == route.workspaceID,
+              !workspace.composeTabsDecodeWasLossy else { return .workspaceUnavailable }
+        guard AppDeepLinkRouter.containsAgentDeepLinkTab(route.tabID, in: workspace) else { return .tabUnavailable }
 
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        if let window = nsWindow {
-            window.makeKeyAndOrderFront(nil)
-        } else {
-            focusWindowIfPossible()
-        }
-
-        if workspaceManager.activeWorkspaceID != route.workspaceID {
-            let switchResult = await workspaceManager.requestWorkspaceSwitch(to: targetWorkspace, saveState: true)
+        focusWindowIfPossible()
+        guard canNavigate(), workspaceManager.activeWorkspaceID == departure else { return .workspaceUnavailable }
+        if departure != route.workspaceID {
+            let switchResult = await requestAgentDeepLinkWorkspaceSwitch(to: workspace)
             if !switchResult.didSwitch {
                 return .workspaceSwitchBlocked(switchResult.message)
             }
         }
 
-        guard let activeWorkspace = workspaceManager.activeWorkspace,
-              activeWorkspace.id == route.workspaceID
-        else {
-            return .workspaceUnavailable
+        guard canNavigate(), workspaceManager.activeWorkspaceID == route.workspaceID else { return .workspaceUnavailable }
+        let result = await navigateAgentDeepLinkTab(route.tabID, sessionID: route.sessionID, workspaceID: route.workspaceID) { [weak self] in
+            self?.finishAgentRoutePresentation(route)
         }
+        guard result == .routed else { return result }
+        guard canNavigate(), let activeWorkspace = workspaceManager.activeWorkspace,
+              activeWorkspace.id == route.workspaceID else { return .workspaceUnavailable }
+        guard AppDeepLinkRouter.containsAgentDeepLinkTab(route.tabID, in: activeWorkspace) else { return .tabUnavailable }
+        finishAgentRoutePresentation(route)
+        return .routed
+    }
 
-        let tabIsActive = activeWorkspace.composeTabs.contains(where: { $0.id == route.tabID })
-        let tabIsStashed = activeWorkspace.stashedTabs.contains(where: { $0.tab.id == route.tabID })
-        guard tabIsActive || tabIsStashed else {
-            return .tabUnavailable
-        }
-
-        if let sessionID = route.sessionID {
-            let activationResult = await agentModeViewModel.activateRoutedAgentSession(
-                tabID: route.tabID,
-                sessionID: sessionID,
-                workspace: activeWorkspace
-            )
-            guard activationResult == .ready else {
-                return agentSessionRouteResult(for: activationResult)
-            }
-        }
-
-        if tabIsStashed {
-            guard await promptManager.restoreStashedComposeTab(containingTabID: route.tabID) != nil else {
-                return .tabUnavailable
-            }
-        } else if promptManager.activeComposeTabID != route.tabID {
-            await promptManager.switchComposeTab(route.tabID)
-        }
-
-        guard promptManager.activeComposeTabID == route.tabID else {
-            return .tabUnavailable
-        }
-        guard let finalWorkspace = workspaceManager.activeWorkspace,
-              finalWorkspace.id == route.workspaceID
-        else {
-            return .workspaceUnavailable
-        }
-        let finalActivationResult = await agentModeViewModel.activateRoutedAgentSession(
-            tabID: route.tabID,
-            sessionID: route.sessionID,
-            workspace: finalWorkspace
-        )
-        guard finalActivationResult == .ready else {
-            return agentSessionRouteResult(for: finalActivationResult)
-        }
-
+    private func finishAgentRoutePresentation(_ route: AgentSessionDeepLinkRoute) {
+        guard !Task.isCancelled, !isClosing, !hasUnfinishedRestoreExecution, workspaceManager.isInitialized,
+              !workspaceManager.isSwitchingWorkspace, workspaceManager.activeWorkspaceSwitch == nil,
+              let activeWorkspace = workspaceManager.activeWorkspace, activeWorkspace.id == route.workspaceID,
+              AppDeepLinkRouter.containsAgentDeepLinkTab(route.tabID, in: activeWorkspace),
+              promptManager.activeComposeTabID == route.tabID else { return }
         if let window = nsWindow {
             window.makeKeyAndOrderFront(nil)
         } else {
@@ -2380,21 +2399,102 @@ class WindowState: ObservableObject {
         if route.interactionID != nil {
             agentModeViewModel.notificationAttention.revealRequests.send(route.tabID)
         }
+    }
+
+    func navigateAgentDeepLinkTab(
+        _ tabID: UUID, sessionID: UUID?, workspaceID: UUID, workspaceLink: Bool = false,
+        existingVisitIntent: UUID? = nil, onDeferredSuccess: (@MainActor () -> Void)? = nil
+    ) async -> AgentSessionRouteResult {
+        guard !isClosing, !Task.isCancelled, !workspaceManager.isSwitchingWorkspace,
+              let activeWorkspace = workspaceManager.activeWorkspace,
+              activeWorkspace.id == workspaceID
+        else {
+            return .workspaceUnavailable
+        }
+
+        let tabIsActive = activeWorkspace.composeTabs.contains(where: { $0.id == tabID })
+        let tabIsStashed = activeWorkspace.stashedTabs.contains(where: { $0.tab.id == tabID })
+        guard tabIsActive || tabIsStashed else {
+            return .tabUnavailable
+        }
+
+        let visitRegistry = workspaceLink || workspaceManager.isSessionRuntimeProjection ? nil : agentModeViewModel.preparedSessionRuntimes
+        let visitSessionID = sessionID ?? workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID)
+        let visitIntent = existingVisitIntent ?? visitSessionID.flatMap { visitRegistry?.beginRuntimeVisitIntent($0) }
+        func visitIsCurrent() -> Bool {
+            guard let visitSessionID, let visitRegistry else { return true }
+            return visitRegistry.isRuntimeVisitIntentCurrent(visitSessionID, intent: visitIntent)
+        }
+        let resume: @MainActor (UUID) async -> Void = { [weak self] intent in
+            guard let self else { return }
+            let result = await navigateAgentDeepLinkTab(
+                tabID, sessionID: sessionID, workspaceID: workspaceID, existingVisitIntent: intent, onDeferredSuccess: onDeferredSuccess
+            )
+            if result == .routed { onDeferredSuccess?() }
+        }
+
+        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        let preparedTarget = visitSessionID.flatMap { visitRegistry?.hasPreparedRuntime($0) == true ? $0 : nil }
+        if let target = sessionID ?? preparedTarget {
+            let activationResult = await agentModeViewModel.activateRoutedAgentSession(
+                tabID: tabID,
+                sessionID: target,
+                workspace: activeWorkspace,
+                workspaceLink: workspaceLink,
+                restoringStashedCarrier: tabIsStashed && !tabIsActive,
+                visitIntent: visitIntent,
+                resumePreparedVisit: resume
+            )
+            guard activationResult == .ready else {
+                return agentSessionRouteResult(for: activationResult)
+            }
+        }
+
+        if workspaceLink, isClosing || Task.isCancelled || workspaceManager.activeWorkspaceID != workspaceID || workspaceManager.isSwitchingWorkspace {
+            return .workspaceUnavailable
+        }
+        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        if tabIsStashed {
+            guard await promptManager.restoreStashedComposeTab(containingTabID: tabID) != nil else {
+                return .tabUnavailable
+            }
+        } else if promptManager.activeComposeTabID != tabID {
+            await promptManager.switchComposeTab(tabID)
+        }
+
+        guard promptManager.activeComposeTabID == tabID else {
+            return .tabUnavailable
+        }
+        guard let finalWorkspace = workspaceManager.activeWorkspace,
+              finalWorkspace.id == workspaceID
+        else {
+            return .workspaceUnavailable
+        }
+        if workspaceLink { return .routed }
+        guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        let finalActivationResult = await agentModeViewModel.activateRoutedAgentSession(
+            tabID: tabID,
+            sessionID: sessionID,
+            workspace: finalWorkspace,
+            visitIntent: visitIntent,
+            resumePreparedVisit: resume
+        )
+        guard finalActivationResult == .ready else {
+            return agentSessionRouteResult(for: finalActivationResult)
+        }
         return .routed
+    }
+
+    func requestAgentDeepLinkWorkspaceSwitch(to workspace: WorkspaceModel) async -> WorkspaceSwitchResult {
+        await workspaceManager.requestWorkspaceSwitch(
+            to: workspace, saveState: true, reason: WorkspaceManagerViewModel.agentDeepLinkSwitchReason
+        )
     }
 
     /// Whether the given agent session is the transcript the user is looking at in this window.
     func isAgentSessionVisible(tabID: UUID, sessionID: UUID?) -> Bool {
         guard !isClosing, isCurrentlyFocused else { return false }
         return agentModeViewModel.isAgentSessionDisplayed(tabID: tabID, sessionID: sessionID)
-    }
-
-    @MainActor
-    private func waitForWorkspaceInitializationForRouting() async {
-        guard !workspaceManager.isInitialized else {
-            return
-        }
-        await workspaceManager.awaitInitialized()
     }
 
     private func agentSessionRouteResult(for activationResult: AgentRouteSessionActivationResult) -> AgentSessionRouteResult {
@@ -3151,7 +3251,14 @@ class WindowState: ObservableObject {
 
     func tearDown() async {
         beginClose()
-        if !WindowStatesManager.shared.isTerminating { await agentModeViewModel.joinOracleBackgroundWindowDrain() }
+        // The retained host drain joins its own Oracle producers. Waiting here would delay
+        // starting that drain and skip its bounded observation when the window closes.
+        let detachedAgentHost = detachedAgentExecutionAtClose?.host
+        if detachedAgentHost == nil, !WindowStatesManager.shared.isTerminating,
+           agentModeViewModel.runtimeHost.workspaceActivation == nil
+        {
+            await agentModeViewModel.joinOracleBackgroundWindowDrain()
+        }
         // Join cancelled startup before saves/root drains so it cannot publish or hydrate late.
         await workspaceManager.awaitInitialWorkspaceActivationCompletion()
         await workspaceManager.awaitPostSwitchGitDataLoadShutdown()
@@ -3178,7 +3285,11 @@ class WindowState: ObservableObject {
         // a long-lived subscription, so explicit cancellation is required to bound closed-window
         // memory and prevent stale windows from multiplying catalog snapshot work.
         domainWorkspacePresentationBridge?.stop()
-        await mcpServer.unregisterDomainRoutingWindow()
+        // A shared route belongs to the lease owner, not this teardown. In particular a
+        // timed-out retirement waiter must not revoke routing needed by the retained host.
+        let mayDisposePresentationRoute = !mcpServer.routeResources.isLeaseManaged
+            && detachedAgentHost?.route !== mcpServer.routeResources
+        if mayDisposePresentationRoute { await mcpServer.unregisterDomainRoutingWindow() }
         mcpServer.stopServiceObservation()
 
         // App-level termination already coordinates agent/session and MCP shutdown.
@@ -3189,12 +3300,17 @@ class WindowState: ObservableObject {
         }
 
         await contextBuilderAgentViewModel.cancelAllActiveRuns()
-        await workspaceManager.cancelActiveSessions()
-        await agentModeViewModel.prepareForWindowClose()
-        WorkspaceApprovalManager.shared.cancelPending(forWindowID: windowID)
+        await workspaceManager.cancelActiveSessions(excluding: detachedAgentExecutionAtClose?.switchProvider)
+        if detachedAgentHost == nil {
+            await agentModeViewModel.retireRuntimeForClosingOrQuit()
+        }
+        // Independent host approvals are keyed to their own route. If the route is shared,
+        // the host's exact interaction owner, not this closing window, settles those requests.
+        if detachedAgentHost?.routeID != windowID {
+            WorkspaceApprovalManager.shared.cancelPending(forWindowID: windowID)
+        }
 
-        // Stop the local MCP server
-        await mcpServer.stopServer()
+        if mayDisposePresentationRoute { await mcpServer.stopServer() }
 
         // Cancel any ongoing AI query
         aiQueriesService.cancelQuery()

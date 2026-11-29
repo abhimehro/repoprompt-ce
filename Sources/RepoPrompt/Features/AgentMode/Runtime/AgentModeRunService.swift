@@ -45,6 +45,7 @@ final class AgentModeRunService {
         let childAgentRunWaitDrainTimeoutSeconds: TimeInterval
         /// Pinned by executable-host composition, never resolved from the selected window.
         var routingOwner: MCPHostRouteResources?
+        var originatingContextSource: (() -> MCPHostRouteResources.ProviderContextSource?)?
     }
 
     /// Neutral command/cancellation contracts shared with the direct/headless
@@ -320,7 +321,7 @@ final class AgentModeRunService {
             }
         }
         guard case .restored = origin.requirement, origin.writer.session === session, origin.isCurrent,
-              providerLaunchInput?.isCurrent(for: session) != false
+              startOutcome?.allowsStartup() != false, providerLaunchInput?.isCurrent(for: session) != false
         else {
             startOutcome?.recordStartFailure(message: nil)
             return .completed(nil)
@@ -335,6 +336,10 @@ final class AgentModeRunService {
             return .completed(session.selectedAgent == .codexExec ? .preDispatchRejected(message: message) : nil)
         }
         let selectedAgent = session.selectedAgent
+        guard providerControlCommand?.claudeWakeCompaction?.isCurrent(for: session) != false else {
+            startOutcome?.recordStartFailure(message: nil)
+            return .completed(nil)
+        }
         if let selfCompactDispatchID {
             guard session.selfCompactState.active?.id == selfCompactDispatchID.requestID,
                   selfCompactDispatchID.stage == .note
@@ -356,7 +361,6 @@ final class AgentModeRunService {
             startOutcome?.recordStartFailure(message: message)
             return .completed(nil)
         }
-        let runtimePermission = dependencies.providerRuntimePermissionResolver(selectedAgent, session.permissionProfile)
         let workspacePath: String?
         do {
             workspacePath = try workspace.resolve(bindings: session.worktreeBindings)
@@ -386,12 +390,14 @@ final class AgentModeRunService {
                 fallbackContext: codexFallbackContext,
                 autoEffortSelection: autoEffortSelection,
                 selfCompactDispatchID: selfCompactDispatchID,
-                stopFence: stopFence
+                stopFence: stopFence,
+                startOutcome: startOutcome
             )
             startOutcome?.record(codexOutcome: outcome)
             return .completed(outcome)
         }
 
+        let runtimePermission = dependencies.providerRuntimePermissionResolver(selectedAgent, session.permissionProfile)
         let acpRunRequest = session.acpRunInput.makeRequest(
             workspacePath: workspacePath,
             attachments: attachments,
@@ -406,6 +412,8 @@ final class AgentModeRunService {
         let allowsAgentExternalControlTools = session.mcpControlContext != nil && session.parentSessionID == nil
         let claudeProcess = session.claudeController as? ClaudeCompatibleNativeSessionAdapter
         let acpProcess = session.acpController
+        let routingOwner = dependencies.routingOwner
+        let originatingContextSource = dependencies.originatingContextSource?()
         let makeLease: (_ runID: UUID) -> MCPBootstrapLease = { runID in
             self.dependencies.bindPendingOracleReviewContext(tabID, runID)
             let leaseSpec = MCPBootstrapLeaseSpec.agentMode(
@@ -423,7 +431,8 @@ final class AgentModeRunService {
                 mcpServerEnabler: mcpServerEnabler,
                 policyInstaller: MCPBootstrapLease.agentModePolicyInstaller(connectionPolicyInstaller),
                 expectedPIDPolicyArmer: expectedPIDPolicyArmer,
-                routingOwner: self.dependencies.routingOwner,
+                routingOwner: routingOwner,
+                originatingContextSource: originatingContextSource,
                 processRegistrationProvider: {
                     if selectedAgent.usesClaudeNativeRuntime { return await claudeProcess?.routingProcessRegistration() }
                     if selectedAgent.acpProviderID != nil { return await acpProcess?.routingProcessRegistration() }
@@ -470,7 +479,8 @@ final class AgentModeRunService {
                 providerControlCommand: providerControlCommand,
                 makeLease: makeLease,
                 stopFence: stopFence,
-                localComposerCandidate: localComposerCandidate
+                localComposerCandidate: localComposerCandidate,
+                initialUserItemID: initialUserItemID
             )
             if let resources {
                 return .resources(resources)
@@ -795,7 +805,14 @@ final class AgentModeRunService {
                     )
                     return
                 }
-                let writeReceipt = ACPAgentSessionController.PromptWriteReceipt()
+                let managedSinks = steeringBatch.compactMap { $0.managed?.sink }
+                let writeReceipt = ACPAgentSessionController.PromptWriteReceipt {
+                    Task { @MainActor in
+                        for sink in managedSinks {
+                            sink.resolve(.delivered(.providerPromptWritten))
+                        }
+                    }
+                }
                 let sent = await submitActiveACPPromptIfSupported(
                     session: session,
                     messageForRun: augmentedSteeringText.text,
@@ -823,15 +840,15 @@ final class AgentModeRunService {
                     // after the provider has received the prompt: never restore or requeue that
                     // text, remove its row, or release a managed idempotency key for retry.
                     releaseSupersedingProtectionIfUnused()
-                    for item in steeringBatch {
-                        item.managed?.sink.resolve(.unconfirmed(
-                            message: "The ACP prompt was written, but RepoPrompt could not confirm its completion. Read the session before retrying."
-                        ))
+                    for sink in managedSinks {
+                        sink.resolve(.delivered(.providerPromptWritten))
                     }
                     return
                 }
                 if sent {
-                    steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.steered)) }
+                    for sink in managedSinks {
+                        sink.resolve(.delivered(.providerPromptWritten))
+                    }
                     await hooks.continuation.signalMCPInstructionDelivered(session)
                 }
                 if !sent {
@@ -1762,7 +1779,7 @@ final class AgentModeRunService {
         let expectedRunID = session.runID
         let provider = session.provider
         let acpController = session.acpController
-        let hasAttemptTerminalResources = session.runAttemptTerminalResources?.ownership == ownership
+        let hasAttemptTerminalResources = session.runLifecycle.hasTerminalResources(for: ownership)
         let codexCancellationTarget = session.selectedAgent == .codexExec
             ? dependencies.codexCoordinator.captureCodexCancellationTarget(
                 session,

@@ -86,6 +86,7 @@ struct AgentSessionLinkMCPToolService {
             _ operation: @escaping HeartbeatOperation
         ) async throws -> Value
 
+    var resolveCanonicalObserverEndpoint: ((RequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity?)?
     var captureWaitInput: () -> DomainAgentSessionLinkWaitInput? = { AgentSessionLinkWaitCallOrigin.current }
     // Deliberately fail-closed by default: never fall back to the generic recovery resolver.
     var resolveModelObserverEndpoint: (RequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? = { _ in nil }
@@ -308,11 +309,14 @@ struct AgentSessionLinkMCPToolService {
                 "result": .string("attention_queue_full"),
                 "accepted": .bool(false)
             ])
-        case let .ambiguous(candidateObserverSessionIDs, omittedCandidateCount):
+        case let .ambiguous(candidates, omittedCandidateCount):
             var payload: [String: Value] = ["result": .string("ambiguous_observer")]
-            if let candidateObserverSessionIDs {
+            if let candidates {
                 payload["candidate_observer_session_ids"] = .array(
-                    candidateObserverSessionIDs.map { .string($0.uuidString) }
+                    candidates.map { .string($0.sessionID.uuidString) }
+                )
+                payload["candidate_observer_session_names"] = .array(
+                    candidates.map { AgentMCPToolHelpers.stringOrNull($0.displayName) }
                 )
                 payload["omitted_candidate_count"] = .int(omittedCandidateCount)
             }
@@ -556,6 +560,10 @@ struct AgentSessionLinkMCPToolService {
         -> DomainAgentSessionLinkEndpointIdentity
     {
         let metadata = await captureRequestMetadata()
+        if let resolveCanonicalObserverEndpoint {
+            guard let endpoint = await resolveCanonicalObserverEndpoint(metadata) else { throw Self.unavailableError }
+            return endpoint
+        }
         let targetWindow = try requireTargetWindow()
         guard let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
             metadata: metadata,
@@ -786,6 +794,7 @@ struct AgentSessionLinkMCPToolService {
             targetSessionIDs: request.sessionIDs
         )
 
+        let startedAt = Date()
         await bridge.refreshLaneBoardCensus(for: targets)
 
         var states: [DomainAgentSessionLinkTargetState] = []
@@ -829,6 +838,7 @@ struct AgentSessionLinkMCPToolService {
         // `managed` comes from the same final whole-batch fence that released the prompt bodies, so
         // it always agrees with whether `pending_interaction` could appear for that target.
         let managed = Set(inspections.keys)
+        bridge.activityRecorder?.record(.watch, links: targets.map(\.lease.activityLink), at: startedAt)
 
         if request.isSingle, let state = states.first {
             var payload: [String: Value] = [
@@ -1070,6 +1080,7 @@ struct AgentSessionLinkMCPToolService {
             Self.parseInt(args["max_output_bytes"])
         )
 
+        let startedAt = Date()
         let page: AgentSessionLinkTranscriptPage
         switch await bridge.transcriptPage(
             for: target,
@@ -1138,6 +1149,7 @@ struct AgentSessionLinkMCPToolService {
         ) {
         case let .success(state):
             cursorState = state
+            bridge.activityRecorder?.record(.watch, links: [target.lease.activityLink], at: startedAt)
         case let .failure(error):
             // Same indistinguishable denial as an unlinked UUID, and the same shutdown wording every
             // other op uses. A revoked link and a link that never existed must read alike.
@@ -1255,7 +1267,7 @@ struct AgentSessionLinkMCPToolService {
               seconds <= AgentSessionLinkAutoWakeSnooze.maximumDurationSeconds
         else {
             throw MCPError.invalidParams(
-                "agent_session_link snooze_auto_wake duration_seconds must be an integer from 60 through 3600."
+                "agent_session_link snooze_auto_wake duration_seconds must be an integer from \(AgentSessionLinkAutoWakeSnooze.minimumDurationSeconds) through \(AgentSessionLinkAutoWakeSnooze.maximumDurationSeconds)."
             )
         }
         return seconds
@@ -2259,7 +2271,7 @@ enum AgentSessionLinkResponseRenderer {
     /// Stable delivery receipt. Identical for a duplicate retry except for `duplicate: true`.
     static func sendReceiptValue(_ receipt: DomainAgentSessionLinkSendReceipt) -> Value {
         .object([
-            "result": .string("delivered"),
+            "result": .string(receipt.deliveryState == .providerPromptWritten ? "submitted" : "delivered"),
             "session_id": .string(receipt.targetSessionID.uuidString),
             "target_session_id": .string(receipt.targetSessionID.uuidString),
             "target_item_id": .string(receipt.targetItemID),
@@ -2344,7 +2356,8 @@ enum AgentSessionLinkResponseRenderer {
              .endpointMissingWorkspace, .endpointReadiness, .endpointStopFence,
              .endpointPostSession, .endpointPostObserver, .endpointPostTarget,
              .endpointPostWindow, .endpointPostReadiness,
-             .targetLoading, .targetRestoreUnavailable, .targetCreationIncomplete, .targetNotIdle, .shuttingDown, .notSupported,
+             .targetLoading, .targetRestoreUnavailable, .targetCreationIncomplete, .targetSubscriptionReadOnly,
+             .targetNotIdle, .shuttingDown, .notSupported,
              .noProviderSession, .managementRevoked, .targetAwaitingInteraction, .targetBusy, .targetStopped,
              .steerUnavailable, .steerNotAccepted, .steerUnconfirmed,
              .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview:

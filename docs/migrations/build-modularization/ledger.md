@@ -9026,3 +9026,47 @@ Presentation-partition handoff audit: all 157 assigned clone pairs have a dispos
 Combined integration merged the presentation handoff normally and retired all 31 remaining caller-map declarations, retargeting production/test callers to the existing runtime or projection owner. The provider-switch default cancellation closure, weak/optional receiver behavior and owner-validated sidebar/worktree lookups are unchanged; the five original-inventory exceptions remain the documented window close/drain seams or non-forwarding UI/address accessors, alongside protocol witnesses. The runtime/services audit now resolves 167 of 180 assigned pairs, retaining the 13 previously documented signature, DTO or distinct-authority cases. Integration review `m9-consolidation-integra-12863F` covered the source retargets; its mechanical receiver/attribute findings were corrected, and runtime defaults and unchanged assertion-kind counts were checked separately. Both products pass `37547bdb-1080-4c53-93bd-c12a70d53f76`; all 256 changed Swift files pass scoped strict lint, with the final receiver correction re-linted. Against main `f21344cc4`, the integrated change is Sources +5,269/−10,307 (net −5,038), Tests +1,223/−1,110 (net +113). No local app tests, broad/isolation runs, index check or hosted CI-log inspection was added. Publication remains held until transcript projection fix #1692 lands.
 
 Publication integration now includes main `f4ee56ca6` (#1692) by a normal merge. Its tool-name cache, narration-aware cluster cache keys and index-based grouping remain intact; the shared summary formatter accepts the original processing context instead of restoring duplicated formatting code. Both products pass `3b0160c5-afc6-4a7d-ae9a-1db17a421102`, and scoped strict lint passes all 258 selected Swift files including the incoming regression test. The final comparison against that main is Sources +5,272/−10,306 (net −5,034), Tests +1,223/−1,110 (net +113). The earlier publication hold is released; app tests and hosted CI remain with CI/overseer ownership.
+
+## M9 production-path audit and managed Steer ingress (2026-11-18)
+
+At main `a580a554c`, #1652–#1690 provide the neutral values, writer admission, first-save
+cancellation capability, exact saved-payload loader, and the configuration and worktree command
+routes. #1709, #1714 and #1715 move managed input, originating provider cleanup, and the host
+drain into runtime owners. The earlier Stage 0 before/after retirement is in merged #1415.
+
+Managed Steer now enters the same exact-writer route as Send and Stop. Its resource snapshot
+comes from the admitted writer’s composition. The caller’s cancellation, the original Stop fence,
+and the original run/attempt identity are checked again after authorization and before the
+attributed row. The provider producer receives the original writer command and settles its existing
+receipt after staging. The view-model Steer transaction forwarder is removed.
+
+`WindowStateComposition` still composes visible hosts with the legacy MCP route, and saved-target
+preparation still uses the prepared-window owner when a new runtime is needed. The independent
+route has history and file-tree coverage from #1722 and #1723. Production activation needs
+host-owned tool capabilities and endpoint discovery. After activation, the close and workspace-switch
+paths can release presentation leases, and a deferred visit can rehydrate after the final save and
+drain acknowledge settlement. Those lifecycle acceptance gates remain open in #1406. M10 still
+owns the app-free target move.
+
+## M9 integrated cutover candidate (#1828)
+
+[#1828](https://github.com/repoprompt/repoprompt-ce/pull/1828) contains both deliveries in
+[#1827](https://github.com/repoprompt/repoprompt-ce/issues/1827). The integrated runtime at
+`0d22d7de2` includes the saved-host implementation from #1831 (`81fedcd76`) and main
+`8c04edf15`. The following production entry points supersede the November 18 audit.
+
+| Responsibility | Production owner and acceptance evidence |
+| --- | --- |
+| Construct and select the saved execution owner | `prepareSavedOversightTarget` returns the canonical writer. `AppSavedAgentSessionExecution` hydrates or creates it. The prepared-window constructor and collections are gone. A conflicting writer refuses admission. |
+| Advertise and invoke tools without a window | The saved-host registered-tool journey dispatches history, tree, CodeMap, read/search, selection, file edits, Git, worktree operations, interaction, and parent/child Agent controls against the originating workspace. The [capability matrix](https://github.com/repoprompt/repoprompt-ce/pull/1831) records presenter-only operations and the provider/catalog boundaries. |
+| Adopt visible execution and detach a presenter | `WindowStateComposition` installs the workspace activation. The ordinary close, last-window close and A → B → A tests assert one provider dispatch, the same writer identity, run and attempt IDs, ACP controller, activation and root lease. They read the saved transcript back through the session route. An unpublished first save can still withdraw. |
+| Keep pending interactions and decide when to exit | The originating host retains the approval or file edit while detached. The tests answer the original question and verify the edited bytes and Git diff against the original root. The last-window policy keeps the process alive through a pending terminal save. Explicit Stop, deletion, revocation and Quit have separate cancellation witnesses. |
+| Release, recover and revisit | A failed atomic write keeps the exact drain. Two visits cause zero retries. The explicit recovery action performs one further write. Cancelling a waiter leaves ownership intact. The drain returns `.released`, the writer claims release, the route closes, and only the second visit resumes. Late callbacks leave the successor intact. |
+
+The assembled XCTest witnesses live in `AgentSavedSessionRuntimeLoadingTests` and
+`AgentSessionLinkExecutionRuntimeTests`. At the integrated runtime SHA, Conductor ticket
+`f07e7f0e-b247-4722-8ed0-db1f8d528529` recorded 566 passes and five opt-in skips in the
+close/switch/recovery, starter and Remote suites. Ticket `788a953d-b7fb-4e8a-8c2a-f74a82eae06f`
+recorded 121 ACP/Codex passes. These tests invoke assembled app entry points with controlled
+providers. The [integration PR](https://github.com/repoprompt/repoprompt-ce/pull/1828) carries
+the final candidate's hosted run and merge status. M10 owns the app-free module move.

@@ -212,6 +212,7 @@ class PromptViewModel: ObservableObject {
 
     struct ComposeTabMutationReport: Equatable {
         var removedComposeTabIDs: Set<UUID> = []
+        var stashIDsByComposeTabID: [UUID: UUID] = [:]
         var removedStashedTabIDs: Set<UUID> = []
         var noOpReasons: Set<ComposeTabRemovalReason> = []
         var rejections: [ComposeTabMutationRejection] = []
@@ -223,6 +224,7 @@ class PromptViewModel: ObservableObject {
 
         mutating func merge(_ other: Self) {
             removedComposeTabIDs.formUnion(other.removedComposeTabIDs)
+            stashIDsByComposeTabID.merge(other.stashIDsByComposeTabID) { _, newer in newer }
             removedStashedTabIDs.formUnion(other.removedStashedTabIDs)
             noOpReasons.formUnion(other.noOpReasons)
             rejections.append(contentsOf: other.rejections)
@@ -265,23 +267,7 @@ class PromptViewModel: ObservableObject {
         case failed
     }
 
-    enum DurableBackgroundComposeTabCreationResult: Equatable {
-        case created(
-            ComposeTabState,
-            AgentAdmissionPersistenceReceipt,
-            AgentProvisionalAdmissionClaim
-        )
-        case rejected(
-            AgentAdmissionPersistenceReceipt,
-            AgentSessionLifecycleAuthority.RejectionReason
-        )
-        case recoveryRequired(
-            AgentProvisionalAdmissionIdentity,
-            AgentAdmissionPersistenceReceipt,
-            AgentSessionLifecycleAuthority.RejectionReason,
-            AgentAdmissionRecoveryOutcome
-        )
-    }
+    typealias DurableBackgroundComposeTabCreationResult = WorkspaceAgentFreshAdmission.Result
 
     typealias ComposeTabsWillCloseListener = @Sendable (_ tabIDs: Set<UUID>, _ reason: ComposeTabRemovalReason) async -> Void
     typealias ComposeTabsProjectionRemovalCallback = @MainActor (_ actualRemovedTabIDs: Set<UUID>) -> Void
@@ -457,13 +443,13 @@ class PromptViewModel: ObservableObject {
         Self.mcpOraclePlanningModelResolution(
             rawValue: planningModelName,
             isModelAvailable: { [weak self] model in
-                self?.isProviderConfigured(for: model) ?? false
+                self?.mcpOracleIsProviderConfigured(for: model) ?? false
             }
         )
     }
 
     func mcpOracleIsProviderConfigured(for model: AIModel) -> Bool {
-        isProviderConfigured(for: model)
+        AgentOperationEligibility.AIOperation.oracle.eligibility(for: model, available: isProviderConfigured(for: model)).isEligible
     }
 
     nonisolated static func mcpOraclePlanningModelErrorMessage(
@@ -2433,6 +2419,10 @@ class PromptViewModel: ObservableObject {
 
     private var initialModelRefreshTask: Task<Void, Never>?
 
+    #if DEBUG
+        private(set) static var constructionCountForTesting = 0
+    #endif
+
     init(
         fileManager: WorkspaceFilesViewModel,
         aiQueriesService: AIQueriesService? = nil,
@@ -2444,6 +2434,9 @@ class PromptViewModel: ObservableObject {
         refreshAvailableModelsOnInit: Bool = true,
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     ) {
+        #if DEBUG
+            Self.constructionCountForTesting += 1
+        #endif
         self.fileManager = fileManager
         gitViewModel = GitViewModel(fileManager: fileManager)
         self.aiQueriesService = aiQueriesService
@@ -3111,6 +3104,7 @@ class PromptViewModel: ObservableObject {
         strategy: ComposeTabCreationStrategy = .duplicateCurrent,
         name: String? = nil,
         freshAgentSessionID: UUID? = nil,
+        schedulesWorkspaceSave: Bool = true,
         onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
     ) async -> ForegroundComposeTabCreationResult {
         guard
@@ -3146,7 +3140,7 @@ class PromptViewModel: ObservableObject {
         }
 
         manager.markWorkspaceDirty()
-        manager.pollAndSaveState()
+        if schedulesWorkspaceSave { manager.pollAndSaveState() }
         guard manager.workspaces.indices.contains(index),
               manager.workspaces[index].id == workspace.id,
               manager.workspaces[index].composeTabs.contains(where: { $0.id == newTab.id })
@@ -3164,6 +3158,8 @@ class PromptViewModel: ObservableObject {
     @MainActor
     func createBlankComposeTab(
         createAgentSession: Bool = false,
+        schedulesWorkspaceSave: Bool = true,
+        onBlankTabCreated: (@MainActor (ComposeTabState) -> Bool)? = nil,
         onAgentSessionCreated: (@MainActor (ComposeTabState, AgentSessionCreationClaim) -> Bool)? = nil
     ) async -> ForegroundComposeTabCreationResult {
         let creation: AgentSessionCreationClaim?
@@ -3173,9 +3169,11 @@ class PromptViewModel: ObservableObject {
         } else {
             creation = nil
         }
-        return await createComposeTab(strategy: .blank, freshAgentSessionID: creation?.sessionID) { tab in
+        return await createComposeTab(
+            strategy: .blank, freshAgentSessionID: creation?.sessionID, schedulesWorkspaceSave: schedulesWorkspaceSave
+        ) { tab in
             if let creation { return onAgentSessionCreated?(tab, creation) ?? false }
-            return true
+            return onBlankTabCreated?(tab) ?? true
         }
     }
 
@@ -3346,50 +3344,21 @@ class PromptViewModel: ObservableObject {
                     .workspaceChanged
                 )
             }
-            let workspaceTabs = manager.workspaces[index].composeTabs
-                + manager.workspaces[index].stashedTabs.map(\.tab)
-            guard !workspaceTabs.contains(where: { $0.activeAgentSessionID == sessionID }) else {
-                return .rejected(
-                    AgentAdmissionPersistenceReceipt(
-                        outcome: .rejected(reason: "session_already_bound"),
-                        commitEvidence: .none
-                    ),
-                    .sessionIdentityChanged
+            let preparation = WorkspaceAgentFreshAdmission.prepare(workspace: manager.workspaces[index], sessionID: sessionID) {
+                makeComposeTab(
+                    for: .blank, explicitName: name, workspaceIndex: index, manager: manager,
+                    freshAgentSessionID: sessionID
                 )
             }
-            guard let newTab = makeComposeTab(
-                for: .blank,
-                explicitName: name,
-                workspaceIndex: index,
-                manager: manager,
-                freshAgentSessionID: sessionID
-            ) else {
-                return .rejected(
-                    AgentAdmissionPersistenceReceipt(
-                        outcome: .rejected(reason: "workspace_changed"),
-                        commitEvidence: .none
-                    ),
-                    .workspaceChanged
-                )
+            let newTab: ComposeTabState
+            let recoveryClaim: AgentProvisionalAdmissionClaim
+            switch preparation {
+            case let .rejected(result): return result
+            case let .ready(tab, claim):
+                newTab = tab
+                recoveryClaim = claim
             }
-            guard !workspaceTabs.contains(where: { $0.id == newTab.id }) else {
-                return .rejected(
-                    AgentAdmissionPersistenceReceipt(
-                        outcome: .rejected(reason: "tab_identity_collision"),
-                        commitEvidence: .none
-                    ),
-                    .sessionIdentityChanged
-                )
-            }
-
-            let provisionalIdentity = AgentProvisionalAdmissionIdentity(
-                recoveryID: UUID(),
-                workspaceID: expectedWorkspaceID,
-                tabID: newTab.id,
-                sessionID: sessionID,
-                replacementTabID: UUID()
-            )
-            let recoveryClaim = AgentProvisionalAdmissionClaim(identity: provisionalIdentity)
+            let provisionalIdentity = recoveryClaim.identity
 
             let preAdmissionForegroundStoredTab = manager.workspaces[index].activeComposeTabID.flatMap { activeTabID in
                 manager.workspaces[index].composeTabs.first(where: { $0.id == activeTabID })
@@ -3431,76 +3400,19 @@ class PromptViewModel: ObservableObject {
                 .composeTabs.contains(where: {
                     $0.id == newTab.id && $0.activeAgentSessionID == sessionID
                 }) == true
-            let admissionDecision = lifecycleAuthority.decideDurableAdmission(
-                receipt: receipt,
-                targetWorkspaceID: expectedWorkspaceID,
-                bindingStillCurrent: bindingStillCurrent,
-                isCancelled: isCancelled
-            )
-            switch admissionDecision {
-            case .commit:
-                return .created(newTab, receipt, recoveryClaim)
-            case let .localRollback(reason):
-                await rollbackProvisionalAgentSessionTab(
-                    checkpoint: rollbackCheckpoint,
-                    manager: manager
-                )
-                recoveryClaim.markComplete()
-                if isCancelled {
-                    throw CancellationError()
-                }
-                return .rejected(receipt, reason)
-            case let .recoverWorkspace(reason):
-                guard recoveryClaim.beginWorkspaceRecovery() else {
-                    // A changed claim does not prove that the canonical identity was removed.
-                    // Preserve its evidence instead of authorizing a second allocation.
-                    return .recoveryRequired(provisionalIdentity, receipt, reason, .ownershipChanged)
-                }
-                let recoveryOutcome = await settleProvisionalAgentAdmissionRecovery(
-                    provisionalIdentity,
-                    claim: recoveryClaim,
-                    rollbackCheckpoint: rollbackCheckpoint,
-                    manager: manager
-                )
-                let shouldRollbackLocally: Bool
-                let requiresRecoveryEvidence: Bool
-                switch recoveryOutcome {
-                case .recovered, .alreadyRecovered, .localOnly:
-                    recoveryClaim.markWorkspaceRecovered()
-                    recoveryClaim.markComplete()
-                    shouldRollbackLocally = true
-                    requiresRecoveryEvidence = false
-                case .ownershipChanged:
-                    recoveryClaim.markComplete()
-                    shouldRollbackLocally = true
-                    requiresRecoveryEvidence = true
-                case .retryablePartial:
-                    shouldRollbackLocally = true
-                    requiresRecoveryEvidence = true
-                case .failed, .blockedManual:
-                    shouldRollbackLocally = false
-                    requiresRecoveryEvidence = true
-                }
-                await notifyAgentAdmissionRecoveryCompletedForTesting(
-                    provisionalIdentity,
-                    outcome: recoveryOutcome
-                )
-                if shouldRollbackLocally {
-                    await rollbackProvisionalAgentSessionTab(
-                        checkpoint: rollbackCheckpoint,
-                        manager: manager
+            return try await WorkspaceAgentFreshAdmission.settle(
+                tab: newTab, claim: recoveryClaim, receipt: receipt,
+                bindingStillCurrent: bindingStillCurrent, isCancelled: isCancelled, lifecycleAuthority: lifecycleAuthority,
+                rollbackProjection: {
+                    await self.rollbackProvisionalAgentSessionTab(checkpoint: rollbackCheckpoint, manager: manager)
+                }, recover: {
+                    await self.settleProvisionalAgentAdmissionRecovery(
+                        provisionalIdentity, claim: recoveryClaim, rollbackCheckpoint: rollbackCheckpoint, manager: manager
                     )
+                }, didRecover: {
+                    await self.notifyAgentAdmissionRecoveryCompletedForTesting(provisionalIdentity, outcome: $0)
                 }
-                if requiresRecoveryEvidence {
-                    // Cancellation cannot erase an unproven rollback. Callers must retain this
-                    // identity even when local projection removal has already completed.
-                    return .recoveryRequired(provisionalIdentity, receipt, reason, recoveryOutcome)
-                }
-                if isCancelled {
-                    throw CancellationError()
-                }
-                return .rejected(receipt, reason)
-            }
+            )
         }
     }
 
@@ -3531,99 +3443,13 @@ class PromptViewModel: ObservableObject {
         rollbackCheckpoint: ProvisionalAgentSessionTabRollbackCheckpoint,
         manager: WorkspaceManagerViewModel
     ) async -> AgentAdmissionRecoveryOutcome {
-        let outcome = await manager.recoverProvisionalAgentAdmission(identity)
-        switch outcome {
-        case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
-            return outcome
-        case .retryablePartial:
-            retainProvisionalAgentAdmissionRecovery(
-                identity,
-                claim: claim,
-                rollbackCheckpoint: rollbackCheckpoint,
-                initialOutcome: outcome,
-                manager: manager,
-                start: .automatic
-            )
-        case let .failed(category):
-            if category.isRetryableAgentAdmissionRecoveryFailure {
-                retainProvisionalAgentAdmissionRecovery(
-                    identity,
-                    claim: claim,
-                    rollbackCheckpoint: rollbackCheckpoint,
-                    initialOutcome: outcome,
-                    manager: manager,
-                    start: .automatic
-                )
-            } else {
-                let blocked = AgentAdmissionRecoveryOutcome.blockedManual(category)
-                claim.markBlockedForManualRecovery(category)
-                manager.recordAgentAdmissionRecoveryBlocked(
-                    identity,
-                    category: category,
-                    attempts: 0
-                )
-                retainProvisionalAgentAdmissionRecovery(
-                    identity,
-                    claim: claim,
-                    rollbackCheckpoint: rollbackCheckpoint,
-                    initialOutcome: blocked,
-                    manager: manager,
-                    start: .blockedManual(category)
-                )
-                return blocked
-            }
-        case let .blockedManual(category):
-            claim.markBlockedForManualRecovery(category)
-            manager.recordAgentAdmissionRecoveryBlocked(
-                identity,
-                category: category,
-                attempts: 0
-            )
-            retainProvisionalAgentAdmissionRecovery(
-                identity,
-                claim: claim,
-                rollbackCheckpoint: rollbackCheckpoint,
-                initialOutcome: outcome,
-                manager: manager,
-                start: .blockedManual(category)
-            )
-            return outcome
-        }
-        return outcome
-    }
-
-    private func retainProvisionalAgentAdmissionRecovery(
-        _ identity: AgentProvisionalAdmissionIdentity,
-        claim: AgentProvisionalAdmissionClaim,
-        rollbackCheckpoint: ProvisionalAgentSessionTabRollbackCheckpoint,
-        initialOutcome: AgentAdmissionRecoveryOutcome,
-        manager: WorkspaceManagerViewModel,
-        start: AgentAdmissionRetainedRecoveryStart
-    ) {
-        manager.retainProvisionalAgentAdmissionRecovery(
-            recoveryID: identity.recoveryID,
-            workspaceID: identity.workspaceID,
-            sessionID: identity.sessionID,
-            reservationOwnerID: identity.recoveryID,
-            start: start
-        ) { [self, manager, claim] in
-            if case .blockedManual = claim.state {
-                guard claim.resumeBlockedWorkspaceRecovery() else {
-                    return .blockedManual(.durabilityUncertain)
-                }
-            }
-            var priorOutcome = initialOutcome
-            for attempt in 0 ..< 4 {
-                await waitForProvisionalAgentAdmissionRecoveryRetry(
-                    attempt: attempt,
-                    outcome: priorOutcome
-                )
-                let outcome: AgentAdmissionRecoveryOutcome
-                do {
-                    outcome = try await manager.withAgentSessionAdmission(
-                        workspaceID: identity.workspaceID,
-                        admissionID: UUID(),
-                        kind: .recovery,
+        await WorkspaceAgentAdmissionRecoveryRetention.settle(
+            claim: claim,
+            adapters: .init(
+                attempt: { await manager.recoverProvisionalAgentAdmission(identity) },
+                retryUnderLease: {
+                    try await manager.withAgentSessionAdmission(
+                        workspaceID: identity.workspaceID, admissionID: UUID(), kind: .recovery,
                         classifyOutcome: { result in
                             switch result {
                             case .recovered, .alreadyRecovered, .localOnly: .committed
@@ -3633,95 +3459,21 @@ class PromptViewModel: ObservableObject {
                     ) {
                         await manager.recoverProvisionalAgentAdmission(identity)
                     }
-                } catch {
-                    priorOutcome = .failed(.durabilityUncertain)
-                    continue
-                }
-                switch outcome {
-                case .recovered, .alreadyRecovered, .localOnly:
-                    claim.markWorkspaceRecovered()
-                    claim.markComplete()
-                    await rollbackProvisionalAgentSessionTab(
-                        checkpoint: rollbackCheckpoint,
-                        manager: manager
+                },
+                retain: { start, operation in
+                    manager.retainProvisionalAgentAdmissionRecovery(
+                        recoveryID: identity.recoveryID, workspaceID: identity.workspaceID, sessionID: identity.sessionID,
+                        reservationOwnerID: identity.recoveryID, start: start, operation: operation
                     )
-                    await notifyAgentAdmissionRecoveryCompletedForTesting(
-                        identity,
-                        outcome: outcome
-                    )
-                    return .complete(outcome)
-                case .ownershipChanged:
-                    claim.markComplete()
-                    await rollbackProvisionalAgentSessionTab(
-                        checkpoint: rollbackCheckpoint,
-                        manager: manager
-                    )
-                    await notifyAgentAdmissionRecoveryCompletedForTesting(
-                        identity,
-                        outcome: outcome
-                    )
-                    return .complete(outcome)
-                case .retryablePartial:
-                    await rollbackProvisionalAgentSessionTab(
-                        checkpoint: rollbackCheckpoint,
-                        manager: manager
-                    )
-                    priorOutcome = outcome
-                    continue
-                case let .failed(category):
-                    if category.isRetryableAgentAdmissionRecoveryFailure {
-                        priorOutcome = outcome
-                        continue
-                    }
-                    let blocked = AgentAdmissionRecoveryOutcome.blockedManual(category)
-                    claim.markBlockedForManualRecovery(category)
-                    manager.recordAgentAdmissionRecoveryBlocked(
-                        identity,
-                        category: category,
-                        attempts: attempt + 1
-                    )
-                    await notifyAgentAdmissionRecoveryCompletedForTesting(
-                        identity,
-                        outcome: blocked
-                    )
-                    return .blockedManual(category)
-                case let .blockedManual(category):
-                    claim.markBlockedForManualRecovery(category)
-                    manager.recordAgentAdmissionRecoveryBlocked(
-                        identity,
-                        category: category,
-                        attempts: attempt + 1
-                    )
-                    await notifyAgentAdmissionRecoveryCompletedForTesting(
-                        identity,
-                        outcome: outcome
-                    )
-                    return .blockedManual(category)
-                }
-            }
-            let blockedCategory: WorkspacePersistenceFailureCategory = switch priorOutcome {
-            case let .failed(category):
-                category
-            case .retryablePartial:
-                .durabilityUncertain
-            case let .blockedManual(category):
-                category
-            case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
-                .durabilityUncertain
-            }
-            let blocked = AgentAdmissionRecoveryOutcome.blockedManual(blockedCategory)
-            claim.markBlockedForManualRecovery(blockedCategory)
-            manager.recordAgentAdmissionRecoveryBlocked(
-                identity,
-                category: blockedCategory,
-                attempts: 4
+                },
+                rollbackProjection: {
+                    await self.rollbackProvisionalAgentSessionTab(checkpoint: rollbackCheckpoint, manager: manager)
+                },
+                recordBlocked: { manager.recordAgentAdmissionRecoveryBlocked(identity, category: $0, attempts: $1) },
+                didRecover: { await self.notifyAgentAdmissionRecoveryCompletedForTesting(identity, outcome: $0) },
+                waitBeforeRetry: { await self.waitForProvisionalAgentAdmissionRecoveryRetry(attempt: $0, outcome: $1) }
             )
-            await notifyAgentAdmissionRecoveryCompletedForTesting(
-                identity,
-                outcome: blocked
-            )
-            return .blockedManual(blockedCategory)
-        }
+        )
     }
 
     @MainActor
@@ -3735,9 +3487,7 @@ class PromptViewModel: ObservableObject {
                 return
             }
         #endif
-        let exponent = min(attempt, 4)
-        let delayMilliseconds = min(2000, 100 * (1 << exponent))
-        try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+        await WorkspaceAgentAdmissionRecoveryRetention.waitBeforeRetry(attempt: attempt)
     }
 
     @MainActor
@@ -4456,11 +4206,13 @@ class PromptViewModel: ObservableObject {
             flushAndSnapshotActiveTab(in: manager, workspaceIndex: index)
         }
         var stashedTabs = manager.workspaces[index].stashedTabs
+        var newStashIDs: [UUID: UUID] = [:]
         if reason == .stash {
             let refreshedTabs = manager.workspaces[index].composeTabs
             for tabID in tabsBeingClosed {
                 guard let refreshedTab = refreshedTabs.first(where: { $0.id == tabID }) else { continue }
                 let stashedTab = StashedTab(tab: refreshedTab)
+                newStashIDs[tabID] = stashedTab.id
                 if let existingIndex = stashedTabs.firstIndex(where: { $0.tab.id == tabID }) {
                     stashedTabs[existingIndex] = stashedTab
                 } else {
@@ -4491,6 +4243,7 @@ class PromptViewModel: ObservableObject {
             return rejection(.mutationContextChanged, message: "The workspace changed before tab removal.")
         }
         report.removedComposeTabIDs.formUnion(tabsBeingClosed)
+        report.stashIDsByComposeTabID = newStashIDs
         dirtyTabIDs.subtract(resolvedIDs)
 
         func currentRemovalOwner() -> (index: Int, workspace: WorkspaceModel)? {
@@ -5185,13 +4938,7 @@ class PromptViewModel: ObservableObject {
     }
 
     private func autoNameForNewTab(_ existing: [ComposeTabState]) -> String {
-        let numericNames = Set(existing.compactMap { $0.name.stripLeadingTNumber() })
-        for i in 1 ... 999 {
-            if !numericNames.contains(i) {
-                return "T\(i)"
-            }
-        }
-        return "T\(existing.count + 1)"
+        ComposeTabState.nextDefaultName(in: existing)
     }
 
     private func updateActiveTabDirtyState() {
@@ -6977,6 +6724,9 @@ class PromptViewModel: ObservableObject {
             return api.isCursorConnected
         case .grokBuild:
             return api.isGrokBuildConnected
+        case .antigravity:
+            return AntigravityCLILocator.installedCommand() != nil
+                && ACPAIModelCatalog.antigravityModelOption(for: model.modelName) != nil
         case .devin:
             return DevinRuntimeLocator.isInstalledSync()
         }
@@ -7002,7 +6752,7 @@ class PromptViewModel: ObservableObject {
                 return true
             }
             switch model.providerType {
-            case .claudeCode, .codex, .openCode, .cursor, .grokBuild:
+            case .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity:
                 return true
             default:
                 // Check if the model's provider has an API key configured
@@ -7172,18 +6922,7 @@ class PromptViewModel: ObservableObject {
     }
 
     private func canonicalTabIndex(from name: String) -> Int? {
-        name.stripLeadingTNumber()
-    }
-}
-
-private extension String {
-    func stripLeadingTNumber() -> Int? {
-        let trimmed = trimmingCharacters(in: .whitespaces)
-        guard trimmed.count >= 2 else { return nil }
-        let prefix = trimmed.prefix(1)
-        guard prefix == "T" || prefix == "t" else { return nil }
-        let numberPart = trimmed.dropFirst()
-        return Int(numberPart)
+        ComposeTabState.defaultTitleIndex(name)
     }
 }
 

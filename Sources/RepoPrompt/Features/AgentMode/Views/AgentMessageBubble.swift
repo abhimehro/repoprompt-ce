@@ -244,6 +244,56 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
     let promptManager: PromptViewModel
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let codexManagedLoginAction: CodexManagedLoginAction?
+    @State private var showingRetainedContent = false
+
+    struct RetainedContent {
+        let input: String?
+        let output: String?
+        let fallbackText: String?
+        let isToolResult: Bool
+        let outputUnavailable: Bool
+
+        init(item: AgentChatItem, hydratedResult: String?) {
+            let summaryOnly = toolResultIsSummaryOnly(item)
+            input = item.toolArgsJSON.flatMap { $0.isEmpty ? nil : $0 }
+            if let hydratedResult, !hydratedResult.isEmpty {
+                output = hydratedResult
+            } else if !summaryOnly, let stored = item.toolResultJSON, !stored.isEmpty {
+                output = stored
+            } else {
+                output = nil
+            }
+            fallbackText = output == nil && !summaryOnly && !item.text.isEmpty ? item.text : nil
+            isToolResult = item.kind == .toolResult
+            outputUnavailable = summaryOnly && output == nil
+        }
+
+        var hasSections: Bool {
+            input != nil || output != nil || fallbackText != nil
+        }
+
+        var source: String? {
+            isToolResult ? output : input
+        }
+
+        var readableText: String {
+            var sections: [String] = []
+            if let input {
+                sections.append("Input\n\(ToolResultMarkdownRenderer.readableStructuredPayload(input))")
+            }
+            if let output {
+                sections.append("Output\n\(ToolResultMarkdownRenderer.readableResult(output))")
+            } else if let fallbackText {
+                let text = isToolResult ? ToolResultMarkdownRenderer.readableResult(fallbackText)
+                    : ToolResultMarkdownRenderer.readableStructuredPayload(fallbackText)
+                sections.append("\(isToolResult ? "Output" : "Text")\n\(text)")
+            }
+            if outputUnavailable {
+                sections.append("Full output was not retained or is unavailable.")
+            }
+            return sections.joined(separator: "\n\n")
+        }
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.inputs == rhs.inputs
@@ -254,10 +304,32 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
     }
 
     var body: some View {
+        Group {
+            if let batch = Self.delegationBatch(for: inputs.item) {
+                AgentDelegationDecisionDisclosure(batch: batch, copy: copyContent)
+                    .contextMenu {
+                        Button("Copy Batch") { copyContent(batch.text) }
+                    }
+            } else {
+                messageBubble
+            }
+        }
+        .environment(\.agentTranscriptDisclosureScope, .init(
+            store: agentModeVM.ui.transcript, workspaceID: inputs.workspaceID,
+            tabID: inputs.tabID, itemID: inputs.item.id
+        ))
+    }
+
+    static func delegationBatch(for item: AgentChatItem) -> AgentDelegationDecisionBatch? {
+        guard item.kind == .user, let batch = item.delegationDecisionBatch, !batch.decisions.isEmpty else { return nil }
+        return batch
+    }
+
+    private var messageBubble: some View {
         let cancelAction: (() -> Void)? = inputs.cancelRunID.map { runID in
             { [weak agentModeVM] in agentModeVM?.cancelActiveToolsForRun(runID: runID, reason: "tool_card_header_cancel") }
         }
-        AgentMessageBubble(
+        return AgentMessageBubble(
             item: inputs.item,
             isMostRecentEditBubble: inputs.isMostRecentEditBubble,
             windowID: inputs.windowID,
@@ -290,6 +362,52 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
         .environment(\.agentToolCardAutoExpandEnabled, inputs.autoExpandEnabled)
         .environment(\.agentLiveBashExecutionByItemID, inputs.liveBashExecution.map { [inputs.item.id: $0] } ?? [:])
         .environment(\.agentApprovalVisible, inputs.approvalVisible)
+        .contextMenu {
+            if isToolRow {
+                let content = retainedContent
+                if content.hasSections {
+                    Button("View Retained Content…") { showingRetainedContent = true }
+                    Button("Copy Content") { copyContent(content.readableText) }
+                    if let source = content.source {
+                        Button("Copy Source") { copyContent(source) }
+                    }
+                }
+            } else if !inputs.item.text.isEmpty {
+                Button("Copy Text") { copyContent(inputs.item.text) }
+            }
+        }
+        .sheet(isPresented: $showingRetainedContent) {
+            let content = retainedContent
+            let readableText = content.readableText
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Retained Tool Content").font(.headline)
+                    Spacer()
+                    Button("Copy Content") { copyContent(readableText) }
+                    if let source = content.source {
+                        Button("Copy Source") { copyContent(source) }
+                    }
+                    Button("Done") { showingRetainedContent = false }
+                        .keyboardShortcut(.defaultAction)
+                }
+                ToolScrollableMarkdownTextView(text: readableText, maxHeight: 400)
+            }
+            .padding()
+            .frame(minWidth: 620)
+        }
+    }
+
+    private var isToolRow: Bool {
+        inputs.item.kind == .toolCall || inputs.item.kind == .toolResult
+    }
+
+    private var retainedContent: RetainedContent {
+        RetainedContent(item: inputs.item, hydratedResult: inputs.rawToolResultPayload)
+    }
+
+    private func copyContent(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     var handoffConfig: AgentHandoffConfig {
@@ -313,6 +431,53 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
                 )
             }
         )
+    }
+}
+
+@MainActor
+private struct AgentDelegationDecisionDisclosure: View {
+    let batch: AgentDelegationDecisionBatch
+    let copy: (String) -> Void
+    @AgentTranscriptDisclosure("AgentDelegationDecisionDisclosure") private var isExpanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(batch.decisions.indices, id: \.self) { index in
+                    let decision = batch.decisions[index]
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(outcomeLabel(decision.outcome)).fontWeight(.medium)
+                            Spacer()
+                            Button("Copy Decision") { copy(decision.text) }
+                        }
+                        if let target = decision.targetSessionID {
+                            Text("Target: \(target.uuidString)").font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                        Text(decision.text).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }
+                Button("Copy Batch") { copy(batch.text) }
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack(spacing: 6) {
+                Label("Delegation decisions", systemImage: "checkmark.shield")
+                Text(summary).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var summary: String {
+        guard let first = batch.decisions.first else { return "0" }
+        let mixed = batch.decisions.contains { $0.outcome != first.outcome }
+        return "\(batch.decisions.count) · \(mixed ? "Mixed outcomes" : outcomeLabel(first.outcome))"
+    }
+
+    private func outcomeLabel(_ outcome: String) -> String {
+        outcome.replacingOccurrences(of: "_", with: " ").capitalized
     }
 }
 
@@ -494,7 +659,7 @@ struct AgentMessageBubble: View {
             if isHiddenAgentTool(renderItem.toolName) {
                 EmptyView()
             } else if isAskUserTool(renderItem.toolName) {
-                askUserQuestionExchangeView
+                askUserQuestionExchangeView(for: renderItem)
             } else if normalizedToolName == "context_builder", let contextBuilderContext {
                 ContextBuilderResultCard(item: renderItem, context: contextBuilderContext)
                     .id(rawToolResultPayloadRenderRevision)
@@ -524,7 +689,10 @@ struct AgentMessageBubble: View {
     // MARK: - User Bubble
 
     private var userBubble: some View {
-        HStack {
+        let displayText = AgentModeViewModel.mcpResidentTaskDisplayText(
+            item.text, origin: item.userInputOrigin, attribution: item.crossSessionAttribution
+        )
+        return HStack {
             Spacer(minLength: 60)
 
             VStack(alignment: .trailing, spacing: 6) {
@@ -560,7 +728,7 @@ struct AgentMessageBubble: View {
                         TaggedFilesBadge(attachments: item.taggedFileAttachments)
                     }
                     MarkdownTextView(
-                        text: item.text,
+                        text: displayText,
                         isMarkdown: true,
                         allowInteraction: true,
                         bareURLLinkificationPolicy: .httpHTTPSOnly
@@ -571,7 +739,7 @@ struct AgentMessageBubble: View {
                 .background(BubbleColors.lightBlue)
                 .cornerRadius(20)
 
-                MessageFooterStrip(text: item.text, timestamp: item.timestamp, isTrailing: true, handoffConfig: handoffConfig, hasHandoffButton: handoffConfig != nil)
+                MessageFooterStrip(text: displayText, timestamp: item.timestamp, isTrailing: true, handoffConfig: handoffConfig, hasHandoffButton: handoffConfig != nil)
             }
         }
     }
@@ -734,7 +902,7 @@ struct AgentMessageBubble: View {
 
                     // Arguments (if present and not already summarized inline)
                     if let args = item.toolArgsJSON, !args.isEmpty, shouldShowFullArgs(toolName: item.toolName) {
-                        CollapsibleCodeBlock(
+                        AgentTranscriptCodePreview(
                             content: formatJSON(args),
                             language: "json",
                             previewLineCount: 5
@@ -832,7 +1000,7 @@ struct AgentMessageBubble: View {
     }
 
     /// Completed question exchange (tool_result state) - shows Q&A grouped together
-    private var askUserQuestionExchangeView: some View {
+    private func askUserQuestionExchangeView(for item: AgentChatItem) -> some View {
         let summary = parseAskUserQuestionSummaryRobust(args: item.toolArgsJSON, result: item.toolResultJSON)
         return askUserQuestionBubble {
             VStack(alignment: .leading, spacing: 10) {
@@ -1578,7 +1746,7 @@ struct AgentMessageBubble: View {
 
 // MARK: - Ask User Question Summary
 
-private struct AskUserQuestionSummary {
+struct AskUserQuestionSummary {
     struct Question: Identifiable {
         let id: String
         let header: String?
@@ -1593,8 +1761,14 @@ private struct AskUserQuestionSummary {
     let skipped: Bool
     let timedOut: Bool
     let isHistoricalScalar: Bool
+    /// True for transcripts saved before ask_user exchanges were persisted: only a status summary
+    /// survived, so there are no questions or answers to show.
+    var detailsUnavailable = false
 
     var displayTitle: String {
+        if detailsUnavailable {
+            return "Question"
+        }
         if let title, !title.isEmpty {
             return questions.count > 1 ? "\(title) (\(questions.count) questions)" : title
         }
@@ -1646,6 +1820,10 @@ private struct AskUserQuestionResult: Decodable {
     let skipped: Bool?
     let timedOut: Bool?
 
+    var hasResponseFields: Bool {
+        answers != nil || response != nil || skipped != nil || timedOut != nil
+    }
+
     private enum CodingKeys: String, CodingKey {
         case answers
         case response
@@ -1654,12 +1832,11 @@ private struct AskUserQuestionResult: Decodable {
     }
 }
 
-/// Robust parsing that handles the structured ask_user contract and display-only historical scalar transcripts.
-/// Write-side scalar requests are rejected by the MCP API; this parser intentionally keeps old transcript data readable.
-private func parseAskUserQuestionSummaryRobust(args: String?, result: String?) -> AskUserQuestionSummary {
-    let argsDTO = ToolJSON.decode(AskUserQuestionArgs.self, from: args)
-    let resultDTO = ToolJSON.decode(AskUserQuestionResult.self, from: result)
+/// Render structured ask_user replies and retained scalar transcripts.
+func parseAskUserQuestionSummaryRobust(args: String?, result: String?) -> AskUserQuestionSummary {
     let resultString = result?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let argsDTO = askUserQuestionArgs(args: args, result: resultString)
+    let resultDTO = decodeAskUserQuestionResult(resultString)
     let structuredQuestions = argsDTO?.questions ?? []
     let isStructured = !structuredQuestions.isEmpty
     let timedOut = resultDTO?.timedOut ?? false
@@ -1689,6 +1866,18 @@ private func parseAskUserQuestionSummaryRobust(args: String?, result: String?) -
         )
     }
 
+    if argsDTO?.question == nil, isSummaryOnlyAskUserResult(resultString) {
+        return AskUserQuestionSummary(
+            title: nil,
+            context: nil,
+            questions: [],
+            skipped: skipped,
+            timedOut: timedOut,
+            isHistoricalScalar: false,
+            detailsUnavailable: true
+        )
+    }
+
     let question = normalizedNonEmpty(argsDTO?.question) ?? "Question"
     let response: String? = {
         if let resultDTO {
@@ -1713,10 +1902,39 @@ private func parseAskUserQuestionSummaryRobust(args: String?, result: String?) -
     )
 }
 
-private func parseAskUserQuestionSummary(args: String?, result: String?) -> AskUserQuestionSummary? {
-    let argsDTO = ToolJSON.decode(AskUserQuestionArgs.self, from: args)
-    guard argsDTO?.question != nil || !(argsDTO?.questions?.isEmpty ?? true) else { return nil }
-    return parseAskUserQuestionSummaryRobust(args: args, result: result)
+/// Saved transcripts drop tool args; their persisted result carries the title and questions instead.
+private func askUserQuestionArgs(args: String?, result: String?) -> AskUserQuestionArgs? {
+    let fromArgs = ToolJSON.decodeResult(AskUserQuestionArgs.self, from: args)
+    if fromArgs?.question != nil || fromArgs?.questions?.isEmpty == false {
+        return fromArgs
+    }
+    let fromResult = ToolJSON.decodeResult(AskUserQuestionArgs.self, from: result)
+    return fromResult?.questions?.isEmpty == false ? fromResult : fromArgs
+}
+
+/// A bare persisted status summary (`summary_only` with no reply fields) has nothing to render as Q&A.
+private func isSummaryOnlyAskUserResult(_ result: String?) -> Bool {
+    guard let object = parseJSONObject(result) else { return false }
+    return object["summary_only"] as? Bool == true
+        && object["answers"] == nil
+        && object["response"] == nil
+        && object["questions"] == nil
+}
+
+private func decodeAskUserQuestionResult(_ result: String?) -> AskUserQuestionResult? {
+    let direct = ToolJSON.decodeResult(AskUserQuestionResult.self, from: result)
+    if direct?.hasResponseFields == true {
+        return direct
+    }
+    // The MCP formatter encloses JSON in a text block. Claude can supply that block's text
+    // directly, while Codex can supply it inside a CallTool result envelope.
+    let text = ToolJSON.preferredStructuredResultJSON(from: result, requireEnvelope: true) ?? result
+    let openingFence = "```json\n"
+    let closingFence = "\n```"
+    guard let text, text.hasPrefix(openingFence), text.hasSuffix(closingFence) else { return direct }
+    let json = String(text.dropFirst(openingFence.count).dropLast(closingFence.count))
+    let unfenced = ToolJSON.decodeResult(AskUserQuestionResult.self, from: json)
+    return unfenced?.hasResponseFields == true ? unfenced : direct
 }
 
 private func normalizedNonEmpty(_ value: String?) -> String? {
@@ -1823,7 +2041,7 @@ private struct CollapsibleAssistantTranscriptContent: View {
         fontScale.preset
     }
 
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure("CollapsibleAssistantTranscriptContent") private var isExpanded = false
     private let previewLineCount = 10
 
     private var collapsedPreviewMaxHeight: CGFloat {
@@ -1889,10 +2107,10 @@ private struct CollapsibleAssistantTranscriptContent: View {
                 Button {
                     if isExpanded {
                         withAnimation(.easeInOut(duration: 0.2)) {
-                            isExpanded = false
+                            $isExpanded.wrappedValue = false
                         }
                     } else {
-                        isExpanded = true
+                        $isExpanded.wrappedValue = true
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -1918,6 +2136,12 @@ private struct AskUserQuestionResultView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if summary.detailsUnavailable {
+                Text("The questions and answers were not saved with this transcript.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+            }
             ForEach(Array(summary.questions.enumerated()), id: \.element.id) { index, question in
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .top, spacing: 6) {
@@ -1960,6 +2184,24 @@ private struct AskUserQuestionResultView: View {
 
 // CollapsibleUserMessage is now in Common/CollapsibleUserMessage.swift
 
+private struct AgentTranscriptCodePreview: View {
+    let content: String
+    let language: String?
+    let previewLineCount: Int
+    var allowInteraction = true
+    @AgentTranscriptDisclosure("CodePreview") private var isExpanded = false
+
+    var body: some View {
+        CollapsibleCodeBlock(
+            content: content,
+            language: language,
+            previewLineCount: previewLineCount,
+            allowInteraction: allowInteraction,
+            expansion: $isExpanded
+        )
+    }
+}
+
 // MARK: - Tool Result Content View
 
 /// Renders tool result content with markdown support and collapsible preview
@@ -1968,7 +2210,7 @@ struct ToolResultContentView: View {
     let toolName: String?
     let previewLineCount: Int
 
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure("ToolResultContentView") private var isExpanded = false
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
         fontScale.preset
@@ -2030,7 +2272,7 @@ struct ToolResultContentView: View {
                 DiffContentView(content: displayContent)
             } else if isJSONContent {
                 // Render JSON with formatting
-                CollapsibleCodeBlock(
+                AgentTranscriptCodePreview(
                     content: prettyPrintJSON(displayContent),
                     language: "json",
                     previewLineCount: previewLineCount
@@ -2130,7 +2372,7 @@ private func messageExpansionButton(
 /// Renders diff content with proper syntax highlighting for additions/deletions
 private struct DiffContentView: View {
     let content: String
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure("DiffContentView") private var isExpanded = false
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
@@ -2186,6 +2428,7 @@ private struct DiffContentView: View {
                     }
                 }
             }
+            .semanticTextDirection(.dedicatedLeftToRight)
             .font(fontPreset.swiftUIFont(sizeAtNormal: 11, design: .monospaced))
             .padding(8)
             .background(Color(nsColor: .textBackgroundColor).opacity(0.5))
@@ -2197,42 +2440,48 @@ private struct DiffContentView: View {
         }
     }
 
-    @ViewBuilder
     private func diffLine(_ line: String) -> some View {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-        HStack(spacing: 0) {
-            if trimmed.hasPrefix("+") && !trimmed.hasPrefix("+++") {
-                // Addition line
-                Text(line)
-                    .foregroundColor(Color.green)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.green.opacity(0.1))
-            } else if trimmed.hasPrefix("-") && !trimmed.hasPrefix("---") {
-                // Deletion line
-                Text(line)
-                    .foregroundColor(Color.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.1))
-            } else if trimmed.hasPrefix("@@") {
-                // Hunk header
-                Text(line)
-                    .foregroundColor(Color.cyan)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.cyan.opacity(0.1))
-            } else if trimmed.hasPrefix("---") || trimmed.hasPrefix("+++") {
-                // File header
-                Text(line)
-                    .foregroundColor(Color.secondary)
-                    .fontWeight(.medium)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                // Context line
-                Text(line)
-                    .foregroundColor(Color.primary.opacity(0.8))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+        let foreground: Color
+        let background: Color
+        let weight: Font.Weight
+        if trimmed.hasPrefix("+") && !trimmed.hasPrefix("+++") {
+            foreground = .green
+            background = .green.opacity(0.1)
+            weight = .regular
+        } else if trimmed.hasPrefix("-") && !trimmed.hasPrefix("---") {
+            foreground = .red
+            background = .red.opacity(0.1)
+            weight = .regular
+        } else if trimmed.hasPrefix("@@") {
+            foreground = .cyan
+            background = .cyan.opacity(0.1)
+            weight = .regular
+        } else if trimmed.hasPrefix("---") || trimmed.hasPrefix("+++") {
+            foreground = .secondary
+            background = .clear
+            weight = .medium
+        } else {
+            foreground = .primary.opacity(0.8)
+            background = .clear
+            weight = .regular
         }
+
+        // SwiftUI's layout direction anchors the row, but its Text still resolves the
+        // first strong character. Give the diff marker its own column.
+        let hasMarker = line.first.map { "+- ".contains($0) } ?? false
+        return HStack(spacing: 0) {
+            if hasMarker {
+                Text(verbatim: String(line.prefix(1)))
+            }
+            Text(verbatim: String(line.dropFirst(hasMarker ? 1 : 0)))
+        }
+        .fontWeight(weight)
+        .foregroundStyle(foreground)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(background)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: line))
     }
 }
 

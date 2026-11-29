@@ -12,24 +12,31 @@ extension AgentSessionProviderInputRuntime {
         let lookupSource: AgentWorkspaceLookupContextSource?
         /// Present only for an exact canonical capture; legacy callers retain their projection.
         let workspacePaths: [String]?
+        private let retainedRoots: AgentHostWorkspaceResources.Lease?
         let isCurrent: @MainActor () -> Bool
         let validate: @MainActor () async -> Bool
 
         init(
             store: WorkspaceFileContextStore, lookupSource: AgentWorkspaceLookupContextSource?,
             workspacePaths: [String]? = nil,
+            retainedRoots: AgentHostWorkspaceResources.Lease? = nil,
             isCurrent: @escaping @MainActor () -> Bool = { true },
             validate: @escaping @MainActor () async -> Bool = { true }
         ) {
             self.store = store
             self.lookupSource = lookupSource
             self.workspacePaths = workspacePaths
+            self.retainedRoots = retainedRoots
             self.isCurrent = isCurrent
             self.validate = validate
         }
 
         func lookupContext() async -> WorkspaceLookupContext {
             guard let lookupSource else { return .visibleWorkspace }
+            if let retainedRoots {
+                return await (try? retainedRoots.lookupContext(for: lookupSource))
+                    ?? AgentWorkspaceLookupContextResolver.failClosedLookupContext
+            }
             return await AgentWorkspaceLookupContextResolver.lookupContext(source: lookupSource, store: store)
         }
     }
@@ -143,10 +150,11 @@ extension AgentSessionProviderInputRuntime {
     func buildInitialThreadMessageIfNeeded(
         session: AgentTabSession,
         initialMessage: String,
+        assumeFreshProvider: Bool = false,
         input: @MainActor () async throws -> InitialThreadInput?,
         isCurrent: @MainActor () -> Bool
     ) async rethrows -> String {
-        guard isCurrent(), Self.shouldIncludeInitialThreadContext(for: session) else { return initialMessage }
+        guard isCurrent(), Self.shouldIncludeInitialThreadContext(for: session, assumeFreshProvider: assumeFreshProvider) else { return initialMessage }
         let captured = try await input()
         guard isCurrent(), let input = captured, input.workspace.isCurrent() else { return initialMessage }
         let context = await initialThreadContext(input)
@@ -164,8 +172,8 @@ extension AgentSessionProviderInputRuntime {
         return (tree, input.promptText)
     }
 
-    static func shouldIncludeInitialThreadContext(for session: AgentTabSession) -> Bool {
-        guard session.providerSessionID == nil else { return false }
+    static func shouldIncludeInitialThreadContext(for session: AgentTabSession, assumeFreshProvider: Bool = false) -> Bool {
+        guard assumeFreshProvider || session.providerSessionID == nil else { return false }
         guard !session.items.contains(where: itemBlocksInitialThreadContext) else { return false }
         let userMessageCount = session.items.enumerated().reduce(into: 0) { partialResult, entry in
             let (index, item) = entry

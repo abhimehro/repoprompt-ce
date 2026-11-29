@@ -185,7 +185,7 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
         )
     }
 
-    fileprivate static func decodeWorkspace(
+    static func decodeWorkspace(
         documentBytes: Data
     ) throws -> (workspace: WorkspaceModel, normalizationRequiresSave: Bool) {
         let digest = Data(SHA256.hash(data: documentBytes))
@@ -1289,6 +1289,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// The chooser's Retry: delegates to the Bridge's sole refresh task (`reloadExternalChanges`).
     func retryWorkspaceChooser() {
         guard !isPreparingForWindowClose, workspaceChooserPresentation.failure != nil else { return }
+        refreshWorkspaceOpeningAvailability()
         domainCatalogRefreshRequest?(true)
     }
 
@@ -1863,6 +1864,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             // resolves still establishes history. Clearing never resets it.
             latchEstablishedWorkspaceSelectionIfValid()
             guard oldValue != activeWorkspaceID else { return }
+            if startupDefaultDeparture?.model.id != activeWorkspaceID { startupDefaultDeparture = nil }
             rootActivationDidChange()
             workspaceSearchReadinessFence.publish(nil)
             refreshSelectionMirrorContextRevision()
@@ -1924,10 +1926,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var pollTimerSaveTaskID: UUID?
     /// The workspace the running poll save was scheduled for (it may no longer be active).
     private var pollTimerSaveWorkspaceID: UUID?
-    private enum AgentAdmissionRecoveryMutation: Hashable {
-        case removeTab
-        case clearBinding
-    }
+    private typealias AgentAdmissionRecoveryMutation = WorkspaceAgentAdmissionDocument.RecoveryMutation
 
     private struct AgentAdmissionRecoveryKey: Hashable {
         let identity: AgentProvisionalAdmissionIdentity
@@ -1982,6 +1981,22 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var pendingFullDocumentWrites: [UUID: PendingFullDocumentWrite] = [:]
     private var workspaceRenameIntentByID: [UUID: UUID] = [:]
     private var workspaceHiddenIntentByID: [UUID: UUID] = [:]
+    /// For each field with a pending choice in this window: the values observed before each of
+    /// those choices, plus every choice's requested value. A newer choice re-applies only over one
+    /// of these values, so an earlier choice of this window, even one already sent to the authority
+    /// that commits later, does not stop it. These are values, not authorship: another window that
+    /// saves one of them is treated the same way.
+    private var workspaceRenamePriorNamesByID: [UUID: Set<String>] = [:]
+    private struct WorkspaceColorRetryWitness {
+        let colorID: String?
+        let compatibleColorIDs: Set<String?>
+        let fileURL: URL
+        let workspaceFence: UInt64
+    }
+
+    private var failedWorkspaceColorByID: [UUID: WorkspaceColorRetryWitness] = [:]
+    private var workspaceColorIntentByID: [UUID: UUID] = [:]
+    private var workspaceColorPriorIDsByID: [UUID: Set<String?>] = [:]
     private var workspaceCreationTasksByID: [UUID: Task<Void, Never>] = [:]
     private var domainWorkspaceCatalogRevision: UInt64 = 0
     #if DEBUG
@@ -2483,6 +2498,18 @@ class WorkspaceManagerViewModel: ObservableObject {
             workspaceSaveAttemptCountByWorkspaceIDForTesting.removeAll()
             workspaceSaveCapturePublicationCountByWorkspaceIDForTesting.removeAll()
             savePathComposeTabReloadCountForTesting = 0
+        }
+
+        func hasPendingWorkspaceRenameIntentForTesting(workspaceID: UUID) -> Bool {
+            workspaceRenameIntentByID[workspaceID] != nil
+        }
+
+        func hasPendingWorkspaceHiddenIntentForTesting(workspaceID: UUID) -> Bool {
+            workspaceHiddenIntentByID[workspaceID] != nil
+        }
+
+        func hasPendingWorkspaceColorIntentForTesting(workspaceID: UUID) -> Bool {
+            workspaceColorIntentByID[workspaceID] != nil
         }
 
         func workspaceSaveDiagnosticsForTesting(workspaceID: UUID) -> (
@@ -3480,6 +3507,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// its task finishes cleanup, even after supersession.
     private var initialDefaultActivationAttempt: InitialDefaultActivationAttempt?
     private var initialDefaultActivationTask: Task<Void, Never>?
+    /// The clean authority-backed model at the first Default publication, retired on departure.
+    private var startupDefaultDeparture: (model: WorkspaceModel, digest: String)?
+    var isUnusedAutomaticChat: (@MainActor (UUID) -> Bool)?
+    static let agentDeepLinkSwitchReason = "agentDeepLink"
     /// Set as the first statement of `prepareForWindowClose`; never reset.
     private(set) var isPreparingForWindowClose = false
     /// Synchronous Window hook fired when a non-startup activation is requested, before any
@@ -3651,6 +3682,20 @@ class WorkspaceManagerViewModel: ObservableObject {
             return .cancelled("Initial workspace activation rejected a non-System candidate.")
         }
         attempt.didPublishSelection = true
+        if let model = workspace(withID: workspaceID), Self.isSyntheticFallbackWorkspace(model),
+           !model.normalizationRequiresSave, !model.composeTabsDecodeWasLossy,
+           model.composeTabs.count == 1, model.stashedTabs.isEmpty,
+           let tab = model.composeTabs.first, tab.id == model.activeComposeTabID,
+           tab.activeAgentSessionID == nil, tab.activeChatSessionID == nil,
+           model.currentPromptText?.isEmpty != false, tab.promptText.isEmpty,
+           tab.selection == .init(), tab.expandedFolders.isEmpty, tab.selectedMetaPromptIDs.isEmpty,
+           stateVersionByWorkspaceID[workspaceID, default: 0] == 0,
+           !hasUnsavedWorkingPublication(workspaceID: workspaceID),
+           let revisions = domainWorkspaceRevisionsByID[workspaceID], revisions.dirtyRevision == nil,
+           let digest = domainWorkspaceDigestsByID[workspaceID]
+        {
+            startupDefaultDeparture = (model, digest)
+        }
         return nil
     }
 
@@ -3893,6 +3938,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     private var pendingSwitchConfirmationRequest: PendingSwitchConfirmationRequest?
     private let switchSessionRegistry = WorkspaceSwitchSessionRegistry()
+    private(set) weak var agentSwitchSessionProvider: AgentModeWorkspaceSwitchSessionProvider?
     private let switchTimingPolicy: WorkspaceSwitchTimingPolicy
     #if DEBUG
         private var workspaceSwitchPhaseDidChangeHandlerForTesting: ((WorkspaceSwitchPhase) -> Void)?
@@ -3925,7 +3971,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     private struct WorkspaceRootHydrationResult {
         let request: WorkspaceRootLoadRequest
-        let rootRecord: WorkspaceRootRecord?
+        let presentation: WorkspaceFileContextStore.RootPresentationHandoff?
         let failure: WorkspaceRootLoadFailure?
         let wasCancelled: Bool
     }
@@ -4023,6 +4069,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     func registerSwitchSessionProvider(_ provider: any WorkspaceSwitchSessionProvider) {
+        if let agentProvider = provider as? AgentModeWorkspaceSwitchSessionProvider {
+            agentSwitchSessionProvider = agentProvider
+        }
         switchSessionRegistry.register(provider)
     }
 
@@ -4032,8 +4081,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     @MainActor
-    func cancelActiveSessions() async {
-        await switchSessionRegistry.cancelActiveSessions()
+    func cancelActiveSessions(excluding provider: AgentModeWorkspaceSwitchSessionProvider? = nil) async {
+        await switchSessionRegistry.cancelActiveSessions(excluding: provider)
     }
 
     @MainActor
@@ -4838,6 +4887,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// UI placement. Its session file still uses the normal session persistence owner.
     private(set) var isSessionRuntimeProjection = false
 
+    #if DEBUG
+        private(set) static var constructionCountForTesting = 0
+    #endif
+
     init(
         fileManager: WorkspaceFilesViewModel,
         promptViewModel: PromptViewModel,
@@ -4856,6 +4909,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         workspaceSaveTracer = WorkspaceSaveTracer(restorePerfRecorder: restorePerfRecorder)
         workspaceDiskWriter.policy.installRestorePerfRecorder(restorePerfRecorder)
         #if DEBUG
+            Self.constructionCountForTesting += 1
             let initStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
         self.fileManager = fileManager
@@ -5029,7 +5083,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         #endif
         workspaces = loaded
         if domainWorkspaceAuthorityClient == nil {
-            workspaceChooserPresentation = .ready(.init(workspaces: loaded, source: .local), refresh: .current)
+            publishChooserRows(.init(workspaces: loaded, source: .local), refresh: .current)
         }
         corpusLoadSpan.end(extraFields: ["entries": indexEntries.count, "loaded": loaded.count])
         recordRepoPathBaselines(for: loaded)
@@ -5130,6 +5184,8 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     func prepareForWindowClose() {
         isPreparingForWindowClose = true
+        chooserOpeningCheck?.task.cancel()
+        chooserOpeningCheck = nil
         domainCatalogRefreshCancellation?()
         // Revoke and cancel startup; its handle stays retained so teardown can join it.
         markInitialDefaultActivationSuperseded()
@@ -6439,7 +6495,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     @MainActor
-    func requestWorkspaceSwitch(to newWorkspace: WorkspaceModel, saveState: Bool = true, reason: String = "userOrInternal") async -> WorkspaceSwitchResult {
+    func requestWorkspaceSwitch(
+        to newWorkspace: WorkspaceModel, saveState: Bool = true, reason: String = "userOrInternal", silent: Bool = false
+    ) async -> WorkspaceSwitchResult {
+        func userVisibleWorkspaceSwitchResult(_ result: WorkspaceSwitchResult, blockingOperationID: UUID? = nil) -> WorkspaceSwitchResult {
+            silent ? result : self.userVisibleWorkspaceSwitchResult(result, blockingOperationID: blockingOperationID)
+        }
         noteNonStartupWorkspaceActivationRequested()
         await joinAdmittedInitialDefaultActivationIfNeeded()
         if let cancellation = explicitActivationCancellation(for: newWorkspace) {
@@ -6533,7 +6594,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             to: newWorkspace,
             saveState: saveState,
             reason: reason,
-            operationID: operationID
+            operationID: operationID,
+            silent: silent
         )
         let finalResult = await completeWorkspaceSwitchOperation(
             operationID,
@@ -6559,14 +6621,26 @@ class WorkspaceManagerViewModel: ObservableObject {
         to newWorkspace: WorkspaceModel,
         saveState: Bool,
         reason: String,
-        operationID: UUID
+        operationID: UUID,
+        silent: Bool
     ) async -> WorkspaceSwitchResult {
-        let snapshot = activeSessionSnapshot()
+        let activeSessions = activeSessionSnapshot()
+        let preservedAgentProvider = agentSwitchSessionProvider.flatMap { provider in
+            provider.preservedExecutionHost() == nil ? nil : provider
+        }
+        // Only count sessions this switch would end. Deletion still uses the complete snapshot.
+        let snapshot = WorkspaceSwitchSessionSnapshot(items: activeSessions.items.filter {
+            preservedAgentProvider == nil || $0.id != AgentModeWorkspaceSwitchSessionProvider.activityID
+        })
         if snapshot.hasActiveSessions {
+            guard !silent else { return .blocked("Cannot switch workspaces while sessions are active.") }
             advanceWorkspaceSwitchOperation(operationID, to: .awaitingConfirmation)
             let confirmation = WorkspaceSwitchConfirmation(
                 targetWorkspaceName: newWorkspace.name,
-                items: snapshot.items
+                items: snapshot.items,
+                preservesActiveAgentExecution: preservedAgentProvider != nil && activeSessions.items.contains {
+                    $0.id == AgentModeWorkspaceSwitchSessionProvider.activityID && $0.count > 0
+                }
             )
             let approved = await requestSwitchConfirmation(confirmation, operationID: operationID)
             if let cancellation = cancellationResult(
@@ -6581,7 +6655,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
 
             advanceWorkspaceSwitchOperation(operationID, to: .cancellingSessions)
-            await cancelActiveSessions()
+            await cancelActiveSessions(excluding: preservedAgentProvider)
             if let cancellation = cancellationResult(
                 operationID: operationID,
                 targetWorkspace: newWorkspace,
@@ -6810,6 +6884,15 @@ class WorkspaceManagerViewModel: ObservableObject {
                 diagnostics: diagnostics
             )
         }
+
+        var workspaceRootHydrationDidReceiveRootForTesting: (@MainActor (UUID, UUID) async -> Void)?
+
+        func hydrateWorkspaceFoldersForTesting(for workspace: WorkspaceModel) async {
+            activeWorkspace = workspace
+            invalidateRootReconciliation(workspaceID: nil, reason: .staleInvocation)
+            let generation = advanceWorkspaceHydrationGeneration()
+            await loadWorkspaceFolders(for: workspace, hydrationGeneration: generation)
+        }
     #endif
 
     func awaitWorkspaceSearchReadiness(
@@ -6917,8 +7000,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         let configuredRootPaths = uniqueWorkspaceRootLoadRequests(
             for: Self.loadableRepoPaths(for: workspace)
         ).map(\.canonicalPath)
-        let primaryRootRecords = await fileManager.workspaceFileContextStore.roots()
-            .filter { $0.kind == .primaryWorkspace }
+        let primaryRootRefs = await fileManager.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
         try Task.checkCancellation()
         #if DEBUG
             await workspaceRootCatalogDidCaptureRootsHandlerForTesting?()
@@ -6939,8 +7021,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             throw WorkspaceRootCatalogSnapshotError.inconsistentRootProjection
         }
 
-        var rootsByPath: [String: WorkspaceRootRecord] = [:]
-        for root in primaryRootRecords {
+        var rootsByPath: [String: WorkspaceRootRef] = [:]
+        for root in primaryRootRefs {
             guard rootsByPath.updateValue(root, forKey: root.standardizedFullPath) == nil else {
                 throw WorkspaceRootCatalogSnapshotError.inconsistentRootProjection
             }
@@ -6951,10 +7033,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             throw WorkspaceRootCatalogSnapshotError.inconsistentRootProjection
         }
 
-        let orderedRoots = configuredRootPaths.compactMap { path -> WorkspaceRootRef? in
-            guard let root = rootsByPath[path] else { return nil }
-            return WorkspaceRootRef(id: root.id, name: root.name, fullPath: root.standardizedFullPath)
-        }
+        let orderedRoots = configuredRootPaths.compactMap { rootsByPath[$0] }
         guard orderedRoots.count == configuredRootPaths.count else {
             throw WorkspaceRootCatalogSnapshotError.inconsistentRootProjection
         }
@@ -7328,7 +7407,10 @@ class WorkspaceManagerViewModel: ObservableObject {
                 let savedPromptIDs = promptViewModel.getSelectedPromptIDsSnapshot()
                 workspaces[index].selectedMetaPromptIDs = savedPromptIDs
             }
-            await pollAndSaveStateAsync(source: .workspaceSwitchSaveState)
+            _ = await pollAndSaveStateWithOutcomeAsync(
+                source: .workspaceSwitchSaveState,
+                skippingUnusedStartupDefault: reason == Self.agentDeepLinkSwitchReason
+            )
             if let cancellation = cancellationResult(
                 operationID: operationID,
                 targetWorkspace: newWorkspace,
@@ -7340,7 +7422,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #if DEBUG
                 let preloadUnloadStartMS = restorePerfRecorder.timestampMSIfEnabled()
             #endif
-            await fileManager.unloadAllRootFolders()
+            await fileManager.detachAllRootFolderPresentations()
             rootsUnloadedBeforeFolderLoad = true
             markWorkspaceSwitchRootsUnloaded(operationID)
             if let cancellation = cancellationResult(
@@ -9336,6 +9418,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var hasAcceptedCompleteChooserCatalog = false
     /// Incomplete accepted row sets (last-complete when available) receive only local deltas.
     private var chooserRetainsLastCompleteRows = false
+
+    private var chooserOpeningCheck: (
+        id: UUID, targets: Set<WorkspaceOpeningAvailability.Target>, task: Task<Void, Never>
+    )?
+
     /// Set by unaccepted bulk replacement or an uncertain save; only an accepted complete full
     /// reconciliation clears it, so metadata/self-echo cannot certify unresolved retained state.
     private(set) var requiresFullCatalogReconciliation = false
@@ -9484,13 +9571,18 @@ class WorkspaceManagerViewModel: ObservableObject {
         if stamp.isComplete {
             hasAcceptedCompleteChooserCatalog = true
             chooserRetainsLastCompleteRows = false
-            workspaceChooserPresentation = .ready(accepted, refresh: refresh)
+            publishChooserRows(accepted, refresh: refresh)
         } else if hasAcceptedCompleteChooserCatalog, case let .ready(retained, _) = workspaceChooserPresentation {
             chooserRetainsLastCompleteRows = true
-            workspaceChooserPresentation = .ready(retained, refresh: refresh)
+            // An incomplete read can retain a known member whose document could not be read.
+            // An absent member of that same accepted catalog has no opening target.
+            let knownIDs = Set(accepted.workspaces.map(\.id)).union(unavailableWorkspaceIDs)
+            var qualified = retained
+            qualified.workspaces.removeAll { !knownIDs.contains($0.id) }
+            publishChooserRows(qualified, refresh: refresh)
         } else {
             chooserRetainsLastCompleteRows = true
-            workspaceChooserPresentation = .ready(accepted, refresh: refresh)
+            publishChooserRows(accepted, refresh: refresh)
         }
     }
 
@@ -9505,8 +9597,68 @@ class WorkspaceManagerViewModel: ObservableObject {
         } else {
             catalog.workspaces = workspaces
         }
-        workspaceChooserPresentation = .ready(catalog, refresh: refresh)
+        publishChooserRows(catalog, refresh: refresh)
     }
+
+    private func openingTarget(for workspace: WorkspaceModel, checkingDocument: Bool = false) -> WorkspaceOpeningAvailability.Target {
+        .init(
+            folders: workspace.isSystemWorkspace ? [] : workspace.repoPaths,
+            document: checkingDocument && !workspace.isEphemeral ? domainWorkspaceFileURLsByID[workspace.id] : nil
+        )
+    }
+
+    private func publishChooserRows(_ rows: WorkspaceChooserCatalog, refresh: WorkspaceChooserRefresh) {
+        var catalog = rows
+        let members = Set(catalog.workspaces.map(\.id))
+        catalog.unavailableDocuments = members.filter { id in
+            acceptedCatalogMembership?.unavailable.contains(id) == true
+                || domainWorkspaceHealthByID[id]?.acceptsMutations == false
+        }
+        catalog.openingTargets = Dictionary(
+            catalog.workspaces.compactMap { workspace in
+                let target = openingTarget(for: workspace)
+                return target.requiresFolder ? (workspace.id, target) : nil
+            },
+            uniquingKeysWith: { _, newest in newest }
+        )
+        if case let .ready(previous, _) = workspaceChooserPresentation {
+            let currentTargets = Set(catalog.openingTargets.values)
+            catalog.openingEvidence = previous.openingEvidence.filter { currentTargets.contains($0.key) }
+        }
+        workspaceChooserPresentation = .ready(catalog, refresh: refresh)
+        refreshWorkspaceOpeningAvailability(recheck: false)
+    }
+
+    /// Revalidate on entry and focus. Metadata-only catalog updates reuse matching path evidence.
+    func refreshWorkspaceOpeningAvailability(recheck: Bool = true) {
+        guard !isPreparingForWindowClose,
+              case let .ready(catalog, _) = workspaceChooserPresentation else { return }
+        let targets = Set(catalog.openingTargets.values)
+        if chooserOpeningCheck?.targets == targets { return }
+        if let previous = chooserOpeningCheck {
+            chooserOpeningCheck = nil
+            previous.task.cancel()
+        }
+        guard !targets.isEmpty, recheck || targets.contains(where: { catalog.openingEvidence[$0] == nil }) else { return }
+        let id = UUID()
+        let task = Task { [weak self] in
+            let evidence = try? await WorkspaceOpeningAvailability.inspect(targets)
+            guard let self, chooserOpeningCheck?.id == id else { return }
+            chooserOpeningCheck = nil
+            guard !isPreparingForWindowClose, let evidence,
+                  case .ready(var current, let refresh) = workspaceChooserPresentation
+            else { return }
+            current.openingEvidence.merge(evidence) { _, latest in latest }
+            workspaceChooserPresentation = .ready(current, refresh: refresh)
+        }
+        chooserOpeningCheck = (id, targets, task)
+    }
+
+    #if DEBUG
+        func awaitWorkspaceOpeningAvailabilityForTesting() async {
+            await chooserOpeningCheck?.task.value
+        }
+    #endif
 
     /// Read admission precedes decoding and ordinary failure reporting; exhaustion is reported separately.
     func catalogReadRejection(_ snapshot: DomainWorkspaceCatalogSnapshot, attempt: DomainCatalogAttempt) -> DomainCatalogRejection? {
@@ -11369,6 +11521,41 @@ class WorkspaceManagerViewModel: ObservableObject {
     // ─────────────────────────────────────────────────────────────
     // MARK: - State helpers
 
+    /// Only normalize the fields that the initial Default/Chat initialization can supply.
+    /// Any other difference, including a live draft not yet in the workspace model, requires saving.
+    private func departureHasOnlyStartupState(workspaceID: UUID) -> Bool {
+        guard let (startup, digest) = startupDefaultDeparture, startup.id == workspaceID,
+              activeWorkspaceID == workspaceID, domainWorkspaceDigestsByID[workspaceID] == digest,
+              let revisions = domainWorkspaceRevisionsByID[workspaceID], revisions.dirtyRevision == nil,
+              !hasUnsavedWorkingPublication(workspaceID: workspaceID),
+              var current = workspace(withID: workspaceID), current.composeTabs.count == 1,
+              !current.normalizationRequiresSave, !current.composeTabsDecodeWasLossy,
+              let tab = startup.composeTabs.first, promptViewModel.activeComposeTabID == tab.id,
+              !isSnapshotCommitSuspended(forTabID: tab.id),
+              promptViewModel.selectedCopyPresetID == (startup.copyPresetId ?? BuiltInCopyPresets.standard.id),
+              promptViewModel.selectedChatPresetID == (startup.chatPresetId ?? ChatPreset.BuiltIn.chat.id),
+              promptViewModel.workingCopyCustomizations == (startup.copyCustomizations ?? .init())
+        else { return false }
+        if let chatID = current.composeTabs[0].activeChatSessionID {
+            guard isUnusedAutomaticChat?(chatID) == true else { return false }
+        }
+        let (name, _) = activeComposeTabContext()
+        var live = collectComposeTabSnapshot(name: name, base: current.composeTabs[0])
+        if let canonical = selectionCoordinator?.activeSelectionSnapshot(flushPendingUI: false),
+           canonical.tabID == tab.id, canonical.selection != tab.selection
+        {
+            return false
+        }
+        live.activeChatSessionID = nil
+        live.lastModified = tab.lastModified
+        guard live == tab else { return false }
+        current.composeTabs[0].lastModified = tab.lastModified
+        current.composeTabs[0].activeChatSessionID = nil
+        current.dateModified = startup.dateModified
+        if current.currentPromptText == tab.promptText { current.currentPromptText = startup.currentPromptText }
+        return current == startup
+    }
+
     /// ─────────────────────────────────────────────────────────────
     private func updateWorkspaceState(
         _ workspace: inout WorkspaceModel,
@@ -11400,7 +11587,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     @discardableResult
-    private func captureActiveTabSnapshotForWorkspaceIndex(_ index: Int, source: WorkspaceSaveSource = .pollAndSaveState) -> ComposeTabState? {
+    private func captureActiveTabSnapshotForWorkspaceIndex(
+        _ index: Int, source: WorkspaceSaveSource = .pollAndSaveState, publishWorkingCapture: Bool = true
+    ) -> ComposeTabState? {
         guard workspaces.indices.contains(index) else { return nil }
         var workspace = workspaces[index]
         let (name, _) = activeComposeTabContext()
@@ -11441,10 +11630,12 @@ class WorkspaceManagerViewModel: ObservableObject {
                 composeTabPresentationPublication = (workspace.id, [snapshot.id])
             }
             workspaces[index] = workspace
-            publishWorkingDocumentToDomainAuthority(workspace)
-            #if DEBUG
-                workspaceSaveCapturePublicationCountByWorkspaceIDForTesting[workspace.id, default: 0] += 1
-            #endif
+            if publishWorkingCapture {
+                publishWorkingDocumentToDomainAuthority(workspace)
+                #if DEBUG
+                    workspaceSaveCapturePublicationCountByWorkspaceIDForTesting[workspace.id, default: 0] += 1
+                #endif
+            }
             let metadata = workspaceSaveMetadata(for: workspace, source: source)
             workspaceSaveTracer.capture(
                 metadata: metadata,
@@ -11464,10 +11655,12 @@ class WorkspaceManagerViewModel: ObservableObject {
             updateWorkspaceState(&workspace, with: legacy)
             composeTabPresentationPublication = (workspace.id, [])
             workspaces[index] = workspace
-            publishWorkingDocumentToDomainAuthority(workspace)
-            #if DEBUG
-                workspaceSaveCapturePublicationCountByWorkspaceIDForTesting[workspace.id, default: 0] += 1
-            #endif
+            if publishWorkingCapture {
+                publishWorkingDocumentToDomainAuthority(workspace)
+                #if DEBUG
+                    workspaceSaveCapturePublicationCountByWorkspaceIDForTesting[workspace.id, default: 0] += 1
+                #endif
+            }
             return nil
         }
     }
@@ -11496,9 +11689,21 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     func persistAgentAdmission(
         _ identity: AgentProvisionalAdmissionIdentity,
-        source: WorkspaceSaveSource = WorkspaceSaveSource("agentSessionLifecycleAdmission"),
+        source: WorkspaceSaveSource = .agentSessionLifecycleAdmission,
         timing: WorkspaceAgentAdmissionTiming? = nil
     ) async -> AgentAdmissionPersistenceReceipt {
+        // The initiating admission owns this unpublished proposal. A peer catalog refresh
+        // may legitimately replace the window projection; it never inherits the proposal.
+        let activation = rootActivationGeneration
+        let provisionalTab: ComposeTabState? = workspace(withID: identity.workspaceID).flatMap { local in
+            guard !local.isEphemeral,
+                  WorkspaceAgentAdmissionDocument.recoveryProjection(in: local, identity: identity).containsIdentity else { return nil }
+            return local.composeTabs.first(where: { $0.id == identity.tabID })
+        }
+        func ownsActivation() -> Bool {
+            !Task.isCancelled && !isPreparingForWindowClose && !isSwitchingWorkspace
+                && activeWorkspaceID == identity.workspaceID && rootActivationGeneration == activation
+        }
         let receipt = await persistAgentAdmissionAttempt(identity, source: source, timing: timing)
         // A pre-commit conflict may have been a peer's ordinary save. Reconcile through the
         // existing document/protected-identity owner once, then save the same provisional tab.
@@ -11506,27 +11711,22 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard receipt.commitEvidence == .none, !receipt.outcome.workingCommitted,
               receipt.outcome.normalizedFailureCategory == .authorityRevisionConflict
               || receipt.outcome.normalizedFailureCategory == .workspaceChanged,
-              !Task.isCancelled, !isPreparingForWindowClose,
-              activeWorkspaceID == identity.workspaceID,
-              let local = workspace(withID: identity.workspaceID), !local.isEphemeral,
-              Self.provisionalAdmissionProjection(in: local, identity: identity).containsIdentity,
-              let provisionalTab = local.composeTabs.first(where: { $0.id == identity.tabID }),
+              ownsActivation(), let provisionalTab,
               let client = domainWorkspaceAuthorityClient,
               let refresh = domainCatalogRefreshAwaiter,
               let before = await client.canonicalWorkspaceSnapshot(identity.workspaceID),
-              before.health.acceptsMutations, before.revisions.dirtyRevision == nil,
+              ownsActivation(), before.health.acceptsMutations, before.revisions.dirtyRevision == nil,
               let canonicalBefore = try? Self.decodeDomainWorkspaceProjection(
                   documentBytes: before.document.documentBytes, fileURL: before.document.fileURL
               ),
-              case .absent = Self.provisionalAdmissionProjection(in: canonicalBefore, identity: identity)
+              case .absent = WorkspaceAgentAdmissionDocument.recoveryProjection(in: canonicalBefore, identity: identity)
         else { return receipt }
         timing?.begin(.catalogRefresh)
         let didRefresh = await refresh()
         timing?.end()
-        guard didRefresh, !Task.isCancelled, !isPreparingForWindowClose,
-              activeWorkspaceID == identity.workspaceID,
+        guard didRefresh, ownsActivation(),
               let after = await client.canonicalWorkspaceSnapshot(identity.workspaceID),
-              after.health.acceptsMutations,
+              ownsActivation(), after.health.acceptsMutations,
               let canonicalAfter = try? Self.decodeDomainWorkspaceProjection(
                   documentBytes: after.document.documentBytes, fileURL: after.document.fileURL
               )
@@ -11534,24 +11734,30 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // An own save may have settled while projection was awaited. Exact canonical evidence
         // is stronger than the lost response; do not publish the same identity again.
-        if Self.provisionalAdmissionProjection(in: canonicalAfter, identity: identity).containsIdentity {
+        if WorkspaceAgentAdmissionDocument.recoveryProjection(in: canonicalAfter, identity: identity).containsIdentity {
             let evidence: AgentAdmissionPersistenceCommitEvidence = after.revisions.dirtyRevision == nil
                 ? .saved(revision: after.revisions.savedRevision, digest: after.document.contentDigest)
                 : .canonicalWorking(revision: after.revisions.workingRevision, digest: after.document.contentDigest)
             return AgentAdmissionPersistenceReceipt(outcome: receipt.outcome, commitEvidence: evidence)
         }
-        guard !Task.isCancelled, !isPreparingForWindowClose,
-              activeWorkspaceID == identity.workspaceID,
-              after.revisions.dirtyRevision == nil,
-              case .absent = Self.provisionalAdmissionProjection(in: canonicalAfter, identity: identity),
-              let current = workspace(withID: identity.workspaceID),
-              Self.provisionalAdmissionProjection(in: current, identity: identity).containsIdentity,
-              current.composeTabs.first(where: { $0.id == identity.tabID }) == provisionalTab,
+        guard ownsActivation(), after.revisions.dirtyRevision == nil,
+              case .absent = WorkspaceAgentAdmissionDocument.recoveryProjection(in: canonicalAfter, identity: identity),
+              let index = workspaces.firstIndex(where: { $0.id == identity.workspaceID && !$0.isEphemeral }),
               let baseline = fullDocumentWriteBaseline(workspaceID: identity.workspaceID),
               baseline.workingRevision == after.revisions.workingRevision,
               baseline.contentDigest == after.document.contentDigest,
               baseline.fileURL == after.document.fileURL
         else { return receipt }
+        let current = workspaces[index]
+        switch WorkspaceAgentAdmissionDocument.recoveryProjection(in: current, identity: identity) {
+        case .absent:
+            workspaces[index].composeTabs.append(provisionalTab)
+        case .removed:
+            guard current.composeTabs.first(where: { $0.id == identity.tabID }) == provisionalTab else { return receipt }
+        case .conflict:
+            return receipt
+        }
+        guard ownsActivation() else { return receipt }
         markWorkspaceDirty(workspaceID: identity.workspaceID)
         return await persistAgentAdmissionAttempt(identity, source: source, timing: timing)
     }
@@ -11565,7 +11771,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         let outcome = await pollAndSaveStateWithOutcomeAsync(
             workspaceID: identity.workspaceID,
             source: source,
-            allowRetainedAgentAdmissionRecoveryRetry: false
+            allowRetainedAgentAdmissionRecoveryRetry: false,
+            publishWorkingCapture: false,
+            requiringAgentAdmission: identity
         )
         guard let workspace = workspace(withID: identity.workspaceID), !workspace.isEphemeral else {
             return AgentAdmissionPersistenceReceipt(outcome: outcome, commitEvidence: .none)
@@ -11585,7 +11793,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                documentBytes: snapshot.document.documentBytes,
                fileURL: snapshot.document.fileURL
            ),
-           Self.provisionalAdmissionProjection(in: canonical, identity: identity).containsIdentity
+           WorkspaceAgentAdmissionDocument.recoveryProjection(in: canonical, identity: identity).containsIdentity
         {
             let evidence: AgentAdmissionPersistenceCommitEvidence = if snapshot.revisions.dirtyRevision == nil {
                 .saved(
@@ -11608,7 +11816,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                   documentBytes: data,
                   fileURL: workspaceFileURL(for: workspace)
               ),
-              Self.provisionalAdmissionProjection(in: persisted, identity: identity).containsIdentity,
+              WorkspaceAgentAdmissionDocument.recoveryProjection(in: persisted, identity: identity).containsIdentity,
               let document = try? DomainWorkspaceDocument.decode(
                   documentBytes: data,
                   fileURL: workspaceFileURL(for: workspace)
@@ -11676,19 +11884,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    private enum ProvisionalAdmissionProjection {
-        case absent(WorkspaceModel)
-        case removed(WorkspaceModel)
-        case conflict
-
-        var containsIdentity: Bool {
-            if case .removed = self {
-                return true
-            }
-            return false
-        }
-    }
-
     private struct InMemoryAdmissionRemoval {
         let workspaceIndex: Int
         let stateVersion: Int
@@ -11706,74 +11901,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         case replace(WorkspaceModel)
     }
 
-    private static func provisionalAdmissionProjection(
-        in workspace: WorkspaceModel,
-        identity: AgentProvisionalAdmissionIdentity,
-        mutation: AgentAdmissionRecoveryMutation = .removeTab,
-        modificationDate: Date = Date()
-    ) -> ProvisionalAdmissionProjection {
-        guard workspace.id == identity.workspaceID else { return .conflict }
-        let matchingTabIndices = workspace.composeTabs.indices.filter {
-            workspace.composeTabs[$0].id == identity.tabID
-        }
-        guard matchingTabIndices.count <= 1 else { return .conflict }
-        guard !workspace.stashedTabs.contains(where: {
-            $0.tab.id == identity.tabID || $0.tab.activeAgentSessionID == identity.sessionID
-        }) else { return .conflict }
-
-        guard let tabIndex = matchingTabIndices.first else {
-            guard !workspace.composeTabs.contains(where: {
-                $0.activeAgentSessionID == identity.sessionID
-            }) else { return .conflict }
-            return mutation == .removeTab ? .absent(workspace) : .conflict
-        }
-        if mutation == .clearBinding,
-           workspace.composeTabs[tabIndex].activeAgentSessionID == nil,
-           !workspace.composeTabs.enumerated().contains(where: { index, tab in
-               index != tabIndex && tab.activeAgentSessionID == identity.sessionID
-           })
-        {
-            return .absent(workspace)
-        }
-        guard workspace.composeTabs[tabIndex].activeAgentSessionID == identity.sessionID,
-              !workspace.composeTabs.enumerated().contains(where: { index, tab in
-                  index != tabIndex && tab.activeAgentSessionID == identity.sessionID
-              })
-        else { return .conflict }
-
-        var recovered = workspace
-        switch mutation {
-        case .removeTab:
-            let removedWasActive = recovered.activeComposeTabID == identity.tabID
-            recovered.composeTabs.remove(at: tabIndex)
-            if recovered.composeTabs.isEmpty {
-                let replacement = ComposeTabState(id: identity.replacementTabID)
-                recovered.composeTabs = [replacement]
-                recovered.activeComposeTabID = replacement.id
-            } else if removedWasActive {
-                let fallbackIndex = min(tabIndex, recovered.composeTabs.count - 1)
-                recovered.activeComposeTabID = recovered.composeTabs[fallbackIndex].id
-            }
-        case .clearBinding:
-            recovered.composeTabs[tabIndex].activeAgentSessionID = nil
-            recovered.composeTabs[tabIndex].lastModified = modificationDate
-        }
-        recovered.dateModified = modificationDate
-
-        var structuralExpectation = workspace
-        structuralExpectation.composeTabs = recovered.composeTabs
-        structuralExpectation.activeComposeTabID = recovered.activeComposeTabID
-        structuralExpectation.dateModified = recovered.dateModified
-        guard structuralExpectation == recovered else { return .conflict }
-        return .removed(recovered)
-    }
-
     private func prepareProvisionalAdmissionRemovalFromMemory(
         _ identity: AgentProvisionalAdmissionIdentity,
         mutation: AgentAdmissionRecoveryMutation
     ) -> PreparedInMemoryAdmissionRemoval? {
         guard let index = workspaceIndex(for: identity.workspaceID) else { return nil }
-        let projection = Self.provisionalAdmissionProjection(
+        let projection = WorkspaceAgentAdmissionDocument.recoveryProjection(
             in: workspaces[index],
             identity: identity,
             mutation: mutation
@@ -11796,7 +11929,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 live.composeTabs = promptViewModel.currentComposeTabs
                 live.stashedTabs = promptViewModel.currentStashedTabs
                 live.activeComposeTabID = promptViewModel.activeComposeTabID
-                switch Self.provisionalAdmissionProjection(
+                switch WorkspaceAgentAdmissionDocument.recoveryProjection(
                     in: live,
                     identity: identity,
                     mutation: mutation
@@ -11927,399 +12060,83 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
         #endif
 
-        await drainWorkingCommitsForAdmissionRecovery(workspaceID: identity.workspaceID)
-        var removal: InMemoryAdmissionRemoval?
-        for _ in 0 ..< 3 {
-            guard let snapshot = await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(identity.workspaceID) else {
-                if let owned = agentAdmissionRecoveryWorkingCommits[key] {
-                    return .retryablePartial(owned)
-                }
-                return .failed(.durabilityUncertain)
-            }
-            guard snapshot.health.acceptsMutations else {
-                return .failed(.authorityReadOnly)
-            }
-            guard let canonical = try? Self.decodeDomainWorkspaceProjection(
-                documentBytes: snapshot.document.documentBytes,
-                fileURL: snapshot.document.fileURL
-            ) else {
-                return .failed(.unrecoverableDocument)
-            }
-            let canonicalProjection = Self.provisionalAdmissionProjection(
-                in: canonical,
-                identity: identity,
-                mutation: mutation,
-                modificationDate: canonical.dateModified
+        #if DEBUG
+            let hooks = WorkspaceAgentAdmissionRecovery.Hooks(
+                allowWorkingSave: { await self.agentAdmissionRecoveryWorkingCommitHandlerForTesting?(identity.workspaceID, $0) ?? true },
+                observeSaveResponse: { await self.agentAdmissionRecoverySaveResponseHandlerForTesting?(identity.workspaceID, $0) ?? true },
+                allowReplacementPreparation: { self.agentAdmissionRecoveryReplacementPreparationHandlerForTesting?(identity.workspaceID) ?? true },
+                interceptReplacement: { await self.agentAdmissionRecoveryReplacementDispatchHandlerForTesting?(identity.workspaceID, $0) },
+                observeReplacementResponse: { await self.agentAdmissionRecoveryReplacementResponseHandlerForTesting?(identity.workspaceID, $0) ?? true },
+                allowCanonicalRead: { await self.agentAdmissionRecoveryPostReplacementCanonicalReadHandlerForTesting?(identity.workspaceID) ?? true }
             )
-            if let owned = agentAdmissionRecoveryWorkingCommits[key] {
-                let stillOwned = switch canonicalProjection {
-                case .absent:
-                    owned.revision == snapshot.revisions.workingRevision
-                        && owned.digest == snapshot.document.contentDigest
-                case .removed:
-                    snapshot.revisions.workingRevision &+ 1 == owned.revision
-                case .conflict:
-                    false
-                }
-                guard stillOwned else {
-                    agentAdmissionRecoveryWorkingCommits.removeValue(forKey: key)
-                    if case .conflict = canonicalProjection {
-                        return terminalRecoveryOutcomeForCanonicalConflict(
-                            identity,
-                            mutation: mutation,
-                            removal: removal,
-                            canonical: canonical,
-                            snapshot: snapshot
-                        )
-                    }
-                    return .ownershipChanged
-                }
-            }
-            switch canonicalProjection {
-            case .conflict:
-                return terminalRecoveryOutcomeForCanonicalConflict(
-                    identity,
-                    mutation: mutation,
-                    removal: removal,
-                    canonical: canonical,
-                    snapshot: snapshot
-                )
-            case .absent:
-                if removal == nil,
-                   agentAdmissionRecoveryWorkingCommits[key] == nil
-                {
-                    guard let applied = removeProvisionalAdmissionFromMemory(
-                        identity,
-                        mutation: mutation
-                    ) else {
-                        return .ownershipChanged
-                    }
-                    removal = applied
-                    await drainWorkingCommitsForAdmissionRecovery(workspaceID: identity.workspaceID)
-                }
-                if snapshot.revisions.dirtyRevision == nil {
-                    reconcileRecoveredAdmission(
-                        identity,
-                        mutation: mutation,
-                        removal: removal,
-                        snapshot: snapshot
-                    )
-                    agentAdmissionRecoveryWorkingCommits.removeValue(forKey: key)
-                    return .alreadyRecovered(
-                        revision: snapshot.revisions.savedRevision,
-                        digest: snapshot.document.contentDigest
+        #else
+            let hooks = WorkspaceAgentAdmissionRecovery.Hooks()
+        #endif
+        return await WorkspaceAgentAdmissionRecovery.recover(
+            identity: identity, mutation: mutation,
+            store: domainWorkspaceAuthorityClient.store,
+            origin: .appPresentation(windowID: domainWorkspaceAuthorityClient.windowID),
+            decode: { try Self.decodeDomainWorkspaceProjection(documentBytes: $0.documentBytes, fileURL: $0.fileURL) },
+            workingCommit: .init(
+                read: { self.agentAdmissionRecoveryWorkingCommits[key] },
+                record: { self.retainAgentAdmissionRecoveryWorkingCommit($0, for: key) },
+                forget: { self.agentAdmissionRecoveryWorkingCommits.removeValue(forKey: key) }
+            ),
+            projection: .init(
+                drainWrites: { await self.drainWorkingCommitsForAdmissionRecovery(workspaceID: identity.workspaceID) },
+                remove: { self.removeProvisionalAdmissionFromMemory(identity, mutation: mutation) },
+                prepareWrite: { self.prepareAdmissionRecoveryProjectionWrite(workspaceID: identity.workspaceID, snapshot: $0) },
+                observeOutcome: { self.applyDomainAuthorityOutcome($0, workspaceID: identity.workspaceID) },
+                reconcile: {
+                    self.reconcileRecoveredAdmission(identity, mutation: mutation, removal: $0, snapshot: $1)
+                },
+                resolveConflict: {
+                    self.terminalRecoveryOutcomeForCanonicalConflict(
+                        identity, mutation: mutation, removal: $0, canonical: $1, snapshot: $2
                     )
                 }
-                guard let owned = agentAdmissionRecoveryWorkingCommits[key],
-                      owned.revision == snapshot.revisions.workingRevision,
-                      owned.digest == snapshot.document.contentDigest
-                else { return .ownershipChanged }
-                #if DEBUG
-                    if await agentAdmissionRecoveryWorkingCommitHandlerForTesting?(
-                        identity.workspaceID,
-                        owned
-                    ) == false {
-                        return .retryablePartial(owned)
-                    }
-                #endif
-                let saveOutcome = await saveRecoveryOwnedWorkingDocument(
-                    client: domainWorkspaceAuthorityClient,
-                    workspaceID: identity.workspaceID,
-                    expectedRevision: owned.revision
-                )
-                #if DEBUG
-                    let responseArrived = await agentAdmissionRecoverySaveResponseHandlerForTesting?(
-                        identity.workspaceID,
-                        saveOutcome
-                    ) ?? true
-                #else
-                    let responseArrived = true
-                #endif
-                if responseArrived {
-                    applyDomainAuthorityOutcome(saveOutcome, workspaceID: identity.workspaceID)
-                }
-                guard let final = await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(identity.workspaceID)
-                else { return .retryablePartial(owned) }
-                if final.revisions.dirtyRevision == nil,
-                   final.document.contentDigest == owned.digest
-                {
-                    reconcileRecoveredAdmission(
-                        identity,
-                        mutation: mutation,
-                        removal: removal,
-                        snapshot: final
-                    )
-                    agentAdmissionRecoveryWorkingCommits.removeValue(forKey: key)
-                    return .recovered(
-                        revision: final.revisions.savedRevision,
-                        digest: final.document.contentDigest
-                    )
-                }
-                if final.revisions.workingRevision == owned.revision,
-                   final.document.contentDigest == owned.digest
-                {
-                    return .retryablePartial(owned)
-                }
-                continue
-            case let .removed(recovered):
-                let recoveryWriteBaseline = fullDocumentWriteBaseline(workspaceID: identity.workspaceID).flatMap { baseline in
-                    baseline.workingRevision == snapshot.revisions.workingRevision
-                        && baseline.contentDigest == snapshot.document.contentDigest
-                        && baseline.fileURL == snapshot.document.fileURL ? baseline : nil
-                }
-                #if DEBUG
-                    guard agentAdmissionRecoveryReplacementPreparationHandlerForTesting?(
-                        identity.workspaceID
-                    ) != false else {
-                        return .failed(.persistenceFailure)
-                    }
-                #endif
-                let replacementDocument: DomainWorkspaceDocument
-                do {
-                    replacementDocument = try Self.recoveryDomainWorkspaceDocument(
-                        for: recovered,
-                        fileURL: snapshot.document.fileURL
-                    )
-                } catch {
-                    return .failed(.persistenceFailure)
-                }
-                if removal == nil {
-                    guard let applied = removeProvisionalAdmissionFromMemory(
-                        identity,
-                        mutation: mutation
-                    ) else {
-                        return .ownershipChanged
-                    }
-                    removal = applied
-                    await drainWorkingCommitsForAdmissionRecovery(workspaceID: identity.workspaceID)
-                }
-                let anticipated = AgentAdmissionRecoveryWorkingCommit(
-                    revision: snapshot.revisions.workingRevision &+ 1,
-                    digest: replacementDocument.contentDigest
-                )
-                if let retained = agentAdmissionRecoveryWorkingCommits[key],
-                   retained != anticipated
-                {
-                    agentAdmissionRecoveryWorkingCommits.removeValue(forKey: key)
-                    return .ownershipChanged
-                }
-                retainAgentAdmissionRecoveryWorkingCommit(anticipated, for: key)
-                let replacementOperationID = UUID()
-                if let recoveryWriteBaseline,
-                   fullDocumentWriteBaseline(workspaceID: identity.workspaceID) == recoveryWriteBaseline
-                {
-                    // This patch owns only the provisional identity. It may carry forward an
-                    // adopted ancestor, but cannot bless unrelated unprojected canonical bytes.
-                    try? registerPendingFullDocumentWrite(
-                        recovered, baseline: recoveryWriteBaseline,
-                        operationIDs: [replacementOperationID], permitsLocalDescendants: true
-                    )
-                }
-                defer { pendingFullDocumentWrites.removeValue(forKey: replacementOperationID) }
-                #if DEBUG
-                    let injectedReplacementOutcome = await agentAdmissionRecoveryReplacementDispatchHandlerForTesting?(
-                        identity.workspaceID,
-                        snapshot.revisions.workingRevision
-                    )
-                #else
-                    let injectedReplacementOutcome: DomainCommandOutcome? = nil
-                #endif
-                let replacementOutcome = if let injectedReplacementOutcome {
-                    injectedReplacementOutcome
-                } else {
-                    await replaceRecoveryWorkingDocument(
-                        client: domainWorkspaceAuthorityClient,
-                        document: replacementDocument,
-                        expectedRevision: snapshot.revisions.workingRevision,
-                        operationID: replacementOperationID
-                    )
-                }
-                #if DEBUG
-                    let replacementResponseArrived = await agentAdmissionRecoveryReplacementResponseHandlerForTesting?(
-                        identity.workspaceID,
-                        replacementOutcome
-                    ) ?? true
-                #else
-                    let replacementResponseArrived = true
-                #endif
-                if replacementResponseArrived {
-                    applyDomainAuthorityOutcome(replacementOutcome, workspaceID: identity.workspaceID)
-                }
-
-                #if DEBUG
-                    let shouldReadCanonical = await agentAdmissionRecoveryPostReplacementCanonicalReadHandlerForTesting?(
-                        identity.workspaceID
-                    ) ?? true
-                #else
-                    let shouldReadCanonical = true
-                #endif
-                guard shouldReadCanonical,
-                      let working = await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(identity.workspaceID),
-                      let workingModel = try? Self.decodeDomainWorkspaceProjection(
-                          documentBytes: working.document.documentBytes,
-                          fileURL: working.document.fileURL
-                      )
-                else { return .retryablePartial(anticipated) }
-                switch Self.provisionalAdmissionProjection(
-                    in: workingModel,
-                    identity: identity,
-                    mutation: mutation,
-                    modificationDate: workingModel.dateModified
-                ) {
-                case .conflict:
-                    return terminalRecoveryOutcomeForCanonicalConflict(
-                        identity,
-                        mutation: mutation,
-                        removal: removal,
-                        canonical: workingModel,
-                        snapshot: working
-                    )
-                case .removed:
-                    guard working.revisions == snapshot.revisions,
-                          working.document.contentDigest == snapshot.document.contentDigest
-                    else { return .ownershipChanged }
-                    return .retryablePartial(anticipated)
-                case .absent:
-                    guard working.document.contentDigest == anticipated.digest,
-                          working.revisions.workingRevision == anticipated.revision
-                    else { return .ownershipChanged }
-                }
-
-                if pendingFullDocumentWriteMatches(
-                    operationID: replacementOperationID, workspaceID: identity.workspaceID,
-                    workingRevision: working.revisions.workingRevision, digest: working.document.contentDigest
-                ) {
-                    // A lost response can be resolved by this existing exact canonical read;
-                    // an anticipated revision alone is never evidence of an accepted write.
-                    applyDomainAuthorityBaseline(
-                        workspaceID: identity.workspaceID, revisions: working.revisions,
-                        digest: working.document.contentDigest, health: working.health,
-                        catalogRevision: domainWorkspaceCatalogRevision
-                    )
-                    adoptFullDocumentBaseline(
-                        workspaceID: identity.workspaceID, revisions: working.revisions,
-                        digest: working.document.contentDigest, fileURL: working.document.fileURL
-                    )
-                }
-                if working.revisions.dirtyRevision == nil {
-                    reconcileRecoveredAdmission(
-                        identity,
-                        mutation: mutation,
-                        removal: removal,
-                        snapshot: working
-                    )
-                    agentAdmissionRecoveryWorkingCommits.removeValue(forKey: key)
-                    return .recovered(
-                        revision: working.revisions.savedRevision,
-                        digest: working.document.contentDigest
-                    )
-                }
-                let owned = anticipated
-                #if DEBUG
-                    if await agentAdmissionRecoveryWorkingCommitHandlerForTesting?(
-                        identity.workspaceID,
-                        owned
-                    ) == false {
-                        return .retryablePartial(owned)
-                    }
-                #endif
-
-                let saveOutcome = await saveRecoveryOwnedWorkingDocument(
-                    client: domainWorkspaceAuthorityClient,
-                    workspaceID: identity.workspaceID,
-                    expectedRevision: owned.revision
-                )
-                #if DEBUG
-                    let responseArrived = await agentAdmissionRecoverySaveResponseHandlerForTesting?(
-                        identity.workspaceID,
-                        saveOutcome
-                    ) ?? true
-                #else
-                    let responseArrived = true
-                #endif
-                if responseArrived {
-                    applyDomainAuthorityOutcome(saveOutcome, workspaceID: identity.workspaceID)
-                }
-                guard let final = await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(identity.workspaceID)
-                else { return .retryablePartial(owned) }
-                if final.revisions.dirtyRevision == nil,
-                   final.document.contentDigest == owned.digest
-                {
-                    reconcileRecoveredAdmission(
-                        identity,
-                        mutation: mutation,
-                        removal: removal,
-                        snapshot: final
-                    )
-                    agentAdmissionRecoveryWorkingCommits.removeValue(forKey: key)
-                    return .recovered(
-                        revision: final.revisions.savedRevision,
-                        digest: final.document.contentDigest
-                    )
-                }
-                if final.revisions.workingRevision == owned.revision,
-                   final.document.contentDigest == owned.digest
-                {
-                    return .retryablePartial(owned)
-                }
-            }
-        }
-        return .failed(.authorityRevisionConflict)
-    }
-
-    private static func recoveryDomainWorkspaceDocument(
-        for workspace: WorkspaceModel,
-        fileURL: URL
-    ) throws -> DomainWorkspaceDocument {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let bytes = try encoder.encode(workspace)
-        return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL)
-    }
-
-    private func replaceRecoveryWorkingDocument(
-        client: DomainWorkspaceAuthorityClient,
-        document: DomainWorkspaceDocument,
-        expectedRevision: UInt64,
-        operationID: UUID
-    ) async -> DomainCommandOutcome {
-        let envelope = DomainWorkspaceCommandEnvelope(
-            operationID: operationID,
-            expectedWorkspaceRevision: expectedRevision,
-            conflictRecoveryPolicy: .failClosed,
-            origin: .appPresentation(windowID: client.windowID),
-            command: .replaceWorkingDocument(document)
+            ),
+            hooks: hooks
         )
-        let first = await client.store.execute(envelope)
-        guard first.disposition == .failed,
-              first.errorCode == .lockTimedOut || first.errorCode == .cancelled,
-              !Task.isCancelled
-        else { return first }
-        await Task.yield()
-        return await client.store.execute(envelope)
     }
 
-    /// Recovery has already fenced the canonical revision and digest. Submitting only the save
-    /// command preserves that working document byte-for-byte and cannot create a newer revision.
-    private func saveRecoveryOwnedWorkingDocument(
-        client: DomainWorkspaceAuthorityClient,
+    private func prepareAdmissionRecoveryProjectionWrite(
         workspaceID: UUID,
-        expectedRevision: UInt64
-    ) async -> DomainCommandOutcome {
-        let envelope = DomainWorkspaceCommandEnvelope(
-            operationID: UUID(),
-            expectedWorkspaceRevision: expectedRevision,
-            conflictRecoveryPolicy: .failClosed,
-            origin: .appPresentation(windowID: client.windowID),
-            command: .saveWorkspaceDocument(workspaceID: workspaceID)
+        snapshot: DomainWorkspaceSnapshot
+    ) -> WorkspaceAgentAdmissionRecovery.ProjectionWrite {
+        let baseline = fullDocumentWriteBaseline(workspaceID: workspaceID).flatMap { baseline in
+            baseline.workingRevision == snapshot.revisions.workingRevision
+                && baseline.contentDigest == snapshot.document.contentDigest
+                && baseline.fileURL == snapshot.document.fileURL ? baseline : nil
+        }
+        return .init(
+            register: { recovered, operationID in
+                if let baseline, self.fullDocumentWriteBaseline(workspaceID: workspaceID) == baseline {
+                    // Only carry forward an adopted ancestor, not unrelated unprojected bytes.
+                    try? self.registerPendingFullDocumentWrite(
+                        recovered, baseline: baseline,
+                        operationIDs: [operationID], permitsLocalDescendants: true
+                    )
+                }
+                return { self.pendingFullDocumentWrites.removeValue(forKey: operationID) }
+            },
+            didReadCanonical: { working, operationID in
+                guard self.pendingFullDocumentWriteMatches(
+                    operationID: operationID, workspaceID: workspaceID,
+                    workingRevision: working.revisions.workingRevision, digest: working.document.contentDigest
+                ) else { return }
+                // Only exact canonical evidence resolves a lost response.
+                self.applyDomainAuthorityBaseline(
+                    workspaceID: workspaceID, revisions: working.revisions,
+                    digest: working.document.contentDigest, health: working.health,
+                    catalogRevision: self.domainWorkspaceCatalogRevision
+                )
+                self.adoptFullDocumentBaseline(
+                    workspaceID: workspaceID, revisions: working.revisions,
+                    digest: working.document.contentDigest, fileURL: working.document.fileURL
+                )
+            }
         )
-        let first = await client.store.execute(envelope)
-        guard first.disposition == .failed,
-              first.errorCode == .lockTimedOut || first.errorCode == .cancelled,
-              !Task.isCancelled
-        else { return first }
-        await Task.yield()
-        return await client.store.execute(envelope)
     }
 
     private func reconcileRecoveredAdmission(
@@ -12340,7 +12157,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                documentBytes: snapshot.document.documentBytes,
                fileURL: snapshot.document.fileURL
            ),
-           case .absent = Self.provisionalAdmissionProjection(
+           case .absent = WorkspaceAgentAdmissionDocument.recoveryProjection(
                in: canonical,
                identity: identity,
                mutation: mutation
@@ -12546,7 +12363,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         } catch {
             return .failed(.unrecoverableDocument)
         }
-        switch Self.provisionalAdmissionProjection(
+        switch WorkspaceAgentAdmissionDocument.recoveryProjection(
             in: persisted,
             identity: identity,
             mutation: mutation
@@ -12588,7 +12405,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             guard verified.id == identity.workspaceID,
                   verified == recoveredPersisted,
-                  case .absent = Self.provisionalAdmissionProjection(
+                  case .absent = WorkspaceAgentAdmissionDocument.recoveryProjection(
                       in: verified,
                       identity: identity,
                       mutation: mutation
@@ -13003,32 +12820,15 @@ class WorkspaceManagerViewModel: ObservableObject {
         operation: @MainActor () async throws -> T
     ) async throws -> T {
         let timing = injectedTiming ?? makeAgentAdmissionTiming()
-        timing.configure(workspaceID: workspaceID, admissionID: admissionID, kind: kind)
-        var outcome = WorkspaceAgentAdmissionTiming.Outcome.threw
-        defer { timing.finish(outcome: outcome) }
-        do {
-            let lease = try await workspaceAgentAdmissionCoordinator.acquire(
-                workspaceID: workspaceID,
-                admissionID: admissionID
-            )
-            timing.acquired()
-            defer {
-                // Stop measuring before release; emit only after releasing the admission lease.
-                timing.end()
-                lease.release()
-            }
-            try Task.checkCancellation()
-            if refreshCanonicalState {
-                try await refreshCanonicalWorkspaceForAgentAdmission(workspaceID: workspaceID, timing: timing)
-            }
-            try Task.checkCancellation()
-            let result = try await operation()
-            outcome = Task.isCancelled ? .cancelled : classifyOutcome(result)
-            return result
-        } catch {
-            outcome = error is CancellationError || Task.isCancelled ? .cancelled : classifyError(error)
-            throw error
-        }
+        return try await workspaceAgentAdmissionCoordinator.withAdmission(
+            workspaceID: workspaceID, admissionID: admissionID, kind: kind,
+            classifyOutcome: classifyOutcome, classifyError: classifyError, timing: timing,
+            prepare: {
+                if refreshCanonicalState {
+                    try await self.refreshCanonicalWorkspaceForAgentAdmission(workspaceID: workspaceID, timing: timing)
+                }
+            }, operation: operation
+        )
     }
 
     func reserveProvisionalAgentSession(
@@ -13458,6 +13258,25 @@ class WorkspaceManagerViewModel: ObservableObject {
         _ = await pollAndSaveStateWithOutcomeAsync(source: source)
     }
 
+    /// The new Agent writer needs its carrier in canonical storage before its first
+    /// payload write. Join the regular workspace save owner, then read back the
+    /// binding that matters even if a pin or selection edit superseded the document.
+    func persistForegroundAgentCarrier(_ binding: AgentPersistentSessionBindingIdentity) async -> Bool {
+        guard let workspaceID = binding.workspaceID, activeWorkspaceID == workspaceID,
+              activeAgentSessionID(forTabID: binding.tabID, inWorkspaceID: workspaceID) == binding.sessionID
+        else { return false }
+        _ = await pollAndSaveStateWithOutcomeAsync(
+            workspaceID: workspaceID, source: .agentSessionLifecycleAdmission, publishWorkingCapture: false
+        )
+        guard let stored = await durableWorkspaceForMutationReadback(workspaceID: workspaceID),
+              activeWorkspaceID == workspaceID,
+              activeAgentSessionID(forTabID: binding.tabID, inWorkspaceID: workspaceID) == binding.sessionID
+        else { return false }
+        let matches = stored.composeTabs.filter { $0.id == binding.tabID || $0.activeAgentSessionID == binding.sessionID }
+        return matches.count == 1 && matches.first?.id == binding.tabID && matches.first?.activeAgentSessionID == binding.sessionID
+            && !stored.stashedTabs.contains { $0.tab.id == binding.tabID || $0.tab.activeAgentSessionID == binding.sessionID }
+    }
+
     /// A point read of durable bytes, independent of local save-version bookkeeping. Canonical
     /// working state is journaled and survives restart even when the saved file is still older.
     /// This read never publishes a projection or advances this manager's authority baseline.
@@ -13496,7 +13315,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     func pollAndSaveStateWithOutcomeAsync(
         workspaceID requestedWorkspaceID: UUID? = nil,
         source: WorkspaceSaveSource = .pollAndSaveStateAsync,
-        allowRetainedAgentAdmissionRecoveryRetry: Bool = true
+        allowRetainedAgentAdmissionRecoveryRetry: Bool = true,
+        skippingUnusedStartupDefault: Bool = false,
+        publishWorkingCapture: Bool = true,
+        requiringAgentAdmission: AgentProvisionalAdmissionIdentity? = nil
     ) async -> WorkspacePersistenceOutcome {
         guard !Task.isCancelled else {
             return .rejected(reason: "own_save_cancelled", category: .cancelled)
@@ -13553,7 +13375,10 @@ class WorkspaceManagerViewModel: ObservableObject {
                 workspaceID: workspaceID,
                 source: source,
                 allowRetainedAgentAdmissionRecoveryRetry: false,
-                ownSaveFence: fence
+                ownSaveFence: fence,
+                skippingUnusedStartupDefault: skippingUnusedStartupDefault,
+                publishWorkingCapture: publishWorkingCapture,
+                requiringAgentAdmission: requiringAgentAdmission
             )
         } catch {
             return .rejected(reason: "own_save_cancelled", category: .cancelled)
@@ -13564,7 +13389,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         workspaceID requestedWorkspaceID: UUID? = nil,
         source: WorkspaceSaveSource,
         allowRetainedAgentAdmissionRecoveryRetry: Bool,
-        ownSaveFence: OwnSaveFence?
+        ownSaveFence: OwnSaveFence?,
+        skippingUnusedStartupDefault: Bool = false,
+        publishWorkingCapture: Bool = true,
+        requiringAgentAdmission: AgentProvisionalAdmissionIdentity? = nil
     ) async -> WorkspacePersistenceOutcome {
         guard let wsID = requestedWorkspaceID ?? activeWorkspace?.id,
               let currentWorkspace = workspace(withID: wsID)
@@ -13585,6 +13413,15 @@ class WorkspaceManagerViewModel: ObservableObject {
                 reason: "agent_admission_recovery_pending",
                 category: .durabilityUncertain
             )
+        }
+        func includesRequiredAdmission(_ workspace: WorkspaceModel) -> Bool {
+            guard let requiringAgentAdmission else { return true }
+            return WorkspaceAgentAdmissionDocument.recoveryProjection(in: workspace, identity: requiringAgentAdmission).containsIdentity
+        }
+        // Joining a predecessor may let a peer document displace an unpublished lane before
+        // this save captures anything. Return to the initiating admission without writing.
+        guard includesRequiredAdmission(currentWorkspace) else {
+            return .rejected(reason: "provisional_admission_capture_changed", category: .workspaceChanged)
         }
         let cur = stateVersionByWorkspaceID[wsID, default: 0]
         let last = lastSavedVersionByWorkspaceID[wsID, default: -1]
@@ -13641,9 +13478,24 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard let index = workspaceIndex(for: wsID) else {
             return .rejected(reason: "workspace_changed_before_capture")
         }
-        let snapshot = captureActiveTabSnapshotForWorkspaceIndex(index, source: source)
+        // Test the proof after save notifications/listeners flush live edits and after joining
+        // save predecessors. The capture or refusal follows without an actor suspension.
+        if skippingUnusedStartupDefault, !Task.isCancelled, !isPreparingForWindowClose,
+           isOwnSaveFenceCurrent(ownSaveFence, workspaceID: wsID),
+           departureHasOnlyStartupState(workspaceID: wsID)
+        {
+            return .notRequired(workspaceID: wsID)
+        }
+        // A provisional Agent identity belongs to its leased durable save. Publishing
+        // this capture separately can resurrect it after that save refuses and rolls back.
+        let snapshot = captureActiveTabSnapshotForWorkspaceIndex(
+            index, source: source, publishWorkingCapture: publishWorkingCapture
+        )
         guard let capturedWorkspace = workspace(withID: wsID) else {
             return .rejected(reason: "workspace_changed_after_capture")
+        }
+        guard includesRequiredAdmission(capturedWorkspace) else {
+            return .rejected(reason: "provisional_admission_capture_changed", category: .workspaceChanged)
         }
         let fileURL = workspaceFileURL(for: capturedWorkspace)
         reloadComposeTabsAfterSaveCaptureIfNeeded(capturedWorkspace, capturedSnapshot: snapshot)
@@ -14977,6 +14829,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             merged.activePresetID = duplicates.lazy.compactMap(\.activePresetID).first
         }
 
+        if merged.color == nil {
+            merged.color = duplicates.lazy.compactMap(\.color).first
+        }
+
         var composeTabIDs = Set(merged.composeTabs.map(\.id))
         for duplicate in duplicates {
             for tab in duplicate.composeTabs where composeTabIDs.insert(tab.id).inserted {
@@ -15437,7 +15293,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         domainWorkspaceFileURLsByID.removeValue(forKey: workspace.id)
         forgetWorkingPublicationTracking(workspaceID: workspace.id)
         workspaceRenameIntentByID.removeValue(forKey: workspace.id)
+        workspaceRenamePriorNamesByID.removeValue(forKey: workspace.id)
         workspaceHiddenIntentByID.removeValue(forKey: workspace.id)
+        workspaceColorIntentByID.removeValue(forKey: workspace.id)
+        failedWorkspaceColorByID.removeValue(forKey: workspace.id)
+        workspaceColorPriorIDsByID.removeValue(forKey: workspace.id)
         removeConsolidatedRestoreTracking(workspaceID: workspace.id)
         if activeWorkspaceID == workspace.id {
             activeWorkspaceID = nil
@@ -15471,15 +15331,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         let previousName = workspaces[index].name
         workspaces[index].name = finalName
         workspaces[index].dateModified = Date()
-        // Fired from the canonical in-memory assignment, not from the save below: presentation
-        // follows live memory, and a later save failure or model revert emits its own refresh.
-        // Compared through the same `(main)` fallback the row renders, so a rename that cannot
-        // change any label repaints nothing.
-        if AgentMonitorLocationLabelFormatter.label(worktreeLabel: nil, workspaceName: previousName)
-            != AgentMonitorLocationLabelFormatter.label(worktreeLabel: nil, workspaceName: finalName)
-        {
-            AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: workspace.id)
-        }
+        invalidateWorkspaceLocationLabels(workspaceID: workspace.id, previousName: previousName, name: finalName)
 
         // Schedule async save of the specific workspace and index update, with flushes before notify.
         // The intent token lets an authority projection replace the array element without
@@ -15487,7 +15339,18 @@ class WorkspaceManagerViewModel: ObservableObject {
         let workspaceID = workspace.id
         let intentID = UUID()
         let intentDateModified = workspaces[index].dateModified
+        let priorNames = (workspaceRenameIntentByID[workspaceID] == nil ? [] : workspaceRenamePriorNamesByID[workspaceID] ?? [])
+            .union([previousName])
         workspaceRenameIntentByID[workspaceID] = intentID
+        workspaceRenamePriorNamesByID[workspaceID] = priorNames.union([finalName])
+        let intent = WorkspaceSaveFieldIntent { [weak self] workspace in
+            guard self?.workspaceRenameIntentByID[workspaceID] == intentID,
+                  priorNames.contains(workspace.name) || workspace.name == finalName
+            else { return false }
+            workspace.name = finalName
+            workspace.dateModified = max(workspace.dateModified, intentDateModified)
+            return true
+        }
         Task { @MainActor [weak self] in
             guard let self,
                   workspaceRenameIntentByID[workspaceID] == intentID,
@@ -15496,16 +15359,18 @@ class WorkspaceManagerViewModel: ObservableObject {
             defer {
                 if workspaceRenameIntentByID[workspaceID] == intentID {
                     workspaceRenameIntentByID.removeValue(forKey: workspaceID)
+                    workspaceRenamePriorNamesByID.removeValue(forKey: workspaceID)
                 }
             }
-            workspaceToSave.name = finalName
-            workspaceToSave.dateModified = max(workspaceToSave.dateModified, intentDateModified)
+            guard intent.apply(&workspaceToSave) else { return }
             if let currentIndex = workspaces.firstIndex(where: { $0.id == workspaceID }) {
                 workspaces[currentIndex].name = workspaceToSave.name
                 workspaces[currentIndex].dateModified = workspaceToSave.dateModified
             }
             do {
-                let finalURL = try await saveWorkspaceToFileAsync(workspaceToSave, source: .renameWorkspace)
+                let finalURL = try await saveWorkspaceToFileAsync(
+                    workspaceToSave, source: .renameWorkspace, fieldIntent: intent
+                )
                 await workspaceDiskWriter.flush(url: finalURL)
 
                 await rebuildAndSaveIndexAsync()
@@ -15550,6 +15415,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Preserves the predecessor optimistic hidden-state flow for ordinary UI mutations.
     private func setOrdinaryWorkspaceHidden(_ workspace: WorkspaceModel, hidden: Bool) {
         guard let index = workspaces.firstIndex(where: { $0.id == workspace.id }) else { return }
+        let lifecycle = workspaces[index].consolidatedIntoWorkspaceID
         workspaces[index].isHiddenInMenus = hidden
         workspaces[index].dateModified = Date()
 
@@ -15557,6 +15423,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         let intentID = UUID()
         let intentDateModified = workspaces[index].dateModified
         workspaceHiddenIntentByID[workspaceID] = intentID
+        let intent = hiddenFieldIntent(
+            workspaceID: workspaceID, intentID: intentID, hidden: hidden,
+            lifecycle: lifecycle, intentDateModified: intentDateModified
+        )
         Task { @MainActor [weak self] in
             guard let self,
                   workspaceHiddenIntentByID[workspaceID] == intentID,
@@ -15567,14 +15437,15 @@ class WorkspaceManagerViewModel: ObservableObject {
                     workspaceHiddenIntentByID.removeValue(forKey: workspaceID)
                 }
             }
-            workspaceToSave.isHiddenInMenus = hidden
-            workspaceToSave.dateModified = max(workspaceToSave.dateModified, intentDateModified)
+            guard intent.apply(&workspaceToSave) else { return }
             if let currentIndex = workspaces.firstIndex(where: { $0.id == workspaceID }) {
                 workspaces[currentIndex].isHiddenInMenus = workspaceToSave.isHiddenInMenus
                 workspaces[currentIndex].dateModified = workspaceToSave.dateModified
             }
             do {
-                let finalURL = try await saveWorkspaceToFileAsync(workspaceToSave, source: .setWorkspaceHidden)
+                let finalURL = try await saveWorkspaceToFileAsync(
+                    workspaceToSave, source: .setWorkspaceHidden, fieldIntent: intent
+                )
                 await workspaceDiskWriter.flush(url: finalURL)
 
                 await rebuildAndSaveIndexAsync()
@@ -15591,6 +15462,115 @@ class WorkspaceManagerViewModel: ObservableObject {
                 print("Error saving hidden state for workspace: \(error)")
             }
         }
+    }
+
+    /// Sets or clears (`nil`) a workspace's colour. Mirrors the optimistic hidden-state flow: memory
+    /// first, then one `workspace.json` save and a cross-window reload notice. The colour is not an
+    /// index field, so the workspace index is not rebuilt. Ephemeral workspaces keep the colour in
+    /// memory only; System workspaces and consolidated recovery copies are never coloured. Both are
+    /// judged from the current record, not the caller's copy, so a retained row action cannot colour
+    /// a workspace that has since become a recovery copy.
+    func setWorkspaceColor(_ workspace: WorkspaceModel, color: WorkspaceColor?) {
+        guard let index = workspaces.firstIndex(where: { $0.id == workspace.id }),
+              Self.acceptsWorkspaceColor(workspaces[index])
+        else { return }
+        let colorID = color?.rawValue
+        let workspaceID = workspace.id
+        let previousColorID = workspaces[index].color
+        let hasPendingChoice = workspaceColorIntentByID[workspaceID] != nil
+        // Choosing the shown colour again still replaces a pending save of a different choice.
+        let fileURL = workspaceFileURL(for: workspaces[index])
+        let fence = ownSaveFenceByWorkspaceID[workspaceID, default: 0]
+        let failed = failedWorkspaceColorByID.removeValue(forKey: workspaceID).flatMap { failed in
+            failed.fileURL == fileURL && failed.workspaceFence == fence && failed.colorID == previousColorID ? failed : nil
+        }
+        guard previousColorID != colorID || hasPendingChoice || failed != nil else { return }
+        workspaces[index].color = colorID
+        workspaces[index].dateModified = Date()
+        guard !workspaces[index].isEphemeral else {
+            // A memory-only choice also replaces a pending save of an earlier choice.
+            workspaceColorIntentByID.removeValue(forKey: workspaceID)
+            workspaceColorPriorIDsByID.removeValue(forKey: workspaceID)
+            return
+        }
+
+        // The intent token lets an authority projection replace the array element without losing
+        // this request, while a newer colour choice supersedes the older task.
+        let intentID = UUID()
+        let intentDateModified = workspaces[index].dateModified
+        let priorColorIDs = (workspaceColorPriorIDsByID[workspaceID] ?? failed?.compatibleColorIDs ?? [])
+            .union([previousColorID])
+        let compatibleColorIDs = priorColorIDs.union([colorID])
+        workspaceColorIntentByID[workspaceID] = intentID
+        workspaceColorPriorIDsByID[workspaceID] = compatibleColorIDs
+        let authorityCreation = pendingPersistentWorkspaceCreationsByWorkspaceID[workspaceID]
+        let legacyCreation = workspaceCreationTasksByID[workspaceID]
+        let intent = WorkspaceSaveFieldIntent { [weak self] workspace in
+            guard self?.workspaceColorIntentByID[workspaceID] == intentID,
+                  Self.acceptsWorkspaceColor(workspace),
+                  priorColorIDs.contains(workspace.color) || workspace.color == colorID
+            else { return false }
+            workspace.color = colorID
+            workspace.dateModified = max(workspace.dateModified, intentDateModified)
+            return true
+        }
+        Task { @MainActor [weak self] in
+            guard let self, workspaceColorIntentByID[workspaceID] == intentID else { return }
+            defer {
+                if workspaceColorIntentByID[workspaceID] == intentID {
+                    workspaceColorIntentByID.removeValue(forKey: workspaceID)
+                    workspaceColorPriorIDsByID.removeValue(forKey: workspaceID)
+                }
+            }
+            do {
+                await legacyCreation?.value
+                _ = try await authorityCreation?.publishedWorkspace()
+                // The creation receipt can arrive before its saved document is adopted.
+                if domainWorkspaceAuthorityClient != nil, fullDocumentWriteBaseline(workspaceID: workspaceID) == nil,
+                   let refresh = domainCatalogRefreshAwaiter
+                {
+                    _ = await refresh()
+                }
+                guard let index = workspaceIndex(for: workspaceID) else { return }
+                var workspaceToSave = workspaces[index]
+                guard intent.apply(&workspaceToSave) else { return }
+                if workspaces[index] != workspaceToSave { workspaces[index] = workspaceToSave }
+                let finalURL = try await saveWorkspaceToFileAsync(
+                    workspaceToSave, source: .setWorkspaceColor, fieldIntent: intent
+                )
+                await workspaceDiskWriter.flush(url: finalURL)
+                if domainWorkspaceAuthorityClient == nil {
+                    try await verifyLegacyWorkspaceColor(workspaceID: workspaceID, colorID: colorID, fileURL: finalURL)
+                }
+                NotificationCenter.default.post(
+                    name: .workspaceListDidChange,
+                    object: nil,
+                    userInfo: ["managerID": instanceID]
+                )
+            } catch let failure as WorkspacePersistenceFailure where failure.category == .cancelled {
+                // The intent was superseded or no longer applies.
+            } catch {
+                if workspaceColorIntentByID[workspaceID] == intentID {
+                    failedWorkspaceColorByID[workspaceID] = WorkspaceColorRetryWitness(
+                        colorID: colorID, compatibleColorIDs: compatibleColorIDs, fileURL: fileURL, workspaceFence: fence
+                    )
+                }
+                print("Error saving color for workspace: \(error)")
+            }
+        }
+    }
+
+    private func verifyLegacyWorkspaceColor(workspaceID: UUID, colorID: String?, fileURL: URL) async throws {
+        // A coalesced legacy write can be replaced by a later payload before the flush.
+        let persisted = try await Task.detached {
+            let model = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: fileURL))
+            return model.id == workspaceID && model.color == colorID
+        }.value
+        guard persisted else { throw WorkspacePersistenceFailure(category: .workspaceChanged) }
+    }
+
+    private static func acceptsWorkspaceColor(_ workspace: WorkspaceModel) -> Bool {
+        !workspace.isSystemWorkspace && workspace.consolidatedIntoWorkspaceID == nil
     }
 
     private func validateConsolidationLifecycle(_ workspace: WorkspaceModel) throws {
@@ -15622,6 +15602,28 @@ class WorkspaceManagerViewModel: ObservableObject {
         return !pendingConsolidatedRestoreIDs.contains(workspaceID)
     }
 
+    /// The hidden-state change of one request. Showing a recovery copy is a restore, which
+    /// `setWorkspaceHidden` routes elsewhere; a consolidation or restore since the request ends it.
+    private func hiddenFieldIntent(
+        workspaceID: UUID,
+        intentID: UUID,
+        hidden: Bool,
+        lifecycle: UUID?,
+        intentDateModified: Date
+    ) -> WorkspaceSaveFieldIntent {
+        WorkspaceSaveFieldIntent { [weak self] workspace in
+            guard self?.workspaceHiddenIntentByID[workspaceID] == intentID,
+                  workspace.consolidatedIntoWorkspaceID == lifecycle,
+                  hidden || workspace.consolidatedIntoWorkspaceID == nil
+            else { return false }
+            workspace.isHiddenInMenus = hidden
+            workspace.dateModified = max(workspace.dateModified, intentDateModified)
+            return true
+        }
+    }
+
+    /// On success, returns the latest in-memory workspace. Concurrent changes may be newer than the
+    /// document this call saved.
     func setWorkspaceHiddenFromSnapshot(_ workspace: WorkspaceModel, hidden: Bool) async throws -> WorkspaceModel {
         var current = self.workspace(withID: workspace.id)
         var isAuthorityIncompleteRestore = authorityIncompleteConsolidatedRestoreIDs.contains(workspace.id)
@@ -15715,9 +15717,21 @@ class WorkspaceManagerViewModel: ObservableObject {
                 workspaces.append(updated)
             }
 
+            // Same intent as the UI setter, so another window's save during this one keeps it.
+            let intentID = UUID()
+            workspaceHiddenIntentByID[updated.id] = intentID
+            defer {
+                if workspaceHiddenIntentByID[updated.id] == intentID {
+                    workspaceHiddenIntentByID.removeValue(forKey: updated.id)
+                }
+            }
             let finalURL = try await saveWorkspaceToFileAsync(
                 updated,
-                source: .setWorkspaceHiddenFromSnapshot
+                source: .setWorkspaceHiddenFromSnapshot,
+                fieldIntent: hiddenFieldIntent(
+                    workspaceID: updated.id, intentID: intentID, hidden: hidden,
+                    lifecycle: current.consolidatedIntoWorkspaceID, intentDateModified: updated.dateModified
+                )
             )
             await workspaceDiskWriter.flush(url: finalURL)
 
@@ -15729,7 +15743,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 object: nil,
                 userInfo: ["managerID": instanceID]
             )
-            return updated
+            return self.workspace(withID: updated.id) ?? updated
         }
 
         guard !activeConsolidatedRestoreIDs.contains(workspace.id) else {
@@ -15988,7 +16002,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #if DEBUG
                 let initialUnloadStartMS = restorePerfRecorder.timestampMSIfEnabled()
             #endif
-            await fileManager.unloadAllRootFolders()
+            await fileManager.detachAllRootFolderPresentations()
             onInitialRootUnloadCompleted?()
             #if DEBUG
                 restorePerfRecorder.event(
@@ -16070,8 +16084,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !Task.isCancelled,
               isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id)
         else {
-            for rootRecord in hydrationResults.compactMap(\.rootRecord) {
-                await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+            for presentation in hydrationResults.compactMap(\.presentation) {
+                await fileManager.settleRootPresentation(presentation, attached: false)
             }
             return
         }
@@ -16086,16 +16100,16 @@ class WorkspaceManagerViewModel: ObservableObject {
                 if result.wasCancelled {
                     continue
                 }
-                guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else {
-                    if let rootRecord = result.rootRecord {
-                        await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                guard !Task.isCancelled, isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else {
+                    if let presentation = result.presentation {
+                        await fileManager.settleRootPresentation(presentation, attached: false)
                     }
                     continue
                 }
                 if let failure = result.failure {
                     failures.append(failure)
                 }
-                guard let rootRecord = result.rootRecord else {
+                guard let presentation = result.presentation else {
                     workspaceSearchReadinessState = .loadingCatalog(
                         workspaceID: workspace.id,
                         generation: hydrationGeneration,
@@ -16105,6 +16119,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     )
                     continue
                 }
+                let rootRecord = presentation.root
                 do {
                     #if DEBUG
                         let rootAttachStartMS = restorePerfRecorder.timestampMSIfEnabled()
@@ -16130,13 +16145,14 @@ class WorkspaceManagerViewModel: ObservableObject {
                         failures: failures
                     )
                     schedulePostCatalogRootWork(for: rootRecord, workspace: workspace, generation: hydrationGeneration)
+                    await fileManager.settleRootPresentation(presentation, attached: true)
                 } catch {
                     failures.append(WorkspaceRootLoadFailure(
                         rootPath: result.request.canonicalPath,
                         kind: .primaryWorkspace,
                         errorDescription: String(describing: error)
                     ))
-                    await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                    await fileManager.settleRootPresentation(presentation, attached: false)
                     #if DEBUG
                         debugRecordRootShellAttach(
                             workspace: workspace,
@@ -16483,11 +16499,17 @@ class WorkspaceManagerViewModel: ObservableObject {
 
             while let result = await group.next() {
                 results.append(result)
-                guard !Task.isCancelled else {
+                #if DEBUG
+                    if let presentation = result.presentation, let workspaceRootHydrationDidReceiveRootForTesting {
+                        await workspaceRootHydrationDidReceiveRootForTesting(workspace.id, presentation.root.id)
+                    }
+                #endif
+                // Drain completed child receipts even after cancellation so the caller can abandon them.
+                if Task.isCancelled {
                     group.cancelAll()
-                    break
+                } else {
+                    enqueueNext()
                 }
-                enqueueNext()
             }
         }
         return results
@@ -16514,37 +16536,36 @@ class WorkspaceManagerViewModel: ObservableObject {
                     hydrationGeneration: hydrationGeneration,
                     request: request
                 )
-                let rootRecord = try await WorkspaceRootLoadDiagnostics.withContext(
+                let presentation = try await WorkspaceRootLoadDiagnostics.withContext(
                     rootLoadDebugContext,
                     path: request.canonicalPath
                 ) {
-                    try await fileManager.workspaceFileContextStore.loadRoot(
+                    try await fileManager.workspaceFileContextStore.loadRootForPresentation(
                         path: request.canonicalPath,
                         isSystemRoot: false,
                         kind: .primaryWorkspace,
                         respectRepoIgnore: fileManager.respectRepoIgnore,
                         respectCursorignore: fileManager.respectCursorignore,
                         skipSymlinks: fileManager.skipSymlinks,
-                        enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores,
-                        cancelUnderlyingLoadOnCallerCancellation: true
+                        enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores
                     )
                 }
             #else
-                let rootRecord = try await fileManager.workspaceFileContextStore.loadRoot(
+                let presentation = try await fileManager.workspaceFileContextStore.loadRootForPresentation(
                     path: request.canonicalPath,
                     isSystemRoot: false,
                     kind: .primaryWorkspace,
                     respectRepoIgnore: fileManager.respectRepoIgnore,
                     respectCursorignore: fileManager.respectCursorignore,
                     skipSymlinks: fileManager.skipSymlinks,
-                    enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores,
-                    cancelUnderlyingLoadOnCallerCancellation: true
+                    enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores
                 )
             #endif
             if Task.isCancelled || !isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) {
-                await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                await fileManager.settleRootPresentation(presentation, attached: false)
                 throw CancellationError()
             }
+            let rootRecord = presentation.root
             #if DEBUG
                 debugRecordRootShellPossible(
                     workspace: workspace,
@@ -16570,7 +16591,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #endif
             return WorkspaceRootHydrationResult(
                 request: request,
-                rootRecord: rootRecord,
+                presentation: presentation,
                 failure: nil,
                 wasCancelled: false
             )
@@ -16591,7 +16612,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #endif
             return WorkspaceRootHydrationResult(
                 request: request,
-                rootRecord: nil,
+                presentation: nil,
                 failure: nil,
                 wasCancelled: true
             )
@@ -16612,7 +16633,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #endif
             return WorkspaceRootHydrationResult(
                 request: request,
-                rootRecord: nil,
+                presentation: nil,
                 failure: WorkspaceRootLoadFailure(
                     rootPath: request.canonicalPath,
                     kind: .primaryWorkspace,
@@ -16942,6 +16963,22 @@ class WorkspaceManagerViewModel: ObservableObject {
         let ownedPublicationGeneration: UInt64?
     }
 
+    /// The name or visibility change an optimistic setter is saving. Another window's
+    /// save can replace this window's copy while the save is suspended, or win the authority's
+    /// revision check first; the save then applies the change again to that window's adopted save
+    /// instead of saving the replacement as if it carried the change, or dropping it.
+    struct WorkspaceSaveFieldIntent {
+        /// Applies the change and returns true while the requesting setter still owns it and the
+        /// workspace still accepts it. A rename requires a name observed or requested by this
+        /// window's pending choices, so it cannot replace an unrelated peer rename.
+        let apply: @MainActor (inout WorkspaceModel) -> Bool
+    }
+
+    /// Extra attempts a field save may spend applying its change again to another window's save,
+    /// whether that save won the revision check or was reinstalled over the change in memory,
+    /// before the failure is returned to the setter. Other saves get none.
+    private static let fieldIntentRebaseLimit = 7
+
     /// The proposal may differ from the local model for an explicit direct save. Both it and
     /// the observed model must keep the revision under which the save began across suspensions.
     private struct DomainAuthoritySaveCapture {
@@ -16992,6 +17029,21 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     #endif
 
+    private func invalidateWorkspaceLocationLabels(workspaceID: UUID, previousName: String, name: String) {
+        if AgentMonitorLocationLabelFormatter.label(worktreeLabel: nil, workspaceName: previousName)
+            != AgentMonitorLocationLabelFormatter.label(worktreeLabel: nil, workspaceName: name)
+        {
+            AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: workspaceID)
+        }
+    }
+
+    private func publishRebasedWorkspace(_ workspace: WorkspaceModel) {
+        guard let index = workspaceIndex(for: workspace.id), workspaces[index] != workspace else { return }
+        let previousName = workspaces[index].name
+        workspaces[index] = workspace
+        invalidateWorkspaceLocationLabels(workspaceID: workspace.id, previousName: previousName, name: workspace.name)
+    }
+
     private func retryStaleDomainAuthoritySave(
         proposal: WorkspaceModel,
         capture: DomainAuthoritySaveCapture,
@@ -17003,7 +17055,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         issueClearance: DomainAuthorityIssueClearance,
         ownedPublicationGeneration: UInt64?,
         ownSaveFence: OwnSaveFence?,
-        recaptureActivationGeneration: UInt64?
+        recaptureActivationGeneration: UInt64?,
+        fieldIntent: WorkspaceSaveFieldIntent?,
+        remainingFieldIntentRebases: Int
     ) async throws -> DomainAuthoritySaveResult {
         try Task.checkCancellation()
         #if DEBUG
@@ -17049,11 +17103,19 @@ class WorkspaceManagerViewModel: ObservableObject {
         else { throw WorkspacePersistenceFailure(category: .workspaceChanged) }
 
         let currentGeneration = fullDocumentAdoptionGenerations[proposal.id, default: 0]
+        if source == .agentSessionLifecycleAdmission, currentGeneration != capture.adoptionGeneration {
+            // Only the initiating admission can carry its exact unpublished tab across a
+            // peer adoption. An ordinary retry would otherwise save the peer projection and
+            // report success without ever writing that tab.
+            throw WorkspacePersistenceFailure(category: .workspaceChanged)
+        }
         if currentGeneration != capture.adoptionGeneration,
-           domainWorkspaceDigestsByID[proposal.id] == capture.digest
+           domainWorkspaceDigestsByID[proposal.id] == capture.digest,
+           fieldIntent == nil || fullDocumentWriteBaseline(workspaceID: proposal.id) == nil
         {
             // Reinstalling the same canonical bytes can still discard a local proposal. It is
             // not the committed predecessor handoff for which this retry preserves descendants.
+            // A field save applies its change to the reinstalled bytes below, so it continues.
             throw WorkspacePersistenceFailure(category: .workspaceChanged)
         }
         // A joined own publisher may have committed while the newer local model was captured.
@@ -17066,15 +17128,30 @@ class WorkspaceManagerViewModel: ObservableObject {
            domainWorkspaceRevisionsByID[proposal.id]?.workingRevision != capture.revisions?.workingRevision
            || domainWorkspaceDigestsByID[proposal.id] != capture.digest
         {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .sortedKeys
-            let digest = try DomainContentDigest.sha256(encoder.encode(current))
-            guard digest == domainWorkspaceDigestsByID[proposal.id] else {
-                throw WorkspacePersistenceFailure(category: .workspaceChanged)
+            // A field save writes only its own field onto `current`, which may already carry this
+            // window's other field replays made since adoption. It needs proof that `current`
+            // descends from the adopted document, not that it equals it.
+            let descendsFromAdoptedDocument = fieldIntent != nil
+                && fullDocumentWriteBaseline(workspaceID: proposal.id) != nil
+            if !descendsFromAdoptedDocument {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .sortedKeys
+                let digest = try DomainContentDigest.sha256(encoder.encode(current))
+                guard digest == domainWorkspaceDigestsByID[proposal.id] else {
+                    throw WorkspacePersistenceFailure(category: .workspaceChanged)
+                }
             }
         }
-        guard remainingRetryCount > 0 else {
-            throw WorkspacePersistenceFailure(category: .localSavePreparationRetryExhausted)
+        // A field save re-applies its change below, so once its ordinary retry is spent it may
+        // keep rebasing on its own bounded allowance.
+        var nextRetryCount = remainingRetryCount - 1
+        var nextFieldIntentRebases = remainingFieldIntentRebases
+        if remainingRetryCount <= 0 {
+            guard fieldIntent != nil, remainingFieldIntentRebases > 0 else {
+                throw WorkspacePersistenceFailure(category: .localSavePreparationRetryExhausted)
+            }
+            nextRetryCount = 0
+            nextFieldIntentRebases -= 1
         }
         recordAgentAdmissionLocalRetry(
             workspaceID: proposal.id,
@@ -17098,18 +17175,63 @@ class WorkspaceManagerViewModel: ObservableObject {
             current = recaptured
             retryPublicationGeneration = generation
         }
+        if let fieldIntent {
+            // `current` may be another window's adopted save, which lacks this change. Apply it
+            // on top so that window's edits survive too, and show it here: this window's own
+            // committed save is not echoed back to it.
+            try validateConsolidationLifecycle(proposal)
+            guard fieldIntent.apply(&current) else {
+                throw WorkspacePersistenceFailure(category: .cancelled)
+            }
+            publishRebasedWorkspace(current)
+        }
         return try await persistWorkspaceThroughDomainAuthority(
             current,
             targetURL: targetURL,
             preserveDiskRepoPathsIfUnchangedSinceBaseline: preserveDiskRepoPathsIfUnchangedSinceBaseline,
             source: source,
-            remainingRetryCount: remainingRetryCount - 1,
+            remainingRetryCount: nextRetryCount,
             creationOperationID: creationOperationID,
             issueClearance: issueClearance,
             ownedPublicationGeneration: retryPublicationGeneration,
             ownSaveFence: ownSaveFence,
-            recaptureActivationGeneration: recaptureActivationGeneration
+            recaptureActivationGeneration: recaptureActivationGeneration,
+            fieldIntent: fieldIntent,
+            remainingFieldIntentRebases: nextFieldIntentRebases
         )
+    }
+
+    /// Waits, through the bridge's existing catalog refresh, until this window has adopted the save
+    /// that won the revision check, then applies `fieldIntent` to that adopted copy and shows it.
+    /// Returns nil when the change no longer applies or no adopted copy is writable after two
+    /// refreshes; the caller then returns the conflict.
+    private func workspaceRebasingFieldIntentAfterConflict(
+        proposal: WorkspaceModel,
+        fileURL: URL,
+        fieldIntent: WorkspaceSaveFieldIntent,
+        ownSaveFence: OwnSaveFence?
+    ) async throws -> WorkspaceModel? {
+        let workspaceID = proposal.id
+        guard let refresh = domainCatalogRefreshAwaiter else { return nil }
+        for _ in 0 ..< 2 {
+            // Stop if the refresh did not complete for the current bridge run; adoption itself is
+            // proven separately by the write baseline below.
+            guard await refresh() else { return nil }
+            try Task.checkCancellation()
+            guard !isPreparingForWindowClose,
+                  isOwnSaveFenceCurrent(ownSaveFence, workspaceID: workspaceID),
+                  var current = workspace(withID: workspaceID), !current.isEphemeral,
+                  workspaceFileURL(for: current) == fileURL
+            else { return nil }
+            guard fullDocumentWriteBaseline(workspaceID: workspaceID) != nil else { continue }
+            guard !pendingConsolidatedRestoreIDs.contains(workspaceID),
+                  current.consolidatedIntoWorkspaceID == proposal.consolidatedIntoWorkspaceID,
+                  fieldIntent.apply(&current)
+            else { return nil }
+            publishRebasedWorkspace(current)
+            return current
+        }
+        return nil
     }
 
     private func persistWorkspaceThroughDomainAuthority(
@@ -17122,7 +17244,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         issueClearance: DomainAuthorityIssueClearance? = nil,
         ownedPublicationGeneration: UInt64? = nil,
         ownSaveFence: OwnSaveFence? = nil,
-        recaptureActivationGeneration: UInt64? = nil
+        recaptureActivationGeneration: UInt64? = nil,
+        fieldIntent: WorkspaceSaveFieldIntent? = nil,
+        remainingFieldIntentRebases: Int = 0
     ) async throws -> DomainAuthoritySaveResult {
         let issueClearance = issueClearance ?? DomainAuthorityIssueClearance(issueID: domainWorkspaceAuthorityIssue?.id)
         guard !workspace.isEphemeral else {
@@ -17173,7 +17297,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 source: source, remainingRetryCount: remainingRetryCount,
                 creationOperationID: creationOperationID, issueClearance: issueClearance,
                 ownedPublicationGeneration: ownedPublicationGeneration, ownSaveFence: ownSaveFence,
-                recaptureActivationGeneration: recaptureActivationGeneration
+                recaptureActivationGeneration: recaptureActivationGeneration, fieldIntent: fieldIntent,
+                remainingFieldIntentRebases: remainingFieldIntentRebases
             )
         }
 
@@ -17280,7 +17405,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 source: source, remainingRetryCount: remainingRetryCount,
                 creationOperationID: creationOperationID, issueClearance: issueClearance,
                 ownedPublicationGeneration: ownedPublicationGeneration, ownSaveFence: ownSaveFence,
-                recaptureActivationGeneration: recaptureActivationGeneration
+                recaptureActivationGeneration: recaptureActivationGeneration, fieldIntent: fieldIntent,
+                remainingFieldIntentRebases: remainingFieldIntentRebases
             )
         }
         guard isOwnSaveFenceCurrent(ownSaveFence, workspaceID: workspace.id) else {
@@ -17352,13 +17478,20 @@ class WorkspaceManagerViewModel: ObservableObject {
                     source: source, remainingRetryCount: remainingRetryCount,
                     creationOperationID: creationOperationID, issueClearance: issueClearance,
                     ownedPublicationGeneration: ownedPublicationGeneration, ownSaveFence: ownSaveFence,
-                    recaptureActivationGeneration: recaptureActivationGeneration
+                    recaptureActivationGeneration: recaptureActivationGeneration, fieldIntent: fieldIntent,
+                    remainingFieldIntentRebases: remainingFieldIntentRebases
                 )
             }
             // Last point before this save writes to the authority. A superseded own save bails
             // here; past this point it is never interrupted by its superseding owner.
             guard isOwnSaveFenceCurrent(ownSaveFence, workspaceID: workspaceToSave.id) else {
                 throw WorkspacePersistenceFailure(category: .cancelled)
+            }
+            if let fieldIntent {
+                var validated = workspaceToSave
+                guard fieldIntent.apply(&validated), validated == workspaceToSave else {
+                    throw WorkspacePersistenceFailure(category: .cancelled)
+                }
             }
             if let existing {
                 // A manager without an accepted authority baseline may save only when its
@@ -17457,10 +17590,41 @@ class WorkspaceManagerViewModel: ObservableObject {
         )
         guard Self.isSuccessfulDomainOutcome(outcome) else {
             await refreshCanonicalRootState(workspaceID: workspaceToSave.id)
-            throw DomainWorkspaceAuthorityOperationError(
+            let failure = DomainWorkspaceAuthorityOperationError(
                 outcome: outcome,
                 workingCommitted: workingCommitted
             )
+            // Another window's save won the revision check. A field save rebases onto that save,
+            // once this window has adopted it, instead of dropping the change.
+            guard let fieldIntent, remainingFieldIntentRebases > 0, !requiresExactSnapshotAttempt,
+                  outcome.errorCode == .stateConflict, outcome.diagnostic == "workspace_revision_mismatch"
+            else { throw failure }
+            pendingOperationIDs.forEach { pendingFullDocumentWrites.removeValue(forKey: $0) }
+            pendingOperationIDs = []
+            do {
+                guard let rebased = try await workspaceRebasingFieldIntentAfterConflict(
+                    proposal: workspaceToSave, fileURL: targetURL,
+                    fieldIntent: fieldIntent, ownSaveFence: ownSaveFence
+                ) else { throw failure }
+                return try await persistWorkspaceThroughDomainAuthority(
+                    rebased,
+                    targetURL: targetURL,
+                    preserveDiskRepoPathsIfUnchangedSinceBaseline: preserveDiskRepoPathsIfUnchangedSinceBaseline,
+                    source: source,
+                    remainingRetryCount: 1,
+                    issueClearance: issueClearance,
+                    ownedPublicationGeneration: ownedPublicationGeneration,
+                    ownSaveFence: ownSaveFence,
+                    recaptureActivationGeneration: recaptureActivationGeneration,
+                    fieldIntent: fieldIntent,
+                    remainingFieldIntentRebases: remainingFieldIntentRebases - 1
+                )
+            } catch let later as DomainWorkspaceAuthorityOperationError where workingCommitted {
+                throw DomainWorkspaceAuthorityOperationError(outcome: later.outcome, workingCommitted: true)
+            } catch where workingCommitted {
+                // A local refusal after the working phase must not hide that it committed.
+                throw failure
+            }
         }
 
         if let index = workspaceIndex(for: workspaceToSave.id),
@@ -17472,13 +17636,20 @@ class WorkspaceManagerViewModel: ObservableObject {
             published.customStoragePath = workspaceToSave.customStoragePath
             published.isSystemWorkspace = workspaceToSave.isSystemWorkspace
             published.isHiddenInMenus = workspaceToSave.isHiddenInMenus
+            if fieldIntent != nil {
+                published.dateModified = workspaceToSave.dateModified
+            }
             if mergeResult.preservedDiskRepoPaths,
                rootEditGenerationByWorkspaceID[workspace.id, default: 0] == capturedRootEditGeneration
             {
                 published.repoPaths = workspaceToSave.repoPaths
             }
             if published != workspaces[index] {
+                let previousName = workspaces[index].name
                 workspaces[index] = published
+                if source == .renameWorkspace {
+                    invalidateWorkspaceLocationLabels(workspaceID: workspaceToSave.id, previousName: previousName, name: published.name)
+                }
             }
         }
         acknowledgePendingFullDocumentWrite(outcome, workspaceID: workspaceToSave.id)
@@ -17602,7 +17773,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         _ workspace: WorkspaceModel,
         preserveDiskRepoPathsIfUnchangedSinceBaseline: Bool = true,
         source: WorkspaceSaveSource = .directUnknown,
-        rootEditContext: RootEditSaveContext? = nil
+        rootEditContext: RootEditSaveContext? = nil,
+        fieldIntent: WorkspaceSaveFieldIntent? = nil
     ) async throws -> URL {
         let targetURL = workspaceFileURL(for: workspace)
         guard !isSessionRuntimeProjection else { throw WorkspaceDirectWriteError.domainAuthorityRequired }
@@ -17623,7 +17795,9 @@ class WorkspaceManagerViewModel: ObservableObject {
                 targetURL: targetURL,
                 preserveDiskRepoPathsIfUnchangedSinceBaseline: preserveDiskRepoPathsIfUnchangedSinceBaseline,
                 source: source,
-                remainingRetryCount: 1
+                remainingRetryCount: 1,
+                fieldIntent: fieldIntent,
+                remainingFieldIntentRebases: fieldIntent == nil ? 0 : Self.fieldIntentRebaseLimit
             )
             lastSavedVersionByWorkspaceID[workspace.id] = result.savedStateVersion
             return result.fileURL
@@ -17786,7 +17960,8 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     nonisolated static func decodeDomainWorkspaceProjection(
         documentBytes: Data,
-        fileURL: URL
+        fileURL: URL,
+        preserveUnreadableDocument: Bool = true
     ) throws -> WorkspaceModel {
         #if DEBUG
             let workspace = try WorkspaceProjectionDecodeDiagnostics.measure(inputBytes: documentBytes.count) {
@@ -17797,11 +17972,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         #endif
         // The domain authority re-writes this document from the projected value, so the original
         // bytes must be preserved here, before any projection consumer can commit a lossy copy.
-        WorkspaceUnreadableDocumentBackup.preserveIfNeeded(
-            documentBytes: documentBytes,
-            documentURL: fileURL,
-            droppedComposeTabCount: workspace.composeTabsDroppedDuringDecode
-        )
+        if preserveUnreadableDocument {
+            WorkspaceUnreadableDocumentBackup.preserveIfNeeded(
+                documentBytes: documentBytes,
+                documentURL: fileURL,
+                droppedComposeTabCount: workspace.composeTabsDroppedDuringDecode
+            )
+        }
         return workspace
     }
 
@@ -18491,13 +18668,38 @@ class WorkspaceManagerViewModel: ObservableObject {
     @MainActor
     func workspacesForMenu(_ query: WorkspaceMenuQuery = .init()) -> [WorkspaceModel] {
         guard case let .ready(catalog, _) = workspaceChooserPresentation else { return [] }
-        return WorkspaceMenuPolicy.items(in: catalog.workspaces, query: query)
+        return WorkspaceMenuPolicy.items(in: catalog.selectableWorkspaces, query: query)
     }
 
     /// Only explicit UI opens advance library recency; autosave and MCP activity do not.
     @discardableResult
     func openWorkspaceFromLibrary(_ workspace: WorkspaceModel) async -> WorkspaceSwitchResult {
-        let result = await requestWorkspaceSwitch(to: workspace, reason: "user")
+        let unavailable = WorkspaceOpeningAvailability.documentUnavailable
+        func refuse(_ reason: WorkspaceOpeningAvailability) -> WorkspaceSwitchResult {
+            refreshWorkspaceOpeningAvailability()
+            return userVisibleWorkspaceSwitchResult(.blocked(reason.errorDescription ?? "This workspace is unavailable."))
+        }
+
+        guard acceptedCatalogMembership?.unavailable.contains(workspace.id) != true,
+              let current = self.workspace(withID: workspace.id)
+        else { return refuse(unavailable) }
+        var target = openingTarget(for: current, checkingDocument: true)
+        if let authority = domainWorkspaceAuthorityClient, !current.isEphemeral {
+            guard let snapshot = await authority.canonicalWorkspaceSnapshot(current.id),
+                  snapshot.health.acceptsMutations else { return refuse(unavailable) }
+            target = .init(snapshot)
+        }
+        do {
+            let availability = try await WorkspaceOpeningAvailability.inspect(target)
+            if availability != .available { return refuse(availability) }
+        } catch {
+            return .cancelled("Workspace opening was cancelled.")
+        }
+        guard let latest = self.workspace(withID: workspace.id),
+              openingTarget(for: latest).folders == target.folders,
+              !isPreparingForWindowClose else { return refuse(unavailable) }
+
+        let result = await requestWorkspaceSwitch(to: latest, reason: "user")
         if result.didSwitch, let index = workspaceIndex(for: workspace.id) {
             workspaces[index].lastUsed = Date()
             bumpStateVersion(for: workspace.id)

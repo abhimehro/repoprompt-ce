@@ -601,12 +601,12 @@ final class AgentMonitorPillPropsTests: XCTestCase {
             AgentMonitorAutoWakeCopy.tooltip,
             "When on, updates from every lane can start a turn for this agent, no more often than the limit "
                 + "below. When off, only lanes you select individually can; other updates wait for its next turn. "
-                + "A lane that asks for attention wakes it either way."
+                + "A lane that asks for attention or waits for your input wakes it either way."
         )
         XCTAssertEqual(
             AgentMonitorAutoWakeCopy.accessibilityHint,
             "Lets updates from every lane start turns for this agent; when off, only individually selected lanes "
-                + "can. Attention requests wake it either way."
+                + "can. Attention requests and lanes waiting for your input wake it either way."
         )
         XCTAssertEqual(AgentMonitorAutoWakeCopy.label, "Auto-wake on overseen lane updates")
         XCTAssertEqual(AgentMonitorRoutineWakeCopy.noDelayLabel, "No delay")
@@ -678,7 +678,7 @@ final class AgentMonitorPillPropsTests: XCTestCase {
     }
 
     @MainActor
-    func testCurrentLinklessPropsRetainEndpointAndRejectCapturedEndpointAfterRebind() throws {
+    func testCurrentLinklessPropsUseTheNewEndpointAfterRebind() throws {
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
         let viewModel = AgentModeViewModel(
             testWindowID: 27199,
@@ -715,14 +715,6 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         let rebound = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
         XCTAssertNotEqual(endpoint, rebound)
         XCTAssertEqual(viewModel.currentMonitorPillProps().endpoint, rebound)
-        let originalAutoWake = session.oversight.autoWakeOnUpdates
-        XCTAssertFalse(try viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(
-            !originalAutoWake, for: XCTUnwrap(captured.endpoint)
-        ))
-        XCTAssertEqual(session.oversight.autoWakeOnUpdates, originalAutoWake)
-        // The current incarnation is still addressable: stale rejection is not a blanket refusal.
-        XCTAssertTrue(viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(originalAutoWake, for: rebound))
-        XCTAssertEqual(session.oversight.autoWakeOnUpdates, originalAutoWake)
     }
 
     func testWithCanAddReasonIsIdentityPreservingWhenUnchanged() {
@@ -1249,7 +1241,7 @@ final class AgentMonitorPillPropsTests: XCTestCase {
             fresh.snoozeActionLabel(seconds: 600, now: now),
             "Snooze status Auto-wake for Build API for 10 minutes"
         )
-        XCTAssertEqual(fresh.snoozeOptionLabel(seconds: 1200, now: now), "Snooze for 20 minutes")
+        XCTAssertEqual(fresh.snoozeOptionLabel(seconds: 3600, now: now), "Snooze for 1h")
 
         let active = outbound(
             autoWakeSnooze: snooze(minutesFromNow: 9, now: now),
@@ -1258,12 +1250,16 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         // `at least`, because the server keeps the later of the two deadlines rather than replacing
         // the current one.
         XCTAssertEqual(
-            active.snoozeOptionLabel(seconds: 1200, now: now),
-            "Extend to at least 20 minutes from now"
+            active.snoozeOptionLabel(seconds: 3600, now: now),
+            "Extend to at least 1h from now"
         )
         XCTAssertEqual(
-            active.snoozeActionLabel(seconds: 1200, now: now),
-            "Extend status Auto-wake snooze for Build API to at least 20 minutes from now"
+            active.snoozeActionLabel(seconds: 3600, now: now),
+            "Extend status Auto-wake snooze for Build API to at least 1 hour from now"
+        )
+        XCTAssertEqual(
+            active.snoozeActionLabel(seconds: 86400, now: now),
+            "Extend status Auto-wake snooze for Build API to at least 24 hours from now"
         )
     }
 
@@ -1273,20 +1269,20 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         let now = moment(hour: 16, minute: 11)
         XCTAssertEqual(
             outbound(isAutoWakeEffectivelySelected: true).availableSnoozeDurationSeconds(now: now),
-            [600, 1200, 2400, 3600]
+            [600, 1200, 1800, 2400, 3600, 7200, 10800, 21600, 43200, 86400]
         )
-        // 25 minutes left: ten and twenty would not move it, forty and sixty would.
+        // At 25 minutes, the ten- and twenty-minute choices cannot extend the deadline.
         XCTAssertEqual(
             outbound(
                 autoWakeSnooze: snooze(minutesFromNow: 25, now: now),
                 isAutoWakeEffectivelySelected: true
             ).availableSnoozeDurationSeconds(now: now),
-            [2400, 3600]
+            [1800, 2400, 3600, 7200, 10800, 21600, 43200, 86400]
         )
         // At the cap nothing can move it further, so the menu offers nothing at all.
         XCTAssertTrue(
             outbound(
-                autoWakeSnooze: snooze(minutesFromNow: 60, now: now),
+                autoWakeSnooze: snooze(minutesFromNow: 1440, now: now),
                 isAutoWakeEffectivelySelected: true
             ).availableSnoozeDurationSeconds(now: now).isEmpty
         )

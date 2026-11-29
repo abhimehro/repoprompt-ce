@@ -453,15 +453,11 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
             let scopedRoots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(
                 scope: lookupContext.rootScope
             )
-            let scopedPaths = Set(scopedRoots.map(\.standardizedFullPath))
-            let targetPaths = Set(workspace.repoPaths.map {
-                StandardizedPath.absolute(lookupContext.translateInputPath($0))
-            })
-            guard !targetPaths.isEmpty, targetPaths.isSubset(of: scopedPaths) else {
-                throw MCPError.invalidParams(
-                    "The resolved Context Builder workspace projection is unavailable. Reload the target workspace before retrying."
-                )
-            }
+            try Self.validateInactiveWorkspaceProjection(
+                workspace: workspace,
+                scopedRoots: scopedRoots,
+                lookupContext: lookupContext
+            )
         }
         guard let initialResultTab = targetWindow.workspaceManager.composeTab(for: resolvedIdentity) else {
             throw MCPError.internalError("Resolved Context Builder tab is unavailable in its workspace")
@@ -519,6 +515,10 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                 workspaceContext: workspaceContext,
                 responseType: responseType?.rawValue,
                 oraclePreset: oraclePreset
+            )
+        } catch OracleExecutionResolutionError.missingConfiguredOracleModel {
+            throw MCPError.invalidParams(
+                "Context Builder requires an Oracle model for plan, question, or review responses. Select an Oracle model in Agent Models or use an exposed compatible Model Preset. To gather context and continue planning or review yourself, omit response_type, oracle_preset, and export_response."
             )
         } catch let error as OracleExecutionResolutionError {
             throw MCPError.invalidParams(error.localizedDescription)
@@ -1122,6 +1122,32 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
             await timeline.finishCurrentPhase()
             await timeline.flush()
             throw error
+        }
+    }
+
+    static func validateInactiveWorkspaceProjection(
+        workspace: WorkspaceModel,
+        scopedRoots: [WorkspaceRootRef],
+        lookupContext: WorkspaceLookupContext
+    ) throws {
+        let scopedPaths = Set(scopedRoots.compactMap {
+            StandardizedPath.canonicalWorkspaceRootPath($0.fullPath)
+        })
+        let canonicalRepoPaths = StandardizedPath.canonicalWorkspaceRootPaths(
+            workspace.isSystemWorkspace ? [] : workspace.repoPaths
+        )
+        let translatedPaths = canonicalRepoPaths.map { lookupContext.translateInputPath($0) }
+        let canonicalTargetPaths = translatedPaths.compactMap {
+            StandardizedPath.canonicalWorkspaceRootPath($0)
+        }
+        let targetPaths = Set(canonicalTargetPaths)
+        guard !canonicalRepoPaths.isEmpty,
+              canonicalTargetPaths.count == translatedPaths.count,
+              targetPaths.isSubset(of: scopedPaths)
+        else {
+            throw MCPError.invalidParams(
+                "The resolved Context Builder workspace projection is unavailable. Reload the target workspace before retrying."
+            )
         }
     }
 }

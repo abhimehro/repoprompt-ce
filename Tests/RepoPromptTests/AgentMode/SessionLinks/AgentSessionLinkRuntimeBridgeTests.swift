@@ -6,7 +6,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
-import RepoPromptPersistence
+@testable import RepoPromptPersistence
 import RepoPromptSettingsCore
 import XCTest
 
@@ -125,7 +125,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         _ = try installRestoredFixtureBinding(session, in: vm)
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: session.tabID)
         fixture.host.beforeActivation = { activating in
-            if activating == fixture.target.domainEndpoint { await vm.agentSessionLinkWillActivate(endpoint) }
+            if activating == fixture.target.domainEndpoint { await vm.linkExecutionRuntime.prepareForLinkActivation(endpoint) }
         }
         guard case .added = await addLink(fixture) else { return XCTFail("Link must activate") }
         let armed = await vm.armComputerUseForLocalUser(session: session)
@@ -4666,6 +4666,29 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         }
     }
 
+    func testCensusReadCompletesWhileTheProjectionIsSuspended() async throws {
+        let fixture = makeFixture()
+        guard case .added = await addLink(fixture) else { return XCTFail("Could not establish a link") }
+        await fixture.bridge.test_settleTargetPublications()
+        let target = try await authorizedTarget(fixture.bridge, operation: .monitorWait, observer: fixture.observer, target: fixture.target)
+        fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 9, ordinaryThrough: 8)
+        let gate = TestReleaseFence(name: "downstream presentation")
+        fixture.bridge.test_afterPresentationSnapshot = { await gate.enterAndWait() }
+        defer {
+            fixture.bridge.test_afterPresentationSnapshot = nil
+            gate.release()
+        }
+        let completed = expectation(description: "target publication releases the wait preflight")
+        let census = Task {
+            await fixture.bridge.refreshLaneBoardCensus(for: [target])
+            completed.fulfill()
+        }
+        guard await gate.waitUntilEntered() else { return }
+        await fulfillment(of: [completed], timeout: 3)
+        gate.release()
+        await census.value
+    }
+
     func testCensusKnownAbsenceDoesNotRediscoverOrSample() async throws {
         let fixture = makeFixture()
         guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
@@ -5701,6 +5724,64 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertTrue(fixture.host.sendLivenessReadings.allSatisfy(\.permitsDelivery))
     }
 
+    func testActivityWriteFailureDoesNotAffectAcceptedSend() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("link-activity.sqlite")
+        let recorder = AgentSessionLinkActivityRecorder(databaseURL: url, interval: .seconds(1))
+        let fixture = makeFixture()
+        fixture.bridge.installActivityRecorder(recorder)
+        _ = await addLink(fixture)
+        let itemID = UUID()
+        fixture.host.sendOutcome = .delivered(.init(
+            targetItemID: itemID,
+            acceptedAt: Date(timeIntervalSince1970: 2000),
+            deliveryState: .runStarted,
+            resultingRunState: "running"
+        ))
+        let resolved = await authorizedSendTarget(fixture)
+        let target = try XCTUnwrap(resolved)
+        guard case let .receipt(delivery) = await fixture.bridge.send(
+            target: target, message: "ship it", idempotencyKey: "recorder-first", workflowReference: nil
+        ) else { return XCTFail("Expected the target's delivery receipt") }
+        XCTAssertEqual(delivery.targetItemID, itemID.uuidString)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while true {
+            let scheduled = await recorder.scheduled
+            if FileManager.default.fileExists(atPath: url.path), !scheduled { break }
+            guard ContinuousClock.now < deadline else { return XCTFail("Accepted send did not flush activity") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let db = try SessionCatalogDatabase(url: url)
+        let bindings: [SessionCatalogDatabase.Binding] = [.text(target.lease.linkID.uuidString)]
+        let timestampQuery = "SELECT cast(last_instruction_at AS INTEGER) FROM link_activity WHERE link_id = ?"
+        XCTAssertEqual(try db.integer(timestampQuery, bindings), 2000)
+        try db.execute("BEGIN IMMEDIATE")
+        defer { try? db.execute("ROLLBACK") }
+        fixture.host.sendOutcome = .delivered(.init(
+            targetItemID: UUID(),
+            acceptedAt: Date(timeIntervalSince1970: 3000),
+            deliveryState: .runStarted,
+            resultingRunState: "running"
+        ))
+        guard case let .receipt(second) = await fixture.bridge.send(
+            target: target, message: "continue", idempotencyKey: "recorder-locked", workflowReference: nil
+        ) else { return XCTFail("The target must deliver even when activity cannot be written") }
+        XCTAssertEqual(second.acceptedAt.timeIntervalSince1970, 3000)
+        let flushDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while await !recorder.hasBufferedActivity(for: target.lease.activityLink) {
+            guard ContinuousClock.now < flushDeadline else { return XCTFail("Accepted send did not enqueue activity") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        while await recorder.scheduled {
+            guard ContinuousClock.now < flushDeadline else { return XCTFail("Recorder failed to settle") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(try db.integer(timestampQuery, bindings), 2000)
+        XCTAssertEqual(fixture.host.sendRequests.count, 2)
+    }
+
     func testDeliveredSendRetainsAStableReceiptAndReplaysItForADuplicateRetry() async throws {
         let fixture = makeFixture()
         _ = await addLink(fixture)
@@ -6446,6 +6527,44 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             .delivered(receipt),
             "The terminal outcome stays readable through poll until the next queue mutation"
         )
+    }
+
+    func testReadOnlySubscriptionSettlesQueuedSendWithoutSpendingTheKey() async {
+        let fixture = makeFixture()
+        _ = await addLink(fixture)
+        stageBusyTarget(fixture)
+        let queued = await queueSend(fixture)
+        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
+
+        fixture.host.sendOutcome = .blocked(.targetSubscriptionReadOnly)
+        fixture.host.snapshotOverrides[fixture.target.sessionID] = .init(
+            sessionID: fixture.target.sessionID,
+            displayName: fixture.target.displayName,
+            providerDisplayName: "Codex CLI",
+            status: .idle,
+            board: .init(
+                runOutcome: .none, failureReason: nil,
+                sendBlockers: [AgentSessionLinkSendFailure.targetSubscriptionReadOnly.rawValue],
+                subagentRunning: 0, subagentFinished: 0
+            ),
+            idleForSend: false, pendingInteractionKind: nil, latestVisibleAssistantPreview: nil,
+            visibleRowCount: 1, lastActivityAt: Date(timeIntervalSince1970: 2000)
+        )
+        fixture.host.fireObservation(for: fixture.target.sessionID)
+        await settleDrains { await self.pendingSend(fixture)?.lastResult != nil }
+        let projection = await pendingSend(fixture)
+        XCTAssertNil(projection?.pending)
+        XCTAssertEqual(projection?.lastResult?.outcome, .failed(.targetSubscriptionReadOnly))
+        let ledger = await fixture.authority.snapshot()
+        XCTAssertEqual(ledger.inFlightSendCount, 0)
+        XCTAssertEqual(ledger.retainedSendOutcomeCount, 0)
+
+        stageReadyTarget(fixture)
+        await publishTargetActivity(fixture, status: .idle, activity: 2001)
+        guard case let .send(.receipt(receipt)) = await queueSend(fixture) else {
+            return XCTFail("A refused key may be used after the target becomes writable")
+        }
+        XCTAssertFalse(receipt.duplicate)
     }
 
     func testMissingStartStopFenceRejectsQueuedSendBeforeAdmission() async {

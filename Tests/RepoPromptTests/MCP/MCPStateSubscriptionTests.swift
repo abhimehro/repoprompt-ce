@@ -105,6 +105,236 @@ private actor RouteHistoryScanner: HistorySessionScanning {
 /// `unsubscribeFromStateUpdates` finishes only that subscriber's stream, and a
 /// view model can be deallocated once observation stops.
 final class MCPStateSubscriptionTests: XCTestCase {
+    @MainActor
+    func testCanonicalReceiptsKeepTheirOwnContextsOnSharedPhysicalRoute() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let route = MCPHostRouteResources(identity: .legacyWindow(42), coordinator: nil, runtime: runtime)
+        addTeardownBlock { await route.close() }
+
+        let runID = UUID()
+        let manager = ServerNetworkManager.shared
+        func registration(workspaceID: UUID) async throws -> MCPRunRoutingCleanupReceipt {
+            let snapshot = MCPTabContextSnapshot(
+                tabID: UUID(), windowID: route.identity.routeID, workspaceID: workspaceID,
+                promptText: "", selection: .init(), selectedMetaPromptIDs: [], tabName: "Epoch",
+                runID: runID, explicitlyBound: true
+            )
+            let issued = await manager.installClientConnectionPolicy(
+                for: "epoch-\(workspaceID)", windowID: route.identity.routeID, restrictedTools: [],
+                tabID: snapshot.tabID, runID: runID, purpose: .agentModeRun, routingOwner: route,
+                originatingContextSource: { _, _ in
+                    { .init(snapshot: snapshot, isCurrent: { true }, validateCarrier: { true }) }
+                }
+            )
+            let receipt = try XCTUnwrap(issued)
+            addTeardownBlock { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+            return receipt
+        }
+
+        let workspaceA = UUID()
+        let workspaceB = UUID()
+        let predecessor = try await registration(workspaceID: workspaceA)
+        let connectionA = UUID()
+        let admittedA = await route.installPendingPolicy(predecessor, connectionID: connectionA, clientName: nil, tabID: nil)
+        let successor = try await registration(workspaceID: workspaceB)
+        XCTAssertNotEqual(predecessor.policyID, successor.policyID)
+        let connectionB = UUID()
+        let admittedB = await route.installPendingPolicy(successor, connectionID: connectionB, clientName: nil, tabID: nil)
+        XCTAssertEqual(admittedA?.workspaceID, workspaceA)
+        XCTAssertEqual(admittedB?.workspaceID, workspaceB)
+
+        let predecessorToken = try XCTUnwrap(admittedA?.token)
+        let staleRollback = route.rollbackPendingPolicy(predecessor, token: predecessorToken, clientName: nil)
+        guard case .supersededByOtherConnection? = staleRollback else {
+            return XCTFail("Stale predecessor must not roll back the successor")
+        }
+        await manager.cleanupRunRoutingState(ownedBy: predecessor)
+        await manager.cleanupRunRoutingState(ownedBy: predecessor)
+        let survivingPolicies = await manager.debugPendingPolicySnapshot(for: "epoch-\(workspaceB)")
+        XCTAssertEqual(survivingPolicies.map(\.runID), [runID])
+        XCTAssertNil(route.runRouteBindings.tabContextByConnectionID[connectionA])
+        XCTAssertEqual(route.runRouteBindings.tabContextByConnectionID[connectionB]?.workspaceID, workspaceB)
+        XCTAssertEqual(route.runRouteBindings.connectionIDByRunID[runID], connectionB)
+        XCTAssertFalse(route.isClosing)
+
+        let successorToken = try XCTUnwrap(admittedB?.token)
+        let rollback = route.rollbackPendingPolicy(successor, token: successorToken, clientName: nil)
+        if case .restored? = rollback {} else {
+            XCTFail("The originating canonical adapter must roll back the installation")
+        }
+        XCTAssertNil(route.runRouteBindings.tabContextByConnectionID[connectionB])
+        await route.consumeCleanup(successor)
+    }
+
+    @MainActor
+    func testOriginatingContextRefusalDoesNotConsultRouteDefault() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil, runtime: runtime)
+        addTeardownBlock { await route.close() }
+        route.installProviderContextSource { _, _ in
+            XCTFail("An explicit originating source must never fall back to the route default")
+            return nil
+        }
+        let admission = route.admitProviderContext(runID: UUID(), tabID: nil, originatingContextSource: { _, _ in nil })
+        guard case .refused = admission else { return XCTFail("An unavailable originating context must fail closed") }
+    }
+
+    @MainActor
+    func testHostDrainReleasesOnlyItsExecutionLease() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let owner = MCPHostRouteResources.LeaseOwner(
+            identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+        )
+        let predecessor = try XCTUnwrap(owner.acquire(.execution))
+        let successor = try XCTUnwrap(owner.acquire(.execution))
+        func makeHost(_ lease: MCPHostRouteResources.LeaseOwner.Lease) -> AgentSessionRuntimeHost {
+            AgentSessionRuntimeHost(
+                route: owner.route, executionRouteLease: lease,
+                workspacePath: { _ in nil }, runtimeWorkspacePaths: { _ in throw AgentHostWorkspaceResources.Failure.authorityUnavailable },
+                connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
+                modelRouterSettingsStore: .shared, catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
+                perfRecorder: AppAgentModePerfRecorder()
+            )
+        }
+        let hostA = makeHost(predecessor)
+        let hostB = makeHost(successor)
+        XCTAssertNil(predecessor.transferToExecutionHost(on: owner.route))
+        await owner.requestTerminalDisposal()
+        await predecessor.release()
+        await successor.release()
+        XCTAssertFalse(owner.route.isClosing, "The acquiring callers no longer have release authority")
+
+        for (host, closesRoute) in [(hostA, false), (hostB, true)] {
+            let drain = host.beginRetirement(adapters: .init(
+                managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
+                captureProvider: { _ in throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+            ))
+            drain.attemptRecovery()
+            let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+            XCTAssertEqual(outcome, .released)
+            XCTAssertEqual(owner.route.isClosing, closesRoute)
+        }
+    }
+
+    @MainActor
+    func testPhysicalRouteDisposalWaitsForSuccessorEpochExecutionLease() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let owner = MCPHostRouteResources.LeaseOwner(
+            identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+        )
+        let route = owner.route
+        let presentation = try XCTUnwrap(owner.acquire(.presentation))
+        let predecessor = try XCTUnwrap(owner.acquire(.execution))
+        let registered = await route.ensureRegistered(workspaceID: nil, contextID: nil, revision: 0)
+        let descriptor = try XCTUnwrap(registered)
+        let successor = try XCTUnwrap(owner.acquire(.execution))
+
+        await predecessor.release()
+        XCTAssertFalse(route.isClosing)
+        await owner.requestTerminalDisposal()
+        XCTAssertNil(owner.acquire(.presentation))
+        XCTAssertNil(owner.acquire(.execution))
+        await presentation.release()
+        await predecessor.release()
+        XCTAssertFalse(route.isClosing)
+        let retained = await runtime.routingCoordinator.snapshot()
+        XCTAssertTrue(retained.windows.contains { $0.windowID == descriptor.windowID && $0.generation == descriptor.generation })
+
+        await successor.release()
+        XCTAssertTrue(route.isClosing)
+        XCTAssertNil(route.descriptor)
+        await owner.requestTerminalDisposal()
+        let closed = await runtime.routingCoordinator.snapshot()
+        XCTAssertFalse(closed.windows.contains { $0.windowID == descriptor.windowID })
+    }
+
+    @MainActor
+    func testModelEndpointRefusesWriterReacquisitionOnTheSameBinding() async throws {
+        let server = makeServerViewModel(service: makeService())
+        let manager = try XCTUnwrap(server.workspaceManager)
+        await manager.awaitInitialized()
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let sessionID = UUID()
+        var tab = ComposeTabState()
+        tab.activeAgentSessionID = sessionID
+        let workspace = WorkspaceModel(
+            name: "Model route selection", repoPaths: [], ephemeralFlag: true, composeTabs: [tab]
+        )
+        manager.workspaces = [workspace]
+        let workspaceID = workspace.id
+        let tabID = tab.id
+        let runID = UUID()
+        let connectionID = UUID()
+        let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+        let routeID = route.identity.routeID
+        let session = AgentTabSession(tabID: tabID)
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        scope.replaceSessions([tabID: session])
+        let original = try scope.admit(session: session)
+        let endpoint = DomainAgentSessionLinkEndpointIdentity(
+            windowID: routeID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID,
+            persistentBindingGeneration: original.writer.binding.generation,
+            bindingTransitionGeneration: session.bindingTransitionGeneration
+        )
+        route.installModelEndpointResolver { [weak scope] requestedTabID in
+            guard requestedTabID == tabID, let scope, let session = scope.sessions[tabID],
+                  let command = try? scope.admit(session: session) else { return nil }
+            return .init(endpoint: endpoint, writer: command.identity)
+        }
+
+        let receipt = MCPRunRoutingCleanupReceipt(
+            managerIdentity: ObjectIdentifier(store), policyID: UUID(), runID: runID, routeID: routeID,
+            routingAuthorityGeneration: 1, routingWaitGeneration: nil, routeOwner: route
+        )
+        _ = try XCTUnwrap(route.runRouteBindings.beginPendingPolicy(
+            connectionID: connectionID, runID: runID, windowID: routeID, cleanupReceipt: receipt
+        ))
+        var context = MCPTabContextSnapshot(
+            tabID: tabID, windowID: routeID, workspaceID: workspaceID, promptText: "",
+            selection: .init(), selectedMetaPromptIDs: [], tabName: "Original",
+            runID: runID, activeAgentSessionID: sessionID, explicitlyBound: false
+        )
+        context.routeOwnerIdentity = ObjectIdentifier(route)
+        route.runRouteBindings.tabContextByConnectionID[connectionID] = context
+        route.publishBinding(connectionID: connectionID, context: context, cleanupReceipt: receipt)
+        XCTAssertEqual(route.modelObserverEndpoint(
+            registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+        ), endpoint)
+        XCTAssertNil(route.modelObserverEndpoint(
+            registration: receipt, connectionID: connectionID, workspaceID: UUID(), tabID: tabID
+        ))
+
+        // A request snapshot can predate writer capture. Read the binding's current proof on writeback.
+        var mutation = context
+        mutation.selection = StoredSelection(selectedPaths: ["/workspace/Selection.swift"])
+        let verification = await server.persistResolvedTabContextSnapshot(
+            route: route,
+            .init(snapshot: mutation, source: .runInstall),
+            metadata: .init(connectionID: connectionID, clientName: nil, windowID: routeID),
+            mutated: true
+        )
+        XCTAssertEqual(verification?.canonicalSelection, mutation.selection)
+        let refreshed = try XCTUnwrap(route.runRouteBindings.tabContextByConnectionID[connectionID])
+        XCTAssertEqual(refreshed.selection, mutation.selection)
+        XCTAssertEqual(refreshed.routeOwnerIdentity, ObjectIdentifier(route))
+        XCTAssertEqual(route.modelObserverEndpoint(
+            registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+        ), endpoint)
+
+        scope.replaceSessions([:])
+        scope.replaceSessions([tabID: session])
+        let reacquired = try scope.admit(session: session)
+        XCTAssertNotEqual(reacquired.identity, original.identity)
+        XCTAssertEqual(session.bindingTransitionGeneration, endpoint.bindingTransitionGeneration)
+        route.publishBinding(connectionID: connectionID, context: context, cleanupReceipt: receipt)
+        XCTAssertNil(route.modelObserverEndpoint(
+            registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+        ))
+    }
+
     private func makeService() -> MCPService {
         MCPService(
             hostBootstrapOperation: {},
@@ -355,12 +585,11 @@ final class MCPStateSubscriptionTests: XCTestCase {
             worktreeID: identity.worktreeID, worktreeRootPath: physical.path,
             commonGitDir: identity.repository.commonGitDir, isMainWorktree: identity.isMain, source: "test"
         )] } ?? []
-        let source = AgentWorkspaceLookupContextSource(activeAgentSessionID: tab.activeAgentSessionID, worktreeBindings: bindings)
         let suiteName = "RouteTree.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
         let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json")))
-        var resources = MCPFileTreeReadResources(context: context, workspace: lease, settings: settings, lookupSource: { source })
+        var resources = MCPFileReadResources(workspace: lease, settings: settings)
         if let gate { resources.beforeReplyValidationForTesting = { await gate.enter() } }
         var server: MCPServerViewModel? = makeServerViewModel(service: makeService(), validation: validation)
         let released = { @MainActor [weak server, weak prompt = server?.promptVM, weak manager = server?.workspaceManager] in
@@ -369,7 +598,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
         let lifetimeStatus = { @MainActor [weak server, weak prompt = server?.promptVM, weak manager = server?.workspaceManager] in
             "released server=\(server == nil), prompt=\(prompt == nil), workspace=\(manager == nil)"
         }
-        let catalog = try XCTUnwrap(server).makeToolCatalog(route: route, fileTree: resources)
+        let catalog = try XCTUnwrap(server).makeToolCatalog(route: route, fileReads: resources)
         let physicalNames = try Set(XCTUnwrap(server).makeToolCatalog(route: server!.routeResources).materializeTools().map(\.name))
         _ = await route.ensureRegistered(workspaceID: workspace.id, contextID: tab.id, revision: 0)
         let connectionID = UUID()
@@ -428,14 +657,14 @@ final class MCPStateSubscriptionTests: XCTestCase {
                     _ = try await invokeTree(fixture, args: ["mode": .string("invalid")])
                     XCTFail("Preserve invalid-mode diagnostics")
                 } catch let error as MCPError { XCTAssertEqual(error, .invalidParams("invalid mode: invalid")) }
-                for name in ["read_file", "file_search", "get_code_structure", "file_actions", "apply_edits", "prompt"] {
+                for name in ["read_file", "file_search", "file_actions", "apply_edits", "prompt"] {
                     let resolved = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: fixture.route.identity.routeID))
                     let tool = try XCTUnwrap(resolved)
                     let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: .init(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID))
                     do {
                         _ = try await MCPInvocationContextBridge.withInvocation(request) { try await tool.binding([:]) }
-                        XCTFail("Unmigrated \(name) must retain its physical-owner check")
-                    } catch let error as MCPError { XCTAssertEqual(error, .internalError("Window deallocated while executing \(name)"))
+                        XCTFail("Unmigrated \(name) must not enter physical-window execution")
+                    } catch let error as MCPError { XCTAssertEqual(error, .invalidRequest("Tool \(name) is not supported by the independent Agent session route"))
                     } catch DomainMutationPolicyError.principalMissing {
                         XCTAssertTrue(["file_actions", "apply_edits"].contains(name), "Protected mutation admission remains in front of physical dispatch")
                     }
@@ -443,6 +672,117 @@ final class MCPStateSubscriptionTests: XCTestCase {
                 XCTAssertEqual(fixture.route.toolExecutionRuntime.activeExecutionCount, 0)
             }
             XCTAssertEqual(WindowState.windowCounter, count)
+        }
+    }
+
+    @MainActor
+    func testRegisteredCodeStructureReadsExactCanonicalSelectionAndBoundWorktreeWithoutVMs() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let fixture = try await registeredTreeAfterServerRelease(runtime: runtime, worktree: true)
+            let name = MCPWindowToolName.getCodeStructure
+            let registered = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: fixture.route.identity.routeID))
+            let tool = try XCTUnwrap(registered)
+            let metadata = MCPRequestMetadata(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID)
+            func invoke(paths: [String]? = nil) async throws -> Value {
+                var arguments: [String: Value] = ["signatures": .bool(false)]
+                if let paths { arguments["paths"] = .array(paths.map(Value.string)) }
+                let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+                let input = arguments
+                return try await MCPInvocationContextBridge.withInvocation(request) { try await tool.binding(input) }
+            }
+            func seedPaths(_ value: Value) -> [String] {
+                (value.objectValue?["roots"]?.arrayValue ?? []).flatMap { root in
+                    (root.objectValue?["seeds"]?.arrayValue ?? []).compactMap { $0.objectValue?["path"]?.stringValue }
+                }
+            }
+
+            let selected = try await invoke()
+            XCTAssertEqual(seedPaths(selected), ["\(fixture.root.name)/Sources/Selected.swift"], String(describing: selected))
+            let explicit = try await invoke(paths: [fixture.root.fullPath + "/BoundOnly.swift"])
+            XCTAssertEqual(seedPaths(explicit), ["\(fixture.root.name)/BoundOnly.swift"], String(describing: explicit))
+            let missing = try await invoke(paths: [fixture.root.fullPath + "/BaseOnly.swift"])
+            XCTAssertTrue(seedPaths(missing).isEmpty)
+            XCTAssertEqual(missing.objectValue?["issues"]?.arrayValue?.first?.objectValue?["code"]?.stringValue, "path_not_found")
+            XCTAssertEqual(fixture.route.toolExecutionRuntime.activeExecutionCount, 0)
+        }
+    }
+
+    @MainActor
+    func testRegisteredFileReadsKeepTwoConnectionsScopedToTheirOwnTabs() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let fixture = try await registeredTreeAfterServerRelease(runtime: runtime)
+            var workspace = fixture.workspace
+            var secondTab = ComposeTabState()
+            secondTab.selection = StoredSelection(selectedPaths: [fixture.root.fullPath + "/BaseOnly.swift"])
+            workspace.composeTabs.append(secondTab)
+            let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: fixture.documentURL)
+            _ = await runtime.workspaceStore.registerReadDocument(document)
+
+            let route = fixture.route
+            let secondConnectionID = UUID()
+            var second = MCPTabContextSnapshot(
+                tabID: secondTab.id, windowID: route.identity.routeID, workspaceID: workspace.id,
+                promptText: "", selection: .init(), selectedMetaPromptIDs: [], tabName: "Second", runID: nil, explicitlyBound: true
+            )
+            second.routeOwnerIdentity = ObjectIdentifier(route)
+            route.runRouteBindings.tabContextByConnectionID[secondConnectionID] = second
+            route.publishBinding(connectionID: secondConnectionID, context: second)
+            await route.settleRoutingPublications()
+            XCTAssertEqual(route.descriptor?.activeContextID, secondTab.id)
+
+            let codeStructure = await runtime.toolRegistry.resolve(toolName: MCPWindowToolName.getCodeStructure, scope: .window(id: route.identity.routeID))
+            let codeBinding = try XCTUnwrap(codeStructure).binding
+            let pairs = [(fixture.connectionID, "Selected.swift", "BaseOnly.swift"), (secondConnectionID, "BaseOnly.swift", "Selected.swift")]
+            for (id, expected, unexpected) in pairs {
+                let metadata = MCPRequestMetadata(connectionID: id, clientName: nil, windowID: route.identity.routeID)
+                let treeRequest = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.getFileTree, metadata: metadata)
+                let reply = try await MCPInvocationContextBridge.withInvocation(treeRequest) { try await fixture.tree.binding(["mode": .string("selected")]) }
+                let tree = try XCTUnwrap(reply.objectValue?["tree"]?.stringValue)
+                XCTAssertTrue(tree.contains(expected), tree)
+                XCTAssertFalse(tree.contains(unexpected), tree)
+
+                let codeRequest = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.getCodeStructure, metadata: metadata)
+                let code = try await MCPInvocationContextBridge.withInvocation(codeRequest) { try await codeBinding(["signatures": .bool(false)]) }
+                let seeds = (code.objectValue?["roots"]?.arrayValue ?? []).flatMap { root in
+                    (root.objectValue?["seeds"]?.arrayValue ?? []).compactMap { $0.objectValue?["path"]?.stringValue }
+                }
+                XCTAssertEqual(seeds.map { ($0 as NSString).lastPathComponent }, [expected], String(describing: code))
+            }
+        }
+    }
+
+    @MainActor
+    func testRegisteredCodeStructureRejectsContextReplacedBeforeReply() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let replyGate = RouteInvocationGate()
+            let fixture = try await registeredTreeAfterServerRelease(runtime: runtime, gate: replyGate)
+            let name = MCPWindowToolName.getCodeStructure
+            let registered = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: fixture.route.identity.routeID))
+            let tool = try XCTUnwrap(registered)
+            let metadata = MCPRequestMetadata(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID)
+            var changed = fixture.workspace
+            changed.composeTabs[0].selection = StoredSelection(selectedPaths: [fixture.root.fullPath + "/BaseOnly.swift"])
+            let document = try DomainWorkspaceAuthorityClient.document(for: changed, fileURL: fixture.documentURL)
+            let pending = Task {
+                let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+                return try await MCPInvocationContextBridge.withInvocation(request) { try await tool.binding(["signatures": .bool(false)]) }
+            }
+            addTeardownBlock {
+                pending.cancel()
+                await replyGate.release()
+                _ = await pending.result
+            }
+            try await AsyncTestWait.waitUntil("code structure reply reached its final validation") { await replyGate.didEnter() }
+            _ = await runtime.workspaceStore.registerReadDocument(document)
+            await replyGate.release()
+            let reply = try await pending.value
+            XCTAssertEqual(reply.objectValue?["status"]?.stringValue, "unavailable")
+            XCTAssertEqual(reply.objectValue?["issues"]?.arrayValue?.first?.objectValue?["code"]?.stringValue, "workspace_authority_superseded")
+            XCTAssertEqual(reply.objectValue?["roots"]?.arrayValue, [])
+            XCTAssertEqual(fixture.route.toolExecutionRuntime.activeExecutionCount, 0)
         }
     }
 
@@ -518,8 +858,8 @@ final class MCPStateSubscriptionTests: XCTestCase {
         try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
             let fixture = try await registeredTreeAfterServerRelease(runtime: runtime)
             let metadata = MCPRequestMetadata(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID)
-            let context = DomainContextIdentity(workspaceID: fixture.workspace.id, contextID: fixture.workspace.composeTabs[0].id)
-            let handle = try await fixture.route.fileTreeReadHandle(metadata: metadata, context: context)
+            let connection = try fixture.route.fileReadConnection(metadata: metadata, workspaceID: fixture.workspace.id)
+            let handle = try await fixture.route.fileReadHandle(for: connection)
             var changed = fixture.workspace
             changed.composeTabs[0].selection = StoredSelection(selectedPaths: [fixture.root.fullPath + "/BaseOnly.swift"])
             let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(changed), fileURL: fixture.documentURL)
@@ -671,9 +1011,9 @@ final class MCPStateSubscriptionTests: XCTestCase {
             XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 0)
             do {
                 _ = try await invokeRegistered(readFile, routeID: route.identity.routeID)
-                XCTFail("Unmigrated file capabilities must still require their real physical owner")
+                XCTFail("Unmigrated file capabilities must not enter physical-window execution")
             } catch let error as MCPError {
-                XCTAssertEqual(error, .internalError("Window deallocated while executing read_file"))
+                XCTAssertEqual(error, .invalidRequest("Tool read_file is not supported by the independent Agent session route"))
             }
             route.closeDomainAdmission()
             do {
@@ -739,6 +1079,20 @@ final class MCPStateSubscriptionTests: XCTestCase {
     }
 
     @MainActor
+    func testIndependentRouteCatalogIsReadyWithoutPresentationUntilClosed() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let (route, _, _) = try await registeredHistoryAfterServerRelease(runtime: runtime, scanner: RouteHistoryScanner())
+            let ready = await MCPToolCatalogReadiness.shared.awaitReady(windowID: route.identity.routeID)
+            XCTAssertTrue(ready)
+            await route.close()
+            let closedIsReady = await MCPToolCatalogReadiness.shared.awaitReady(windowID: route.identity.routeID, timeout: 0.25)
+            XCTAssertFalse(closedIsReady)
+        }
+    }
+
+    @MainActor
     func testEnteredRouteMappingRetainsOnlyOriginalCleanupOwnerUntilConsumed() async throws {
         let runtime = try await makeHistoryRouteRuntime()
         try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
@@ -757,7 +1111,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
                 restrictedTools: [], runID: UUID(), purpose: .agentModeRun, routingOwner: route
             )
             let receipt = try XCTUnwrap(receiptValue)
-            let installed = route.installPendingPolicy(receipt, connectionID: UUID(), clientName: nil, tabID: nil)
+            let installed = await route.installPendingPolicy(receipt, connectionID: UUID(), clientName: nil, tabID: nil)
             XCTAssertNotNil(installed)
             server?.stopServiceObservation()
             server = nil

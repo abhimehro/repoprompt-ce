@@ -377,6 +377,7 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
     private let lock = NSLock()
     private var valid = true
     private var armed = false
+    private var independentRegistration: MCPRunRoutingCleanupReceipt?
     /// Installed synchronously on MainActor before network qualification starts. Sinks only revoke.
     private var familyObservers: [AnyCancellable] = []
 
@@ -449,9 +450,10 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
         lock.withLock { valid = false }
     }
 
-    fileprivate func arm() -> Bool {
+    fileprivate func arm(independentRegistration: MCPRunRoutingCleanupReceipt?) -> Bool {
         lock.withLock {
             guard valid, !armed else { return false }
+            self.independentRegistration = independentRegistration
             armed = true
             return true
         }
@@ -502,19 +504,36 @@ final class MCPBecomeOverseerActivationProof: @unchecked Sendable {
               authorization.windowIdentity?.catalogRegistrationHandle == windowIdentity.catalogRegistrationHandle,
               ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
               ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.becomeOverseer),
-              let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
-              ObjectIdentifier(window) == windowIdentity.windowStateIdentity,
-              ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity,
-              window.mcpServer.runRouteBindings.hasCurrentMapping(
-                  runID: routeToken.runID, connectionID: routeToken.connectionID, expectedTabID: endpoint.tabID
-              ),
-              window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+              hasCurrentEndpoint(endpoint)
         else {
             valid = false
             return false
         }
         valid = false
         return commit()
+    }
+
+    /// Called under the proof lock on MainActor. Validate the owner captured by admission,
+    /// never a replacement host or the window that happened to present the original session.
+    @MainActor
+    private func hasCurrentEndpoint(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        if let registration = independentRegistration {
+            guard let owner = registration.routeOwner,
+                  ObjectIdentifier(owner) == windowIdentity.windowStateIdentity,
+                  ObjectIdentifier(owner) == windowIdentity.serverViewModelIdentity,
+                  owner.catalogHandle == windowIdentity.catalogRegistrationHandle else { return false }
+            return owner.registeredModelObserverEndpoint(
+                registration: registration, connectionID: routeToken.connectionID,
+                workspaceID: endpoint.workspaceID, tabID: endpoint.tabID
+            ) == endpoint
+        }
+        guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
+              ObjectIdentifier(window) == windowIdentity.windowStateIdentity,
+              ObjectIdentifier(window.mcpServer) == windowIdentity.serverViewModelIdentity,
+              window.mcpServer.runRouteBindings.hasCurrentMapping(
+                  runID: routeToken.runID, connectionID: routeToken.connectionID, expectedTabID: endpoint.tabID
+              ) else { return false }
+        return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
     }
 }
 
@@ -3203,6 +3222,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                   authorization: authorization, windowIdentity: windowIdentity
               )
         else { return nil }
+        let registration = runPolicyStateByRunID[route.runID]?.cleanupReceipt
+        let independentRegistration = registration?.routeOwner?.identity.kind == .independent ? registration : nil
         becomeOverseerActivationProofs[invocation.invocationID] = .init(value: proof)
         #if DEBUG
             await debugAfterBecomeOverseerProofRegistrationForTesting?(invocation.invocationID, endpoint)
@@ -3215,7 +3236,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
               isCurrentToolDispatchAuthorization(authorization),
               isCurrentCatalogRouteToken(token),
               effectivePolicyState(for: authorization.connectionID).taskLabelKind != .explore,
-              proof.arm()
+              independentRegistration.map(ownsRunRegistration) ?? true,
+              proof.arm(independentRegistration: independentRegistration)
         else { return nil }
         issued = true
         return proof
@@ -3674,33 +3696,72 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     /// recomputes against its full routed endpoint before a notification is emitted. A duplicate
     /// incarnation therefore receives no catalog grant from the incarnation the user linked.
     ///
+    private struct AgentSessionRelistRecipient {
+        let connectionID: UUID
+        let runID: UUID
+        let routeID: Int
+        let tabID: UUID
+        let routeOwner: MCPHostRouteResources?
+        let policyID: UUID?
+        let admissionRevision: UUID
+        let routingGeneration: UInt64?
+        let lifecycleGeneration: UInt64?
+    }
+
+    private func isCurrentAgentSessionRelistRecipient(_ recipient: AgentSessionRelistRecipient) -> Bool {
+        let connectionID = recipient.connectionID
+        guard !connectionsBeingRemoved.contains(connectionID), runIDByConnectionID[connectionID] == recipient.runID,
+              connectionLifecycleGenerationByID[connectionID] == recipient.lifecycleGeneration,
+              runRoutingAuthorityGenerationByRunID[recipient.runID] == recipient.routingGeneration,
+              let state = runPolicyStateByRunID[recipient.runID], state.admissionRevision == recipient.admissionRevision,
+              state.cleanupReceipt?.policyID == recipient.policyID else { return false }
+        if let receipt = state.cleanupReceipt, !ownsRunRegistration(receipt) { return false }
+        return recipient.routeOwner?.identity.kind != .independent
+            || runCleanupOwnershipByConnectionID[connectionID]?.policyID == recipient.policyID
+    }
+
     /// - Parameter forceRelist: relist even when every link fact is unchanged. Delegation-scope
     ///   changes alter `session_admin` eligibility without touching any link fact.
     func notifyToolListChangedForAgentSession(_ sessionID: UUID, forceRelist: Bool = false) async {
-        let candidateRunIDs = runPolicyStateByRunID.compactMap { runID, state -> (UUID, Int, UUID)? in
-            guard state.purpose == .agentModeRun, let tabID = state.tabID else { return nil }
-            return (runID, state.windowID, tabID)
+        let candidates = runIDByConnectionID.compactMap { connectionID, runID -> AgentSessionRelistRecipient? in
+            guard let state = runPolicyStateByRunID[runID], state.purpose == .agentModeRun,
+                  let tabID = state.tabID else { return nil }
+            let recipient = AgentSessionRelistRecipient(
+                connectionID: connectionID, runID: runID, routeID: state.windowID, tabID: tabID,
+                routeOwner: state.cleanupReceipt?.routeOwner, policyID: state.cleanupReceipt?.policyID,
+                admissionRevision: state.admissionRevision, routingGeneration: runRoutingAuthorityGenerationByRunID[runID],
+                lifecycleGeneration: connectionLifecycleGenerationByID[connectionID]
+            )
+            return isCurrentAgentSessionRelistRecipient(recipient) ? recipient : nil
         }
-        guard !candidateRunIDs.isEmpty else { return }
-        let matchingRunIDs: Set<UUID> = await MainActor.run {
-            var result: Set<UUID> = []
-            for (runID, windowID, tabID) in candidateRunIDs {
-                guard let window = WindowStatesManager.shared.window(withID: windowID),
-                      window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID
-                else { continue }
-                result.insert(runID)
+        guard !candidates.isEmpty else { return }
+        let matching = await MainActor.run {
+            candidates.filter { recipient in
+                if let owner = recipient.routeOwner, owner.identity.kind == .independent {
+                    let bindings = owner.runRouteBindings
+                    guard owner.identity.routeID == recipient.routeID, !owner.isClosing,
+                          bindings.connectionID(forRunID: recipient.runID) == recipient.connectionID,
+                          bindings.cleanupOwnership(for: recipient.connectionID)?.policyID == recipient.policyID,
+                          let context = bindings.tabContextByConnectionID[recipient.connectionID],
+                          context.runID == recipient.runID, context.tabID == recipient.tabID else { return false }
+                    return context.activeAgentSessionID == sessionID
+                }
+                return WindowStatesManager.shared.window(withID: recipient.routeID)?
+                    .agentModeViewModel.sessions[recipient.tabID]?.activeAgentSessionID == sessionID
             }
-            return result
         }
-        guard !matchingRunIDs.isEmpty else { return }
-        for (connectionID, runID) in runIDByConnectionID
-            where matchingRunIDs.contains(runID) && !connectionsBeingRemoved.contains(connectionID)
-        {
+        for recipient in matching {
+            guard isCurrentAgentSessionRelistRecipient(recipient) else { continue }
+            let connectionID = recipient.connectionID
+            let runID = recipient.runID
             let initialRevision = runCatalogObservationByRunID[runID]?.projectionRevision ?? 0
             let snapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
             let routeToken = snapshot?.routeToken
+            guard isCurrentAgentSessionRelistRecipient(recipient),
+                  routeToken.map({ $0.observerEndpoint.sessionID == sessionID }) ?? true else { continue }
             let computedSurface = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: snapshot)
-            if routeToken != nil, !isCurrentCatalogRouteToken(routeToken) { continue }
+            guard isCurrentAgentSessionRelistRecipient(recipient),
+                  routeToken == nil || isCurrentCatalogRouteToken(routeToken) else { continue }
             let observation = runCatalogObservationByRunID[runID]
             if (observation?.projectionRevision ?? 0) > initialRevision {
                 // A newer owner already published during shaping. Its expected fingerprint covers
@@ -3742,7 +3803,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 returnedSurface: observation?.routeToken == routeToken ? observation?.returnedSurface : nil,
                 supersedesWaiters: false
             )
-            await notifyToolListChanged(connectionID: connectionID)
+            if isCurrentAgentSessionRelistRecipient(recipient) {
+                await notifyToolListChanged(connectionID: connectionID)
+            }
         }
     }
 
@@ -4184,61 +4247,73 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         )
     }
 
+    private struct RunCatalogEndpointProjection: Equatable {
+        let connectionID: UUID
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+    }
+
+    private func runCatalogEndpointProjection(
+        runID: UUID, windowID: Int, tabID: UUID, workspaceID: UUID?,
+        registration: MCPRunRoutingCleanupReceipt?
+    ) async -> RunCatalogEndpointProjection? {
+        await MainActor.run {
+            if let registration, let owner = registration.routeOwner {
+                guard let workspaceID, let connectionID = owner.runRouteBindings.connectionID(forRunID: runID),
+                      let endpoint = owner.registeredModelObserverEndpoint(
+                          registration: registration, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+                      )
+                else { return nil }
+                return .init(connectionID: connectionID, endpoint: endpoint)
+            }
+            guard let window = WindowStatesManager.shared.window(withID: windowID),
+                  let connectionID = window.mcpServer.runRouteBindings.connectionID(forRunID: runID),
+                  window.mcpServer.runRouteBindings.hasCurrentMapping(
+                      runID: runID, connectionID: connectionID, expectedTabID: tabID
+                  ),
+                  let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
+            else { return nil }
+            return .init(connectionID: connectionID, endpoint: endpoint)
+        }
+    }
+
     /// Returns exact actor-owned route/policy/connection proof, independently of catalog discovery.
     func authoritativeRunCatalogRouteToken(
         runID: UUID,
         windowID: Int,
         tabID: UUID
     ) async -> AgentSessionLinkRunCatalogRouteToken? {
-        let candidate = await MainActor.run { () -> (UUID, DomainAgentSessionLinkEndpointIdentity)? in
-            guard let window = WindowStatesManager.shared.window(withID: windowID),
-                  let connectionID = window.mcpServer.runRouteBindings.connectionIDByRunID[runID],
-                  window.mcpServer.runRouteBindings.hasCurrentMapping(
-                      runID: runID,
-                      connectionID: connectionID,
-                      expectedTabID: tabID
-                  ),
-                  let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
-            else { return nil }
-            return (connectionID, endpoint)
+        let state = runPolicyStateByRunID[runID]
+        let workspaceID = state?.workspaceID
+        let registration = state?.cleanupReceipt
+        func originalPolicyIsCurrent() -> Bool {
+            guard let registration, registration.routeOwner != nil else {
+                return runPolicyStateByRunID[runID]?.cleanupReceipt?.routeOwner == nil
+            }
+            return registration.runID == runID && registration.routeID == windowID && ownsRunRegistration(registration)
         }
-        guard let (connectionID, endpoint) = candidate,
-              let actorSnapshot = authoritativeRunRouteActorSnapshot(
-                  runID: runID,
-                  connectionID: connectionID,
-                  windowID: windowID,
-                  tabID: tabID
-              ),
-              let routingAuthorityGeneration = runRoutingAuthorityGenerationByRunID[runID],
-              let connectionLifecycleGeneration = actorSnapshot.connectionLifecycleGeneration
+        guard originalPolicyIsCurrent(), let candidate = await runCatalogEndpointProjection(
+            runID: runID, windowID: windowID, tabID: tabID, workspaceID: workspaceID, registration: registration
+        ), originalPolicyIsCurrent() else { return nil }
+        let connectionID = candidate.connectionID
+        guard let actorSnapshot = authoritativeRunRouteActorSnapshot(
+            runID: runID, connectionID: connectionID, windowID: windowID, tabID: tabID
+        ), let routingAuthorityGeneration = runRoutingAuthorityGenerationByRunID[runID],
+        let connectionLifecycleGeneration = actorSnapshot.connectionLifecycleGeneration
         else { return nil }
 
-        let mappingIsStillCurrent = await MainActor.run {
-            guard let window = WindowStatesManager.shared.window(withID: windowID),
-                  window.mcpServer.runRouteBindings.hasCurrentMapping(
-                      runID: runID,
-                      connectionID: connectionID,
-                      expectedTabID: tabID
-                  )
-            else { return false }
-            return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID) == endpoint
-        }
-        guard mappingIsStillCurrent,
+        let revalidated = await runCatalogEndpointProjection(
+            runID: runID, windowID: windowID, tabID: tabID, workspaceID: workspaceID, registration: registration
+        )
+        guard revalidated == candidate, originalPolicyIsCurrent(),
               let revalidatedActorSnapshot = authoritativeRunRouteActorSnapshot(
-                  runID: runID,
-                  connectionID: connectionID,
-                  windowID: windowID,
-                  tabID: tabID
-              ),
-              revalidatedActorSnapshot == actorSnapshot,
+                  runID: runID, connectionID: connectionID, windowID: windowID, tabID: tabID
+              ), revalidatedActorSnapshot == actorSnapshot,
               runRoutingAuthorityGenerationByRunID[runID] == routingAuthorityGeneration,
               revalidatedActorSnapshot.connectionLifecycleGeneration == connectionLifecycleGeneration
         else { return nil }
 
         return AgentSessionLinkRunCatalogRouteToken(
-            runID: runID,
-            observerEndpoint: endpoint,
-            connectionID: connectionID,
+            runID: runID, observerEndpoint: candidate.endpoint, connectionID: connectionID,
             routingAuthorityGeneration: routingAuthorityGeneration,
             connectionLifecycleGeneration: connectionLifecycleGeneration
         )
@@ -4538,19 +4613,31 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     private func cachedModelCatalogRouteToken(connectionID: UUID) async -> AgentSessionLinkRunCatalogRouteToken? {
         guard let route = cachedModelRunRoute(connectionID: connectionID) else { return nil }
         let admittedModelRouteToken = MCPInvocationContextBridge.current?.dispatchAuthorization?.windowIdentity?.modelRouteToken
-        let endpoint = await MainActor.run { () -> DomainAgentSessionLinkEndpointIdentity? in
-            guard let server = WindowStatesManager.shared.modelRoutingWindow(withID: route.windowID)?.mcpServer else { return nil }
-            return server.cachedModelObserverEndpoint(
-                resources: server.routeResources, connectionID: connectionID,
-                route: route, modelRouteToken: admittedModelRouteToken
+        let registration = runPolicyStateByRunID[route.runID]?.cleanupReceipt
+        let endpoint: DomainAgentSessionLinkEndpointIdentity?
+        if let registration, let owner = registration.routeOwner {
+            guard ownsRunRegistration(registration), registration.routeID == route.windowID else { return nil }
+            endpoint = await owner.registeredModelObserverEndpoint(
+                registration: registration, connectionID: connectionID, workspaceID: route.workspaceID, tabID: route.tabID
             )
+            guard ownsRunRegistration(registration) else { return nil }
+        } else {
+            endpoint = await MainActor.run {
+                guard let server = WindowStatesManager.shared.modelRoutingWindow(withID: route.windowID)?.mcpServer else { return nil }
+                return server.cachedModelObserverEndpoint(
+                    resources: server.routeResources, connectionID: connectionID,
+                    route: route, modelRouteToken: admittedModelRouteToken
+                )
+            }
         }
         guard let endpoint, cachedModelRunRoute(connectionID: connectionID) == route else { return nil }
-        return AgentSessionLinkRunCatalogRouteToken(
+        let token = AgentSessionLinkRunCatalogRouteToken(
             runID: route.runID, observerEndpoint: endpoint, connectionID: connectionID,
             routingAuthorityGeneration: route.routingAuthorityGeneration,
             connectionLifecycleGeneration: route.connectionLifecycleGeneration
         )
+        guard admittedModelRouteToken.map({ $0 == token }) ?? true else { return nil }
+        return token
     }
 
     private struct AuthoritativeRunRouteActorSnapshot: Equatable {
@@ -9383,9 +9470,11 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         requiresExpectedAgentPID: Bool = false,
         prunesOnlyAfterSettlement: Bool = false,
         routingOwner: MCPHostRouteResources? = nil,
+        originatingContextSource: MCPHostRouteResources.ProviderContextSource? = nil,
         routingWaitGeneration: UUID? = nil,
         reusingProcess: MCPRunRoutingProcessRegistration? = nil
     ) async -> MCPRunRoutingCleanupReceipt? {
+        guard originatingContextSource == nil || (routingOwner?.identity.routeID == windowID && runID != nil) else { return nil }
         let storageKey = Self.clientStorageKey(clientName)
         pruneExpiredPolicies(for: clientName)
         let sanitizedRestricted = Self.sanitizedRoutingRestrictedTools(restrictedTools)
@@ -9413,17 +9502,31 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             "Installing connection policy for client \(clientName) window=\(windowID) grants=\(grantDescription) restricted=\(restrictedDescription) oneShot=\(oneShot) ttl=\(ttl) reason=\(reason ?? "-") role=\(taskLabelKind?.rawValue ?? "-")"
         )
         if let runID {
+            let previousGeneration = runRoutingAuthorityGenerationByRunID[runID, default: 0]
+            let providerContextResolver: MCPHostRouteResources.ProviderContextResolver?
+            if let routingOwner {
+                let admission = await routingOwner.admitProviderContext(runID: runID, tabID: tabID, originatingContextSource: originatingContextSource)
+                guard runRoutingAuthorityGenerationByRunID[runID, default: 0] == previousGeneration else { return nil }
+                switch admission {
+                case .compatibility: providerContextResolver = nil
+                case .refused: return nil
+                case let .canonical(resolve): providerContextResolver = resolve
+                }
+            } else {
+                providerContextResolver = nil
+            }
             // A new attempt can reuse the already-admitted provider connection without
             // another tools/list. Retain only that exact live route's workspace; a cold,
             // revoked, pending or differently addressed route still requires admission.
             let committedConnectionID = purpose == .agentModeRun
                 ? lateCommittedRunRouteCandidate(runID: runID, windowID: windowID, tabID: tabID) : nil
             let committedWorkspaceID = committedConnectionID.flatMap { cachedModelRunRoute(connectionID: $0)?.workspaceID }
-            let previousGeneration = runRoutingAuthorityGenerationByRunID[runID, default: 0]
             let receipt = MCPRunRoutingCleanupReceipt(
                 managerIdentity: ObjectIdentifier(self), policyID: policy.id, runID: runID,
                 routeID: windowID, routingAuthorityGeneration: previousGeneration &+ 1,
-                routingWaitGeneration: routingWaitGeneration, routeOwner: routingOwner
+                routingWaitGeneration: routingWaitGeneration, routeOwner: routingOwner,
+                providerContextResolver: providerContextResolver,
+                usesExplicitProviderContext: originatingContextSource != nil
             )
             var transferredPIDOrigin: UUID?
             if purpose == .agentModeRun, let process = reusingProcess, let routingOwner,
@@ -9920,6 +10023,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             restrictedTools: Set<String>,
             additionalTools: Set<String>?,
             purpose: MCPRunPurpose,
+            taskLabelKind: AgentModelCatalog.TaskLabelKind? = nil,
+            allowsAgentExternalControlTools: Bool = false,
             updatedAt: Date = Date()
         ) {
             seedRunPolicyState(
@@ -9930,6 +10035,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 restrictedTools: restrictedTools,
                 additionalTools: additionalTools,
                 purpose: purpose,
+                taskLabelKind: taskLabelKind,
+                allowsAgentExternalControlTools: allowsAgentExternalControlTools,
                 updatedAt: updatedAt
             )
         }
@@ -12979,16 +13086,17 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             #endif
 
             let routeMappingToken = pendingPolicyRunIDMappingToken
-            let routeMappingIsCurrent = await MainActor.run {
-                routeMappingToken.map { token in
-                    if let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
-                        return !receipt.isConsumed && routeOwner.runRouteBindings.isCurrent(token)
-                    }
-                    guard let window = WindowStatesManager.shared.window(withID: policy.windowID) else {
-                        return false
-                    }
-                    return window.mcpServer.isCurrentPendingPolicyRunIDMapping(route: window.mcpServer.routeResources, token)
-                } ?? true
+            let routeMappingIsCurrent: Bool = if let token = routeMappingToken, let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
+                await routeOwner.canCommitPendingPolicy(receipt, token: token)
+            } else {
+                await MainActor.run {
+                    routeMappingToken.map { token in
+                        guard let window = WindowStatesManager.shared.window(withID: policy.windowID) else {
+                            return false
+                        }
+                        return window.mcpServer.isCurrentPendingPolicyRunIDMapping(route: window.mcpServer.routeResources, token)
+                    } ?? true
+                }
             }
             guard routeMappingIsCurrent,
                   (policy.cleanupReceipt.map { $0.routeOwner == nil || ownsRunRegistration($0) } ?? true),
@@ -13053,7 +13161,14 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
         // Catalog publication crosses actors after one-shot consumption. Revocation or a
         // successor install during that await must also fence this completion tail.
-        guard isPendingPolicyApplicationOwner(
+        let finalRouteIsCurrent: Bool = if let token = pendingPolicyRunIDMappingToken, token.validateProviderCarrier != nil,
+                                           let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner
+        {
+            await routeOwner.canCommitPendingPolicy(receipt, token: token)
+        } else {
+            true
+        }
+        guard finalRouteIsCurrent, isPendingPolicyApplicationOwner(
             pendingPolicyApplicationID,
             connectionID: connectionID,
             runID: policy.runID,
@@ -15642,14 +15757,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var authorizedCanonicalRoots: Set<String> = []
         if let registration {
             do {
-                let handle = try await runtime.routingCoordinator.resolveReadContext(connection: registration)
-                guard let workspace = await runtime.contextStore.workspaceSnapshot(handle.context.workspaceID) else {
-                    hasAuthoritativeRoutingContext = false
-                    throw DomainReadContextResolutionError.contextUnavailable
-                }
-                workspaceID = handle.context.workspaceID
-                workspaceRevision = handle.workspaceRevision
-                authorizedCanonicalRoots = Set(workspace.document.metadata.repoPaths.compactMap {
+                let resolved = try await runtime.routingCoordinator.resolveReadContextWithWorkspace(connection: registration)
+                workspaceID = resolved.handle.context.workspaceID
+                workspaceRevision = resolved.handle.workspaceRevision
+                authorizedCanonicalRoots = Set(resolved.workspace.document.metadata.canonicalLoadableRepoPaths.compactMap {
                     DomainMutationPathFence.canonicalPath($0)
                 })
             } catch {

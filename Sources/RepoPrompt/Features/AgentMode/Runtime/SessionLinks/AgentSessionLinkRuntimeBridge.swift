@@ -5,6 +5,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptPersistence
 import RepoPromptSettingsCore
 
 // The process-wide runtime bridge between the MCP tool surface, the domain link authority, and
@@ -18,6 +19,12 @@ import RepoPromptSettingsCore
 // `AgentModeViewModel` extensions. Invariants: both live endpoint incarnations are revalidated
 // around every suspension point; nothing here authorizes anything the authority did not lease; and
 // unlink/revocation is the hard gate with no attention exception.
+
+extension DomainAgentSessionLinkLease {
+    nonisolated var activityLink: AgentSessionLinkActivityRecorder.Link {
+        .init(id: linkID, generation: linkGeneration, observer: observer.sessionID, target: target.sessionID)
+    }
+}
 
 struct AgentSessionLinkModelReceipt {
     let modelID: String
@@ -162,13 +169,32 @@ protocol PreparedAgentSessionRuntimeRegistry: AnyObject {
     func finishPreparedRuntimeVisit(_ sessionID: UUID)
     func releasePreparedOversightOwnerForVisit(sessionID: UUID, preparingReplacement: Bool) async -> Bool
     func queuePreparedRuntimeVisit(_ sessionID: UUID, resume: @escaping @MainActor () async -> Void)
+    func beginRuntimeVisitIntent(_ sessionID: UUID) -> UUID?
+    func isRuntimeVisitIntentCurrent(_ sessionID: UUID, intent: UUID?) -> Bool
+    func queuePreparedRuntimeVisit(_ sessionID: UUID, intent: UUID?, resume: @escaping @MainActor () async -> Void)
     func beginPreparedOversightPreparation(_ id: UUID)
     func endPreparedOversightPreparation(_ id: UUID)
     func prepareScopedSavedTarget(_ sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool
 }
 
+extension PreparedAgentSessionRuntimeRegistry {
+    func beginRuntimeVisitIntent(_ sessionID: UUID) -> UUID? {
+        nil
+    }
+
+    func isRuntimeVisitIntentCurrent(_ sessionID: UUID, intent: UUID?) -> Bool {
+        true
+    }
+
+    func queuePreparedRuntimeVisit(_ sessionID: UUID, intent: UUID?, resume: @escaping @MainActor () async -> Void) {
+        queuePreparedRuntimeVisit(sessionID, resume: resume)
+    }
+}
+
 @MainActor
 protocol AgentSessionLinkEndpointHost: AnyObject {
+    func retryRetainedAgentHostDrain(warningID: String) async
+
     /// Exact bounded retained-input lookup. Metadata-only lifecycle calls never copy text.
     func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot?
 
@@ -476,9 +502,8 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
     /// Synchronous liveness of both endpoint incarnations of one send, plus the target window's
     /// teardown state, answered in a single MainActor pass.
     ///
-    /// The transaction runs on the *target's* view model, which can see only its own window. Observer
-    /// liveness and the target window's real closing state are therefore facts only the host that
-    /// owns every window can supply. Reading them must never focus, activate, or switch a window.
+    /// The host supplies observer liveness and target closing state to the target writer.
+    /// Reading these facts must never focus, activate, or switch a window.
     func agentSessionLinkSendLiveness(
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity
@@ -592,6 +617,8 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
 /// topology at all. The defaults are the conservative ones: no descriptors, no discovery level, and a
 /// pending topology, which together mean automatic restoration never runs against such a host.
 extension AgentSessionLinkEndpointHost {
+    func retryRetainedAgentHostDrain(warningID _: String) async {}
+
     func agentSessionLinkWillActivate(_: DomainAgentSessionLinkEndpointIdentity) async {}
 
     /// Full choice discovery remains rich by default; cheap topology discovery is explicit.
@@ -1830,6 +1857,9 @@ final class AgentSessionLinkRuntimeBridge {
             for chain in Array(chains.values) {
                 await chain.tail?.value
             }
+            // Tests that inspect projected rows or passive notices join the downstream work
+            // explicitly. Agent reads join the target publication alone.
+            await refreshTask?.value
         }
 
         func test_refreshStatus(sessionIDs: Set<UUID>) async {
@@ -1856,6 +1886,32 @@ final class AgentSessionLinkRuntimeBridge {
     #endif
 
     // MARK: - Durable intent store
+
+    private(set) var activityRecorder: AgentSessionLinkActivityRecorder?
+
+    func installActivityRecorder(_ recorder: AgentSessionLinkActivityRecorder) {
+        activityRecorder = recorder
+    }
+
+    func recordAcceptedWake(_ claim: AgentSessionLinkOutboundPromptClaim, at acceptedAt: Date) {
+        guard let activityRecorder, let passive = claim.passive else { return }
+        let links = passive.receipt.deliveredStatuses.map {
+            AgentSessionLinkActivityRecorder.Link(
+                id: $0.reference.linkID, generation: $0.reference.generation,
+                observer: claim.observerSessionID, target: $0.targetEndpoint.sessionID
+            )
+        } + passive.deliveredAttentionLinks.map {
+            AgentSessionLinkActivityRecorder.Link(
+                id: $0.reference.linkID, generation: $0.reference.generation,
+                observer: claim.observerSessionID, target: $0.targetSessionID
+            )
+        }
+        activityRecorder.record(.wake, links: links, at: acceptedAt)
+    }
+
+    private func recordInstruction(_ lease: DomainAgentSessionLinkLease, at acceptedAt: Date) {
+        activityRecorder?.record(.instruction, links: [lease.activityLink], at: acceptedAt)
+    }
 
     /// Installs (or clears) the durable intent store this process uses.
     ///
@@ -1977,8 +2033,8 @@ final class AgentSessionLinkRuntimeBridge {
     }
 
     /// Records a bounded, identifier-free warning and repaints every window.
-    func reportPersistenceWarning(id: String, message: String) {
-        guard persistencePresentation.appendWarning(id: id, message: message) else {
+    func reportPersistenceWarning(id: String, message: String, canRetrySessionSettlement: Bool = false) {
+        guard persistencePresentation.appendWarning(id: id, message: message, canRetrySessionSettlement: canRetrySessionSettlement) else {
             publishPersistencePresentation()
             return
         }
@@ -1992,6 +2048,12 @@ final class AgentSessionLinkRuntimeBridge {
     func dismissPersistenceWarnings(ids: Set<String>) {
         guard persistencePresentation.dismissWarnings(ids: ids) else { return }
         publishPersistencePresentation()
+    }
+
+    func retrySessionSettlement(warningID: String) async {
+        guard !isFrozenForTermination,
+              persistencePresentation.warnings.contains(where: { $0.id == warningID && $0.canRetrySessionSettlement }) else { return }
+        await host?.retryRetainedAgentHostDrain(warningID: warningID)
     }
 
     /// One of the few permitted cleanup retry triggers.
@@ -2370,6 +2432,10 @@ final class AgentSessionLinkRuntimeBridge {
                 linkID: notice.linkID,
                 generation: notice.generation
             )
+            let activityLink = AgentSessionLinkActivityRecorder.Link(
+                id: notice.linkID, generation: notice.generation,
+                observer: notice.observerSessionID, target: notice.targetSessionID
+            )
             // Read from the caller's *pre-hop* capture, never from the mutable table. Every
             // invalidation entry point crosses at least one reentrant actor hop before it gets here,
             // and a concurrent Stop, re-add, or rebind can remove or replace this reference's
@@ -2412,6 +2478,12 @@ final class AgentSessionLinkRuntimeBridge {
                     ifCurrent: token,
                     assertedAt: bookkeeping.assertionGeneration
                 )
+                switch receipt.outcome {
+                case .applied, .unchanged, .absent:
+                    self.activityRecorder?.retire(activityLink)
+                case .tokenMismatch, .writeFailed, .blocked:
+                    break
+                }
                 #if DEBUG
                     await self.test_afterDurableIntentRemoval?()
                 #endif
@@ -2656,7 +2728,8 @@ final class AgentSessionLinkRuntimeBridge {
         token: AgentSessionOversightIntentToken?,
         assertedAt generation: UInt64?,
         proof: AgentSessionOversightRestorationProof? = nil,
-        expectedEndpoints: AddEndpointExpectations = AddEndpointExpectations(observer: nil, target: nil)
+        expectedEndpoints: AddEndpointExpectations = AddEndpointExpectations(observer: nil, target: nil),
+        preservingActivity: Bool
     ) async -> EstablishmentResult {
         let key = EstablishmentKey(
             pair: pair,
@@ -2722,6 +2795,17 @@ final class AgentSessionLinkRuntimeBridge {
             expectedEndpoints: expectedEndpoints,
             preserveOnExpectationMismatch: false
         )
+        if case .added = outcome.outcome, let reference = outcome.reference {
+            activityRecorder?.bind(
+                .init(
+                    id: reference.linkID,
+                    generation: reference.generation,
+                    observer: pair.observerSessionID,
+                    target: pair.targetSessionID
+                ),
+                preservingHistory: preservingActivity
+            )
+        }
         if establishmentTasks[key] == task {
             establishmentTasks.removeValue(forKey: key)
             if expectedEndpoints.laneCreationActivation != nil {
@@ -3156,7 +3240,8 @@ final class AgentSessionLinkRuntimeBridge {
             token: token,
             assertedAt: assertionGeneration,
             proof: proof,
-            expectedEndpoints: expectedEndpoints
+            expectedEndpoints: expectedEndpoints,
+            preservingActivity: token != nil && !insertedDurableIntent
         )
         let outcome = establishment.outcome
         // Settles a deferred delegated reassertion: an established link retires the pending cleanup
@@ -4272,6 +4357,11 @@ final class AgentSessionLinkRuntimeBridge {
         }
 
         launchCoordinator?.noteRevocation(pair: pair, assertedAt: mapped.assertionGeneration, preservesIntent: false)
+        // The saved link can be stopped after its runtime reference was already parked on close.
+        activityRecorder?.retire(.init(
+            id: reference.linkID, generation: reference.generation,
+            observer: pair.observerSessionID, target: pair.targetSessionID
+        ))
         // Token A is gone from disk. Settle its establishment first so an in-flight activation
         // cannot leave its grant behind the removal, then retire only the expected reference.
         await settleEstablishment(pair: pair, token: token)
@@ -4334,7 +4424,8 @@ final class AgentSessionLinkRuntimeBridge {
             }
             await reconcile(
                 after: [notice],
-                capturedBookkeeping: settlesDurableIntent ? capturedBookkeeping : [:]
+                capturedBookkeeping: capturedBookkeeping,
+                settlesDurableIntent: settlesDurableIntent
             )
             return true
         }
@@ -4506,7 +4597,8 @@ final class AgentSessionLinkRuntimeBridge {
     private func reconcile(
         after notices: [DomainAgentSessionLinkRevocationNotice],
         capturedBookkeeping: [DomainAgentSessionLinkReference: ReferenceBookkeeping],
-        refreshingProjections: Bool = true
+        refreshingProjections: Bool = true,
+        settlesDurableIntent: Bool = true
     ) async {
         for notice in notices {
             let reference = DomainAgentSessionLinkReference(
@@ -4516,6 +4608,21 @@ final class AgentSessionLinkRuntimeBridge {
             // Seen state is generation-qualified: a fresh re-add of the same pair baselines against
             // current activity instead of inheriting an acknowledgement made under removed authority.
             monitorSeenByReference.removeValue(forKey: reference)
+            AgentSessionLinkExecutionRuntime.cancelRunStartedByRevokedLink(notice)
+            // The exact grant already ended. A saved relationship's history ends only when
+            // its token-qualified retirement succeeds.
+            let hasDurableIntent = capturedBookkeeping[reference]?.token != nil
+            let preservesActivity = hasDurableIntent || !settlesDurableIntent || isFrozenForTermination
+                || Self.durableIntentPolicy(for: notice.reason) == .preserveIntent
+            activityRecorder?.retire(
+                .init(
+                    id: notice.linkID,
+                    generation: notice.generation,
+                    observer: notice.observerSessionID,
+                    target: notice.targetSessionID
+                ),
+                removingHistory: !preservesActivity
+            )
             // Retire only the disclosure lease before durable settlement can suspend. A proof
             // completed just before this known revocation must not survive its disk-write hop.
             if let observer = notice.observerEndpoint {
@@ -4530,7 +4637,9 @@ final class AgentSessionLinkRuntimeBridge {
         // Runs before the projection work so a revoked link's saved row is already gone by the time
         // the surviving endpoint repaints. Authority was revoked before this call, so a disk failure
         // here can only affect what comes back next launch, never what is operable now.
-        await settleDurableIntent(after: notices, capturedBookkeeping: capturedBookkeeping)
+        if settlesDurableIntent {
+            await settleDurableIntent(after: notices, capturedBookkeeping: capturedBookkeeping)
+        }
         await reconcile(afterTargetSessions: Set(notices.map(\.targetSessionID)))
         await pruneKnownEndpoints(sessionIDs: touched)
         if refreshingProjections {
@@ -4678,9 +4787,13 @@ final class AgentSessionLinkRuntimeBridge {
         if chain.scheduledFrame == nil, facts == nil, lastPublishedSnapshotBySession[sessionID] == snapshot { return }
         // Deduplicate the pair. Private settlement advancement is not public activity/readiness.
         guard chain.scheduledFrame?.snapshot != snapshot || chain.scheduledFrame?.runFacts != facts else { return }
-        let publicChanged = lastPublishedSnapshotBySession[sessionID]?.hasSamePublishedState(as: snapshot) != true
+        let previousSnapshot = lastPublishedSnapshotBySession[sessionID]
+        let publicChanged = previousSnapshot?.hasSamePublishedState(as: snapshot) != true
         lastPublishedSnapshotBySession[sessionID] = snapshot
-        if publicChanged, snapshot.idleForSend {
+        let readOnlyBlocker = AgentSessionLinkDeliveryReadiness.BlockReason.targetSubscriptionReadOnly.rawValue
+        let becameReadOnly = snapshot.board.sendBlockers.contains(readOnlyBlocker)
+            && previousSnapshot?.board.sendBlockers.contains(readOnlyBlocker) != true
+        if publicChanged, snapshot.idleForSend || becameReadOnly {
             notePendingSendReadiness(forTargetSession: sessionID)
         }
         let sequence = allocateSourcePublicationSequence(for: sessionID)
@@ -4721,7 +4834,9 @@ final class AgentSessionLinkRuntimeBridge {
             guard chains[sessionID] === chain, chain.scheduledFrame?.sourceSequence == sequence,
                   chain.endpoint == endpoint, self.host === host,
                   !isFrozenForTermination else { return }
-            await requestProjectionRefresh(.sessions(Set(observers)))
+            // Readiness and status are already committed. UI and prompt projections may
+            // converge independently of the next target publication and of wait callers.
+            _ = enqueueProjectionRefresh(.sessions(Set(observers)))
         }
     }
 
@@ -4738,11 +4853,12 @@ final class AgentSessionLinkRuntimeBridge {
     /// Scopes merge rather than overwrite: a status-only refresh queued behind a membership change
     /// must not narrow that pending full rebuild.
     private func requestProjectionRefresh(_ scope: ProjectionRefreshScope = .full) async {
+        await enqueueProjectionRefresh(scope).value
+    }
+
+    private func enqueueProjectionRefresh(_ scope: ProjectionRefreshScope) -> Task<Void, Never> {
         pendingRefreshScope = pendingRefreshScope?.merged(with: scope) ?? scope
-        if let refreshTask {
-            await refreshTask.value
-            return
-        }
+        if let refreshTask { return refreshTask }
         let task = Task { [weak self] in
             guard let self else { return }
             while let scope = pendingRefreshScope {
@@ -4752,7 +4868,7 @@ final class AgentSessionLinkRuntimeBridge {
             refreshTask = nil
         }
         refreshTask = task
-        await task.value
+        return task
     }
 
     private func performProjectionRefresh(_ scope: ProjectionRefreshScope) async {
@@ -5997,6 +6113,9 @@ final class AgentSessionLinkRuntimeBridge {
                 return true
             }
         )
+        if case .submitted = outcome {
+            recordInstruction(lease, at: now())
+        }
         return .responded(outcome)
     }
 
@@ -6477,11 +6596,16 @@ final class AgentSessionLinkRuntimeBridge {
         }
     }
 
+    struct AttentionObserverCandidate: Equatable {
+        let sessionID: UUID
+        let displayName: String?
+    }
+
     enum AttentionRequestDisposition: Equatable {
         case accepted(hasWaitingOn: Bool)
         case atCapacity
         /// Candidate UUIDs are present only when the caller omitted `observer_session_id`.
-        case ambiguous(candidateObserverSessionIDs: [UUID]?, omittedCandidateCount: Int)
+        case ambiguous(candidates: [AttentionObserverCandidate]?, omittedCandidateCount: Int)
         case denied
         case shuttingDown
     }
@@ -6513,7 +6637,11 @@ final class AgentSessionLinkRuntimeBridge {
         case let .success(value):
             authorization = value
         case let .failure(error):
-            return Self.attentionDisposition(for: error, selectorWasOmitted: observerSessionID == nil)
+            return attentionDisposition(
+                for: error,
+                selectorWasOmitted: observerSessionID == nil,
+                liveEndpoints: initialLiveEndpoints
+            )
         }
 
         // An active inverse grant can precede this bridge's observer-local baseline publication.
@@ -6569,7 +6697,11 @@ final class AgentSessionLinkRuntimeBridge {
             authorization,
             liveEndpoints: currentLiveEndpoints
         ) {
-            return Self.attentionDisposition(for: error, selectorWasOmitted: observerSessionID == nil)
+            return attentionDisposition(
+                for: error,
+                selectorWasOmitted: observerSessionID == nil,
+                liveEndpoints: currentLiveEndpoints
+            )
         }
         guard !isFrozenForTermination else { return .shuttingDown }
 
@@ -6601,15 +6733,22 @@ final class AgentSessionLinkRuntimeBridge {
             return .denied
         }
         let previousQueueRevision = notices.snapshot.queueRevision
+        let requestedAt = now()
         let result = notices.requestAttention(
             reference: authorization.reference,
             targetEndpoint: authorization.target,
             targetSessionID: authorization.target.sessionID,
             linkSetRevision: authorization.observerLinkSetRevision,
-            requestedAt: now()
+            requestedAt: requestedAt
         )
         switch result {
         case .accepted:
+            activityRecorder?.record(.attention, links: [.init(
+                id: authorization.reference.linkID,
+                generation: authorization.reference.generation,
+                observer: authorization.observer.sessionID,
+                target: authorization.target.sessionID
+            )], at: requestedAt)
             passiveNoticesByObserver[authorization.observer] = notices
             if notices.snapshot.queueRevision != previousQueueRevision {
                 publishPassiveNotices(notices.snapshot, to: authorization.observer)
@@ -6664,20 +6803,35 @@ final class AgentSessionLinkRuntimeBridge {
         return candidates
     }
 
-    private static func attentionDisposition(
+    private func attentionDisposition(
         for error: DomainAgentSessionLinkAuthority.RequestAttentionAuthorizationError,
-        selectorWasOmitted: Bool
+        selectorWasOmitted: Bool,
+        liveEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>
     ) -> AttentionRequestDisposition {
         switch error {
         case .denied:
-            .denied
+            return .denied
         case let .ambiguousObserver(candidateObserverSessionIDs, omittedCandidateCount):
-            .ambiguous(
-                candidateObserverSessionIDs: selectorWasOmitted ? candidateObserverSessionIDs : nil,
-                omittedCandidateCount: selectorWasOmitted ? omittedCandidateCount : 0
-            )
+            guard selectorWasOmitted else {
+                return .ambiguous(candidates: nil, omittedCandidateCount: 0)
+            }
+            let endpointsBySessionID = Dictionary(grouping: liveEndpoints, by: \.sessionID)
+            let candidates = candidateObserverSessionIDs.map { sessionID in
+                // A UUID shared by multiple live endpoints cannot identify the authorized name source.
+                guard let endpoints = endpointsBySessionID[sessionID], endpoints.count == 1,
+                      let endpoint = endpoints.first,
+                      let candidate = host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false),
+                      candidate.domainEndpoint == endpoint,
+                      let name = DomainAgentSessionLinkTextBudget.normalized(
+                          candidate.displayName,
+                          maxBytes: DomainAgentSessionLinkTextBudget.displayNameMaxBytes
+                      ), !name.isEmpty
+                else { return AttentionObserverCandidate(sessionID: sessionID, displayName: nil) }
+                return AttentionObserverCandidate(sessionID: sessionID, displayName: name)
+            }
+            return .ambiguous(candidates: candidates, omittedCandidateCount: omittedCandidateCount)
         case .runtimeShuttingDown:
-            .shuttingDown
+            return .shuttingDown
         }
     }
 
@@ -6932,6 +7086,16 @@ final class AgentSessionLinkRuntimeBridge {
         await reconcile(after: notices, capturedBookkeeping: capturedBookkeeping)
     }
 
+    /// Synchronous endpoint fence for preparation and commits that already own consent.
+    func exactOverseeRequesterIsCurrent(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard !isFrozenForTermination, !Task.isCancelled,
+              let candidate = host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false),
+              candidate.domainEndpoint == endpoint else { return false }
+        return AgentSessionLinkEndpointEligibility.addDisabledReason(
+            candidate.eligibilityInput, roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
+        ) == nil
+    }
+
     /// Resolves and re-checks the caller for a targetless operation.
     ///
     /// `list` presents no per-target proof, so without this it would remain callable by an observer
@@ -7027,14 +7191,15 @@ final class AgentSessionLinkRuntimeBridge {
             return chain
         }
         await host.agentSessionLinkRefreshSubagentCensus(for: targets.map(\.candidate))
-        for chain in owners {
-            guard chains[chain.endpoint.sessionID] === chain else { continue }
+        let publications = owners.compactMap { chain -> Task<Void, Never>? in
+            guard chains[chain.endpoint.sessionID] === chain else { return nil }
             let candidate = host.agentSessionLinkCandidate(for: chain.endpoint, includeLocation: false)
             // No suspension between the exact host read and ownership-guarded sampling.
             publishTargetSnapshot(endpoint: chain.endpoint, originatingChain: chain, lookup: .resolved(candidate))
+            return chain.tail
         }
-        for chain in owners {
-            await chain.tail?.value
+        for publication in publications {
+            await publication.value
         }
     }
 
@@ -7090,7 +7255,7 @@ final class AgentSessionLinkRuntimeBridge {
     }
 
     /// Bounded, event-driven wait. The authority owns one-waiter admission and atomic multi-target
-    /// slot reservation; this is a pure forward so the service never holds the authority itself.
+    /// slot reservation; record the observation only once the authority admits it.
     func wait(
         requests: [DomainAgentSessionLinkWaitRequest],
         until predicate: DomainAgentSessionLinkWaitPredicate,
@@ -7101,8 +7266,14 @@ final class AgentSessionLinkRuntimeBridge {
             // A post-acceptance request must not overtake the already-installed actor forwarding.
             await localInputReleaseTasks[observerInput.endpoint]?.value
         }
+        let onAdmission: (@Sendable () -> Void)? = activityRecorder.map { recorder in
+            { @Sendable in
+                recorder.record(.watch, links: requests.map(\.lease.activityLink))
+            }
+        }
         return await authority.wait(
-            requests: requests, until: predicate, timeoutSeconds: timeoutSeconds, observerInput: observerInput
+            requests: requests, until: predicate, timeoutSeconds: timeoutSeconds,
+            observerInput: observerInput, onAdmission: onAdmission
         )
     }
 
@@ -7491,6 +7662,9 @@ final class AgentSessionLinkRuntimeBridge {
                 compactionRunsInBackground: includeCompactionStatus ? delivery.compactionRunsInBackground : false
             )
             await authority.completeSend(reservation: reservation, receipt: receipt)
+            if delivery.deliveryState != .runStartFailed {
+                recordInstruction(target.lease, at: delivery.acceptedAt)
+            }
             publishTargetSnapshot(forTargetSession: target.lease.target.sessionID)
             notePendingSendLedgerSettled(on: target.lease.reference)
             return .receipt(receipt)
@@ -7662,6 +7836,9 @@ final class AgentSessionLinkRuntimeBridge {
         switch outcome {
         case let .settled(receipt):
             await authority.completeStop(reservation: reservation, receipt: receipt)
+            if receipt.result == .stopped {
+                recordInstruction(target.lease, at: receipt.settledAt)
+            }
             publishTargetSnapshot(forTargetSession: targetEndpoint.sessionID)
             notePendingSendLedgerSettled(on: target.lease.reference)
             return .receipt(receipt)
@@ -8083,7 +8260,7 @@ final class AgentSessionLinkRuntimeBridge {
                 // waits for the next accepted readiness publication rather than retrying on a timer.
                 park(.targetReadiness, failure: failure)
             case .persistenceFailed, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
-                 .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
+                 .providerHandoverDoesNotFit, .providerHandoverNeedsReview, .targetSubscriptionReadOnly:
                 // Terminal for this entry. `persistence_failed` is retryable by the caller, but only
                 // by explicitly queuing again — never by a background loop over failing storage.
                 clear(.failed(failure))
@@ -8162,10 +8339,7 @@ final class AgentSessionLinkRuntimeBridge {
 
     // MARK: Drain triggers
 
-    /// Readiness trigger: an accepted publication reporting this target will now take a send.
-    ///
-    /// Event-driven by construction — it runs only from an accepted (deduplicated) target
-    /// publication, so an unchanged target produces no drains at all and nothing polls.
+    /// A changed target publication can resume delivery or settle input when a target becomes read-only.
     private func notePendingSendReadiness(forTargetSession sessionID: UUID) {
         let references = pendingSendsByReference
             .filter { $0.value.targetSessionID == sessionID }
@@ -8655,7 +8829,8 @@ final class AgentSessionLinkRuntimeBridge {
         // No suspension from the stable inventory/authorization fence through count and reserve.
         let ticket = UUID()
         let admittedCount = admittedLaneCount(creatorSessionID: creatorID, linkedIDs: linkedIDs)
-        guard delegationScopes.authorization.admitsAdditionalLane(admittedLaneCount: admittedCount)
+        let laneAdmission = delegationScopes.authorization.laneAdmissionDecision(admittedLaneCount: admittedCount)
+        guard laneAdmission.admitted
         else { return .refused(.laneLimitReached, laneCount: admittedCount) }
         laneCreationCapReservations[creatorID, default: [:]][ticket] = .pending
         laneCreationCapGeneration[creatorID, default: 0] &+= 1
@@ -8669,7 +8844,8 @@ final class AgentSessionLinkRuntimeBridge {
         return await performLaneCreation(
             observerEndpoint: observerEndpoint, callerBasis: callerBasis, request: request, selection: selection,
             destinationWindowID: destination.windowID, workspaceID: destination.workspaceID,
-            workspaceName: destination.workspaceName, reservationTicket: ticket
+            workspaceName: destination.workspaceName, reservationTicket: ticket,
+            laneQuotaWaived: laneAdmission.quotaWaived
         )
     }
 
@@ -8681,7 +8857,8 @@ final class AgentSessionLinkRuntimeBridge {
         destinationWindowID: Int,
         workspaceID: UUID,
         workspaceName: String,
-        reservationTicket: UUID
+        reservationTicket: UUID,
+        laneQuotaWaived: Bool
     ) async -> AgentSessionLaneCreateReceipt {
         guard !isFrozenForTermination, !Task.isCancelled, let host else {
             return .refused(.shuttingDown)
@@ -8727,6 +8904,7 @@ final class AgentSessionLinkRuntimeBridge {
                     sessionName: request.sessionName, linked: false, reason: reason, firstTask: .none,
                     laneCount: linkedCreatedLaneIDs(creatorSessionID: observerEndpoint.sessionID).ids.count
                 )
+                receipt.laneQuotaWaived = laneQuotaWaived
                 receipt.workspaceName = workspaceName
             } else {
                 receipt = .refused(reason)
@@ -8779,6 +8957,7 @@ final class AgentSessionLinkRuntimeBridge {
                 reason: reason, firstTask: firstTask, laneCount: count
             )
             value.firstTaskReason = firstTaskReason
+            value.laneQuotaWaived = laneQuotaWaived
             value.workspaceName = workspaceName
             return value
         }
@@ -9326,7 +9505,8 @@ extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorD
                 pair: currentPair,
                 token: currentToken,
                 assertedAt: generation,
-                proof: proof
+                proof: proof,
+                preservingActivity: true
             )
         }
     }

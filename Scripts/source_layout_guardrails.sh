@@ -765,8 +765,8 @@ print_matches \
 # class (AgentTabSession) and uses provider-neutral domain terminal command
 # vocabulary directly.
 terminal_session_neutral_files=(
-  "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentRunTerminalSessionBinding.swift"
-  "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentRunTerminalCommitBarrier.swift"
+  "Sources/RepoPromptAgentRuntime/AgentRunTerminalSessionBinding.swift"
+  "Sources/RepoPromptAgentRuntime/AgentRunTerminalCommitBarrier.swift"
 )
 for path in "${terminal_session_neutral_files[@]}"; do
   if [[ ! -f "$path" ]]; then
@@ -859,10 +859,13 @@ allowed_tracked_docs=(
   "docs/architecture/oracle-attachments.md"
   "docs/architecture/oracle-groups-rewrite.md"
   "docs/architecture/provider-plugins.md"
+  "docs/architecture/remote-control.md"
+  "docs/architecture/remote-iroh-transport.md"
   "docs/architecture/routing-profile-publication.md"
   "docs/architecture/settings-persistence.md"
   "docs/architecture/self-compact-native-note-delivery.md"
   "docs/architecture/source-layout.md"
+  "docs/architecture/workspace-colors.md"
   "docs/architecture/xcode-workspace.md"
   "docs/designs/cross-restart-durability-root-search-cas-2026-06-25.md"
   "docs/mcp-progress.md"

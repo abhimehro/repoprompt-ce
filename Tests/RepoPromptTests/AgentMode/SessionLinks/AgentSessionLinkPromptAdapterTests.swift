@@ -1039,7 +1039,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             await links.agentSessionLinkPerformSteer(
                 to: candidate, request: request,
                 liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
-                commitAuthorization: { .committed }, environment: environment
+                commitAuthorization: { .committed }
             )
         }
         defer {
@@ -1084,7 +1084,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         let pendingKind = session.codexPendingTurnKind
         gate.release()
         let outcome = await send.value
-        await links.drainPendingManagedInputEffects(for: session)
+        await original.writer.scope.messageDelivery.drain(for: ObjectIdentifier(session))
         if reacquire {
             XCTAssertEqual(outcome, .blocked(.steerUnconfirmed))
             XCTAssertTrue(fixture.startedTurns.isEmpty, "A stale producer must not start/fallback into its successor")
@@ -1742,6 +1742,78 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         )
         XCTAssertEqual(fixture.startedTurns.count(where: { $0.hasPrefix("queued instruction") }), 1)
         MonitorSupplementAssertions.assertNotPersisted(in: fixture.session)
+    }
+
+    func testLocalCodexStartDiscardsManagedMetadataRevokedDuringPermissionPreparation() async throws {
+        #if DEBUG
+            let fixture = try makeFixture()
+            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+            let observer = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+            let target = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID())
+            let authority = DomainAgentSessionLinkAuthority(identity: .init(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast
+            ))
+            let observation = DomainAgentSessionObservationSnapshot(
+                sessionID: target.sessionID, displayName: "Managed worker", providerDisplayName: nil,
+                status: .idle, board: .empty, idleForSend: true, pendingInteractionKind: nil,
+                latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: .distantPast
+            )
+            guard case let .reserved(reservation, _) = await authority.reserveLink(observer: observer, target: target),
+                  case let .activated(activation) = await authority.activateLink(
+                      reservation: reservation, initialSnapshot: observation, sourcePublicationSequence: 1
+                  )
+            else { return XCTFail("Expected an active Manage grant") }
+            let reference = DomainAgentSessionLinkReference(linkID: activation.grant.id, generation: activation.grant.generation)
+            let links = fixture.viewModel.linkExecutionRuntime
+            links.agentSessionLinkPublishPromptInventory(.init(
+                observerSessionID: observer.sessionID, linkSetRevision: 2,
+                items: [.init(targetSessionID: target.sessionID, displayName: "Managed worker", capabilityNames: ["manage", "poll"], reference: reference)]
+            ), to: observer)
+            links.agentSessionLinkPublishPassiveStatusNotices(.init(
+                observerEndpoint: observer, queueEpoch: UUID(), queueRevision: 1, linkSetRevision: 2,
+                isEnabled: true, isDeliverable: true,
+                entries: [.init(
+                    reference: reference, targetEndpoint: target, targetSessionID: target.sessionID,
+                    displayName: "Managed worker", fromStatus: .running, toStatus: .idle,
+                    changeSequence: 1, managedMetadata: .init(observation)
+                )],
+                unacknowledgedOverflowCount: 0, overflowProduced: 0
+            ), to: observer)
+            let permissionGate = TestReleaseFence(name: "local Codex permission preparation")
+            fixture.controller.setTurnPermissionPreparationGate(permissionGate)
+            var proofCalls = 0
+            fixture.viewModel.test_agentSessionLinkManagedMetadataProof = { observer, requirements in
+                proofCalls += 1
+                XCTAssertFalse(Task.isCancelled, "The ordinary local send remains live after revocation")
+                XCTAssertEqual(requirements.map(\.reference), [reference])
+                return await authority.managedObservationAuthorizations(observer: observer, requirements: requirements)
+            }
+            let ownership = fixture.session.beginRunAttempt(source: "test.codex.permission.revocation")
+            let message = "Continue the local task"
+            let sending = Task { @MainActor in
+                await fixture.coordinator.test_sendCodexNativeMessage(
+                    session: fixture.session, ownership: ownership, text: message, attachments: []
+                )
+            }
+            defer {
+                permissionGate.release()
+                sending.cancel()
+                fixture.controller.setTurnPermissionPreparationGate(nil)
+                fixture.viewModel.test_agentSessionLinkManagedMetadataProof = nil
+            }
+            guard await permissionGate.waitUntilEntered() else { return XCTFail("Permission preparation did not suspend") }
+            XCTAssertEqual(proofCalls, 0, "Authorization proof must follow permission-store I/O")
+            XCTAssertTrue(fixture.startedTurns.isEmpty)
+            guard case .revoked = await authority.revoke(
+                linkID: reference.linkID, generation: reference.generation, reason: .userRequested
+            ) else { return XCTFail("Manage grant did not revoke") }
+            permissionGate.release()
+
+            let outcome = await sending.value
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertEqual(proofCalls, 1)
+            XCTAssertEqual(fixture.startedTurns, [message], "Revoked managed bytes must never reach the provider")
+        #endif
     }
 
     func testQueuedFallbackManagedOnlyProofRechecksRouteBeforePhysicalStart() async throws {
@@ -4503,7 +4575,30 @@ private actor MonitorRemovalConnection: MCPServerConnection {
     func sendProgress(tool _: String, kind _: RepoPromptProgressKind, stage _: String, message _: String) async {}
 }
 
-actor MonitorFakeNativeController: NativeAgentRuntimeControlling {
+actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingCleanupRetaining {
+    private var ownedRouting: MCPRunRoutingCleanupReceipt?
+    private var routeInstallation: Task<Void, Error>?
+    private var connectOwnedRoute: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void)?
+
+    func installOwnedRouteConnector(_ connect: @escaping @MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void) {
+        connectOwnedRoute = connect
+    }
+
+    func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
+        guard let connectOwnedRoute, !receipt.isConsumed else { return false }
+        if ownedRouting == receipt { return true }
+        let previous = ownedRouting
+        let pending = routeInstallation
+        guard previous == nil || previous?.routeOwner === receipt.routeOwner else { return false }
+        ownedRouting = receipt
+        routeInstallation = Task {
+            _ = await pending?.result
+            if let previous { await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: previous) }
+            try await connectOwnedRoute(receipt)
+        }
+        return true
+    }
+
     func emit(_ event: NativeAgentRuntimeEvent) {
         continuation?.yield(event)
     }
@@ -4617,6 +4712,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling {
         if rejectResume, existingSessionID != nil {
             throw NativeAgentRuntimeControllerError.processNotRunning
         }
+        try await routeInstallation?.value
         return NativeAgentRuntimeSessionRef(sessionID: existingSessionID ?? "monitor-native-session")
     }
 
@@ -4699,6 +4795,12 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling {
         configuration.replaceProcess()
         shutdownCount += 1
         continuation?.finish()
+        let installation = routeInstallation
+        let receipt = ownedRouting
+        routeInstallation = nil
+        ownedRouting = nil
+        _ = await installation?.result
+        if let receipt { await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt) }
     }
 
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
@@ -4777,9 +4879,37 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
     private var threadStarted = false
     private var startOrResumeHook: (@Sendable () async -> Void)?
     private var sendGate: TestReleaseFence?
+    private var turnPermissionPreparationGate: TestReleaseFence?
+    private var routingExpectation: (runID: UUID, routeID: Int, owner: MCPHostRouteResources)?
+    private var routingReceipts: [MCPRunRoutingCleanupReceipt] = []
+    private var didShutDown = false
+
+    func expectRouting(runID: UUID, routeID: Int, owner: MCPHostRouteResources) {
+        lock.withLock { routingExpectation = (runID, routeID, owner) }
+    }
+
+    func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
+        lock.withLock {
+            guard let routingExpectation, !didShutDown, !receipt.isConsumed,
+                  receipt.managerIdentity == ObjectIdentifier(ServerNetworkManager.shared),
+                  receipt.runID == routingExpectation.runID, receipt.routeID == routingExpectation.routeID,
+                  receipt.routeOwner === routingExpectation.owner else { return false }
+            if !routingReceipts.contains(receipt) { routingReceipts.append(receipt) }
+            return true
+        }
+    }
 
     func setSendGate(_ gate: TestReleaseFence?) {
         lock.withLock { sendGate = gate }
+    }
+
+    func setTurnPermissionPreparationGate(_ gate: TestReleaseFence?) {
+        lock.withLock { turnPermissionPreparationGate = gate }
+    }
+
+    func prepareUserTurnPermissions() async {
+        let gate = lock.withLock { turnPermissionPreparationGate }
+        await gate?.enterAndWait()
     }
 
     private var startGate: CatalogAuthorityGate?
@@ -4971,7 +5101,17 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
     ) async {}
 
     func shutdown() async {
+        let receipts = lock.withLock {
+            didShutDown = true
+            routingExpectation = nil
+            let receipts = routingReceipts
+            routingReceipts.removeAll()
+            return receipts
+        }
         continuation.finish()
+        for receipt in receipts {
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt)
+        }
     }
 }
 

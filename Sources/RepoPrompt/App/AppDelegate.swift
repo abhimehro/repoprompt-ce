@@ -3,6 +3,7 @@ import Combine
 import Darwin
 import Logging
 import RepoPromptProcess
+import RepoPromptSettingsCore
 import Sparkle
 import SwiftUI
 
@@ -29,6 +30,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             RunLoop.main.perform(inModes: [.common, .modalPanel]) { NSApp.terminate(nil) }
         }
     )
+    private var remoteGatewayController: RemoteGatewayController?
     private let dockMenuController = DockMenuController()
     /// The app delegate retains signal routing so its Dispatch sources remain active for the
     /// entire application lifetime.
@@ -203,6 +205,9 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Start the runtime and publish both application-scoped MCP services before
         // any connection can report a complete catalog. Readiness is observation-only.
         startGlobalMCPServiceRegistration()
+        let remoteGateway = WindowStatesManager.shared.remoteGatewayController
+        remoteGateway.configure(windowStatesManager: WindowStatesManager.shared)
+        remoteGatewayController = remoteGateway
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
             // Request notification authorization
             Task {
@@ -243,8 +248,21 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // Keep the app running if we intentionally backgrounded the last window.
-        !MCPBackgroundModeCoordinator.shared.isBackgrounded
+        Self.shouldTerminateAfterLastWindowClosed(isBackgrounded: MCPBackgroundModeCoordinator.shared.isBackgrounded)
+    }
+
+    static func shouldTerminateAfterLastWindowClosed(isBackgrounded: Bool) -> Bool {
+        !isBackgrounded && !hasUnsettledAgentExecution()
+    }
+
+    /// Closing the last presenter is not Quit. A terminal run state does not acknowledge
+    /// provider teardown, durable save, recovery, or release of the originating resources.
+    static func hasUnsettledAgentExecution(store: AgentSessionRuntimeStore? = nil) -> Bool {
+        let store = store ?? .shared
+        if store.retainedDrains.contains(where: { $0.outcome != .released }) { return true }
+        return store.retainedExecutionHosts.contains { host in
+            host.scope.hasPendingHostEffects || host.scope.sessions.values.contains { !host.scope.settlement(for: $0).isSettled }
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -266,15 +284,18 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // This stops SwiftUI from trying to update views with deallocated objects
         // during the shutdown sequence (fixes EXC_BAD_ACCESS in ObservationRegistrar).
         WindowStatesManager.shared.signalTermination()
+        GlobalSettingsStore.shared.freezeDeferredProfileSavesForTermination()
         ProcessTermination.beginAppTerminationFastPath()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
         // Synchronous oversight freeze, before any async teardown can run: quitting closes every
         // window, and an unfrozen bridge would treat that cascade as ordinary lifecycle and delete
         // exactly the saved oversight the next launch is supposed to restore.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        remoteGatewayController?.stop()
     }
 
     private func prepareForTermination() async {
+        async let profileSaveSettlement: Void = GlobalSettingsStore.shared.settleDeferredProfileSavesForTermination()
         if !AppLaunchConfiguration.current.suppressesWindowPersistence {
             await WindowStatesManager.shared.persistWindowSessionImmediately(reason: "appShouldTerminate")
         }
@@ -306,6 +327,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         await shutdownDomainRuntimeForTermination()
         guard !Task.isCancelled else { return }
         await NotificationService.shared.prepareForTermination()
+        await profileSaveSettlement
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -319,6 +341,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        remoteGatewayController?.stop()
         if !AppLaunchConfiguration.current.suppressesWindowPersistence {
             WindowStatesManager.shared.persistWindowSession(reason: "appWillTerminate")
         }

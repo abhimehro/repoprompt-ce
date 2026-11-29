@@ -149,7 +149,7 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         liveness: @escaping AgentSessionLinkSendLivenessProbe = { liveLiveness },
         commit: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
     ) async -> AgentSessionLinkSendTransactionOutcome {
-        await fixture.viewModel.agentSessionLinkPerformSteer(
+        await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSteer(
             to: fixture.candidate,
             request: request ?? makeRequest(),
             liveness: liveness,
@@ -448,6 +448,68 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         XCTAssertTrue(fixture.session.pendingClaudeSteeringInstructions.isEmpty)
     }
 
+    func testSelfCompactionPhasesRefuseBeforeSubmissionAndReleaseOrdinarySteering() async throws {
+        let fixture = try makeFixture()
+        makeRunning(fixture)
+        let workflow = stageComposerState(fixture)
+        for phase in AgentSelfCompactAttempt.Phase.allCases where phase != .parked {
+            let state = AgentSelfCompactState(active: .init(
+                idempotencyKey: "compact-\(phase.rawValue)", note: "Keep the continuation.", phase: phase
+            ))
+            fixture.session.selfCompactState = state
+            var commitCalls = 0
+            let outcome = await steer(fixture, commit: {
+                commitCalls += 1
+                return .committed
+            })
+            XCTAssertEqual(outcome, .blocked(.targetNotIdle), phase.rawValue)
+            XCTAssertEqual(commitCalls, 0, phase.rawValue)
+            XCTAssertEqual(fixture.session.selfCompactState, state, "A steer must not cancel or park \(phase)")
+            XCTAssertTrue(fixture.session.items.isEmpty)
+            XCTAssertTrue(fixture.session.pendingClaudeSteeringInstructions.isEmpty)
+            XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
+            XCTAssertTrue(fixture.providerLog.messages.isEmpty)
+            assertComposerUntouched(fixture, workflow: workflow)
+        }
+        fixture.session.selfCompactState = .init()
+        guard case let .delivered(delivery) = await steer(fixture) else {
+            return XCTFail("Ordinary steering must resume after self-compaction settles")
+        }
+        XCTAssertEqual(delivery.deliveryState, .queuedInterrupt)
+    }
+
+    func testCompactionBeginningDuringAuthorizationRefusesWithoutMutation() async throws {
+        let fixture = try makeFixture()
+        makeRunning(fixture)
+        let state = AgentSelfCompactState(active: .init(
+            idempotencyKey: "scheduled-at-fence", note: "Continue after compacting."
+        ))
+        let outcome = await steer(fixture, commit: {
+            fixture.session.selfCompactState = state
+            return .committed
+        })
+        XCTAssertEqual(outcome, .blocked(.targetNotIdle))
+        XCTAssertEqual(fixture.session.selfCompactState, state)
+        XCTAssertTrue(fixture.session.items.isEmpty)
+        XCTAssertTrue(fixture.session.pendingClaudeSteeringInstructions.isEmpty)
+        XCTAssertTrue(fixture.providerLog.messages.isEmpty)
+    }
+
+    func testIdleACPBackgroundSettleRefusesBeforeTheFence() async throws {
+        let fixture = try makeFixture()
+        fixture.session.beginACPBackgroundCompactionSettle(duration: 90)
+        var commitCalls = 0
+        let outcome = await steer(fixture, commit: {
+            commitCalls += 1
+            return .committed
+        })
+        XCTAssertEqual(outcome, .blocked(.targetNotIdle))
+        XCTAssertEqual(commitCalls, 0)
+        XCTAssertTrue(fixture.session.items.isEmpty)
+        XCTAssertTrue(fixture.session.isSettlingACPBackgroundCompaction)
+        fixture.session.endACPBackgroundCompactionSettle()
+    }
+
     func testWithdrawnManagementAtTheFenceDeliversNothing() async throws {
         let fixture = try makeFixture()
         makeRunning(fixture)
@@ -488,6 +550,66 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         XCTAssertTrue(fixture.session.items.isEmpty, "no row and no run for a steer past its classification")
         XCTAssertTrue(fixture.session.pendingClaudeSteeringInstructions.isEmpty)
         XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
+    }
+
+    func testSteerCannotFollowSuccessorAttemptOnSameWriterDuringAuthorization() async throws {
+        let fixture = try makeFixture()
+        makeRunning(fixture)
+        let session = fixture.session
+        let original = try XCTUnwrap(session.activeRunOwnership)
+
+        let outcome = await steer(fixture, commit: {
+            _ = session.beginRunAttempt(source: "successor-during-managed-steer")
+            return .committed
+        })
+
+        XCTAssertNotEqual(session.activeRunOwnership, original)
+        XCTAssertEqual(outcome, .blocked(.targetBusy))
+        XCTAssertTrue(session.items.isEmpty)
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+    }
+
+    func testStopFenceChangeDuringAuthorizationRefusesBeforePublication() async throws {
+        let fixture = try makeFixture()
+        makeRunning(fixture)
+
+        let outcome = await steer(fixture, commit: {
+            fixture.session.stopState.invalidateScheduledStarts()
+            return .committed
+        })
+
+        XCTAssertEqual(outcome, .blocked(.targetStopped))
+        XCTAssertTrue(fixture.session.items.isEmpty)
+        XCTAssertTrue(fixture.session.pendingClaudeSteeringInstructions.isEmpty)
+    }
+
+    func testCancelledAuthorizationWaitCannotStageManagedInput() async throws {
+        let fixture = try makeFixture()
+        makeRunning(fixture)
+        let gate = AgentSessionLinkStopSignal<Void>()
+        var enteredAuthorization = false
+        let operation = Task { @MainActor in
+            await steer(fixture, commit: {
+                enteredAuthorization = true
+                await gate.value()
+                return .committed
+            })
+        }
+        addTeardownBlock { @MainActor in
+            operation.cancel()
+            gate.finish(())
+            _ = await operation.value
+        }
+        try await AsyncTestWait.waitUntil("managed authorization suspended") {
+            await MainActor.run { enteredAuthorization }
+        }
+
+        operation.cancel()
+        gate.finish(())
+        let outcome = await operation.value
+        XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
+        XCTAssertTrue(fixture.session.items.isEmpty)
+        XCTAssertTrue(fixture.session.pendingClaudeSteeringInstructions.isEmpty)
     }
 
     func testBetweenStatesRefusesAsBusy() async throws {
@@ -618,6 +740,28 @@ final class AgentSessionLinkSteerAdmissionTests: XCTestCase {
                 Admission.evaluate(readiness: running, runStateIsActive: true, pendingPromptExists: false, route: route),
                 .steer(route)
             )
+        }
+    }
+
+    func testCompactionHoldsRefuseAcrossRunStatesAndPreservePromptPrecedence() {
+        for active in [false, true] {
+            for selfCompact in [false, true] {
+                let readiness = snapshot {
+                    $0.runStateIsActive = active
+                    $0.pendingSelfCompact = selfCompact
+                    $0.backgroundCompactionSettling = !selfCompact
+                }
+                for route: AgentSessionLinkManagedSteerRoute in [.codex, .claudeInterrupt, .acpQueued, .waitingInstruction] {
+                    XCTAssertEqual(AgentSessionLinkSteerAdmission.evaluate(
+                        readiness: readiness, runStateIsActive: active,
+                        pendingPromptExists: false, route: route
+                    ), .blocked(.targetNotIdle))
+                    XCTAssertEqual(AgentSessionLinkSteerAdmission.evaluate(
+                        readiness: readiness, runStateIsActive: active,
+                        pendingPromptExists: true, route: route
+                    ), .blocked(.targetAwaitingInteraction))
+                }
+            }
         }
     }
 
@@ -798,12 +942,15 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
     }
 
     private func fixture(
+        store: AgentSessionRuntimeStore? = nil,
+        inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
+        validateInputResources: (@MainActor (AgentSessionRuntimeStore.Command?) async -> Bool)? = nil,
         inputWorkspace: @escaping @MainActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource? = { _ in nil },
         initialThreadInput: @escaping @MainActor (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput? = { _ in
             .init(workspace: .init(store: WorkspaceFileContextStore(), lookupSource: nil), selection: .init(selectedPaths: []), promptText: nil)
         }
     ) throws -> Fixture {
-        let scope = AgentSessionRuntimeStore().makeScope()
+        let scope = (store ?? AgentSessionRuntimeStore()).makeScope()
         let session = scope.makeSession(tabID: UUID())
         let workspaceID = UUID(), sessionID = UUID()
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
@@ -811,7 +958,8 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         session.hasLoadedPersistedState = true
         session.selectedAgent = .claudeCode
         scope.replaceSessions([session.tabID: session])
-        let links = scope.makeLinkExecution(routeID: 401, commands: .init(
+        let tools = MCPToolExecutionRuntime()
+        let links = scope.makeLinkExecution(routeID: MCPRouteIdentityAllocator.allocateHost().routeID, commands: .init(
             isAvailable: { true }, modelAvailability: { .init() }, workspaceID: { _ in workspaceID },
             input: scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder()),
             workspacePaths: { [] }, inputWorkspace: { session, command in
@@ -824,10 +972,19 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
                 return try await initialThreadInput(session)
             },
             modelDisplayName: { $0.selectedModelRaw },
-            start: { _, _, _, _, _ in XCTFail("Active managed input must not call the legacy start adapter")
+            start: { _, _, _, _, _, _ in XCTFail("Active managed input must not call the legacy start adapter")
                 return nil
             },
-            settleSelfCompact: { _ in }, selfCompactBlocksWake: { _ in false }, selfCompactHoldsWakeAcquisition: { _ in false }
+            settleSelfCompact: { _ in }, selfCompactBlocksWake: { _ in false }, selfCompactHoldsWakeAcquisition: { _ in false },
+            managedInputEnvironment: { _ in
+                .init(
+                    workspaceID: workspaceID,
+                    resourcesAreCurrent: inputResourcesAreCurrent,
+                    settings: .shared,
+                    tools: tools,
+                    validateResources: validateInputResources
+                )
+            }
         ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
         let candidate = AgentSessionLinkEndpointCandidate(
@@ -839,7 +996,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
             roleAllowsOutboundMonitoring: true, displayName: "Runtime input", providerDisplayName: nil,
             locationLabel: nil, restorationReadiness: session.qualifiedRestorationReadiness
         )
-        return Fixture(scope: scope, session: session, links: links, candidate: candidate, tools: MCPToolExecutionRuntime())
+        return Fixture(scope: scope, session: session, links: links, candidate: candidate, tools: tools)
     }
 
     private func environment(
@@ -873,12 +1030,18 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
     )
 
     func testWaitingManagedInputExecutesWithoutPresentationAndKeepsAttribution() async throws {
-        let f = try fixture()
+        let f = try fixture(store: .shared)
         let response = try await waiting(f)
+        addTeardownBlock { @MainActor in
+            f.session.instructionContinuation?.resume(throwing: CancellationError())
+            f.session.instructionWait = nil
+            _ = try? await response.value
+        }
         let request = request()
-        let outcome = await f.links.agentSessionLinkPerformSteer(
-            to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed },
-            environment: environment(f)
+        let host = WindowStatesManager.shared
+        XCTAssertNil(host.window(withID: f.candidate.windowID))
+        let outcome = await host.agentSessionLinkPerformSteer(
+            to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed }
         )
         guard case let .delivered(delivery) = outcome else { return XCTFail("Unexpected outcome: \(outcome)") }
         let delivered = try await response.value
@@ -888,24 +1051,23 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         let row = try XCTUnwrap(f.session.items.first { $0.id == delivery.targetItemID })
         XCTAssertEqual(row.text, request.message)
         XCTAssertEqual(row.crossSessionAttribution, request.attribution)
-        await f.links.drainPendingManagedInputEffects(for: f.session)
-        XCTAssertTrue(f.links.pendingManagedInputEffects.isEmpty)
+        await f.scope.messageDelivery.drain(for: ObjectIdentifier(f.session))
+        XCTAssertFalse(f.scope.messageDelivery.hasPending())
     }
 
     func testResourceRevocationAtLastSecurityAwaitLeavesNoRowOrProviderEffect() async throws {
-        let f = try fixture()
-        let response = try await waiting(f)
         var current = true
+        let f = try fixture(inputResourcesAreCurrent: { current })
+        let response = try await waiting(f)
         let outcome = await f.links.agentSessionLinkPerformSteer(
             to: f.candidate, request: request(), liveness: { Self.live },
             commitAuthorization: { current = false
                 return .committed
-            },
-            environment: environment(f, isCurrent: { current })
+            }
         )
         XCTAssertEqual(outcome, .blocked(.endpointReadiness))
         XCTAssertTrue(f.session.items.isEmpty)
-        XCTAssertTrue(f.links.pendingManagedInputEffects.isEmpty)
+        XCTAssertFalse(f.scope.messageDelivery.hasPending())
         XCTAssertNotNil(f.session.instructionContinuation)
         f.session.instructionContinuation?.resume(throwing: CancellationError())
         f.session.instructionWait = nil
@@ -920,7 +1082,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
                 f.scope.replaceSessions([:])
                 f.scope.replaceSessions([f.session.tabID: f.session])
                 return .committed
-            }, environment: environment(f)
+            }
         )
         XCTAssertEqual(outcome, .blocked(.endpointReadiness))
         XCTAssertTrue(f.session.items.isEmpty)
@@ -934,11 +1096,11 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         let f = try fixture()
         var sibling: AgentTabSession? = f.scope.makeSession(tabID: UUID())
         let retainedSibling = { [weak sibling] in sibling }
-        let join = AgentSessionHostDrainRuntime.EffectJoin.managedInput(f.links)
+        let join = AgentSessionHostDrainRuntime.EffectJoin.messageInput(f.scope)
         let firstGate = AgentSessionLinkStopSignal<Void>()
         let siblingGate = AgentSessionLinkStopSignal<Void>()
-        f.links.retainManagedInputEffect(session: f.session, owner: f.scope) { await firstGate.value() }
-        try f.links.retainManagedInputEffect(session: XCTUnwrap(sibling), owner: f.scope) { await siblingGate.value() }
+        f.scope.retainMessageEffect(for: f.session) { await firstGate.value() }
+        try f.scope.retainMessageEffect(for: XCTUnwrap(sibling)) { await siblingGate.value() }
         XCTAssertTrue(join.hasPending(f.session))
         XCTAssertTrue(try join.hasPending(XCTUnwrap(sibling)))
         XCTAssertTrue(join.hasPendingInScope())
@@ -973,17 +1135,15 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         let ticket = f.session.codexDispatchSerialGate.issueTicket()
         let ownsGate = await f.session.codexDispatchSerialGate.awaitTurn(ticket)
         XCTAssertTrue(ownsGate)
-        let environment = environment(f)
         let request = request()
         let observer = Task { @MainActor in
             await f.links.agentSessionLinkPerformSteer(
-                to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed },
-                environment: environment
+                to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed }
             )
         }
         try await AsyncTestWait.waitUntil("managed row before provider gate") { await MainActor.run { f.session.items.contains { $0.kind == .user } } }
         observer.cancel()
-        let join = AgentSessionHostDrainRuntime.EffectJoin.managedInput(f.links)
+        let join = AgentSessionHostDrainRuntime.EffectJoin.messageInput(f.scope)
         XCTAssertTrue(join.hasPending(f.session))
         let (observationID, changes) = f.scope.observeSettlement()
         defer { f.scope.removeSettlementObserver(observationID) }
@@ -1009,17 +1169,16 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
     }
 
     func testResourceRevocationAfterRowAcceptanceWithdrawsOnlyTheUndispatchedInput() async throws {
-        let f = try fixture()
+        var current = true
+        let f = try fixture(inputResourcesAreCurrent: { current })
         let response = try await waiting(f)
         let ticket = f.session.codexDispatchSerialGate.issueTicket()
         let ownsGate = await f.session.codexDispatchSerialGate.awaitTurn(ticket)
         XCTAssertTrue(ownsGate)
-        var current = true
-        let environment = environment(f, isCurrent: { current })
         let request = request()
         let observer = Task { @MainActor in
             await f.links.agentSessionLinkPerformSteer(
-                to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed }, environment: environment
+                to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed }
             )
         }
         try await AsyncTestWait.waitUntil("accepted row before resource loss") { await MainActor.run { f.session.items.contains { $0.kind == .user } } }
@@ -1027,7 +1186,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         f.session.codexDispatchSerialGate.finish(ticket)
         let outcome = await observer.value
         XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
-        await f.links.drainPendingManagedInputEffects(for: f.session)
+        await f.scope.messageDelivery.drain(for: ObjectIdentifier(f.session))
         XCTAssertTrue(f.session.items.isEmpty)
         XCTAssertNotNil(f.session.instructionContinuation, "Stale prepared input must not consume the provider wait")
         f.session.instructionContinuation?.resume(throwing: CancellationError())
@@ -1036,16 +1195,16 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
     }
 
     func testAsyncResourceValidationRechecksTheAcceptedWaitingInstruction() async throws {
-        let f = try fixture()
-        let response = try await waiting(f)
         let gate = AgentSessionLinkStopSignal<Void>()
         var validations = 0
         var validationEntered = false
         var current = true
-        let environment = AgentSessionLinkExecutionRuntime.ManagedInputEnvironment(
-            workspaceID: f.candidate.workspaceID, resourcesAreCurrent: { current }, settings: .shared, tools: f.tools,
-            validateResources: { command in
-                XCTAssertTrue(command?.writer.session === f.session)
+        weak var expectedSession: AgentTabSession?
+        let f = try fixture(
+            inputResourcesAreCurrent: { current },
+            validateInputResources: { command in
+                XCTAssertTrue(command?.writer.session === expectedSession)
+                XCTAssertTrue(command?.isCurrent == true)
                 validations += 1
                 guard validations == 2 else { return true }
                 validationEntered = true
@@ -1053,10 +1212,12 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
                 return true // Resource success cannot renew the original synchronous admission.
             }
         )
+        expectedSession = f.session
+        let response = try await waiting(f)
         let request = request()
         let observer = Task { @MainActor in
             await f.links.agentSessionLinkPerformSteer(
-                to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed }, environment: environment
+                to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed }
             )
         }
         addTeardownBlock { @MainActor in
@@ -1072,7 +1233,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         gate.finish(())
         let outcome = await observer.value
         XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
-        await f.links.drainPendingManagedInputEffects(for: f.session)
+        await f.scope.messageDelivery.drain(for: ObjectIdentifier(f.session))
         XCTAssertTrue(f.session.items.isEmpty)
         XCTAssertNotNil(f.session.instructionContinuation, "An async resource receipt must not consume a revoked instruction wait")
     }

@@ -141,6 +141,15 @@ actor AgentSessionDataService {
         }
     }
 
+    /// Unknown or malformed modes decode as nil so one bad value cannot fail the header.
+    private struct LenientCodexInstructionMode: Decodable {
+        let value: CodexThreadInstructionMode?
+
+        init(from decoder: Decoder) throws {
+            value = (try? String(from: decoder)).flatMap(CodexThreadInstructionMode.init(rawValue:))
+        }
+    }
+
     private struct AgentSessionHeader: Decodable {
         let id: UUID
         let serializationVersion: Int?
@@ -156,8 +165,12 @@ actor AgentSessionDataService {
         let agentReasoningEffort: String?
         let acpModelParameterSelections: [ACPModelParameterSelection]?
         let lastRunState: String?
+        let originWorkflowID: String?
+        let originWorkflowDisplayName: String?
+        let lastRunStartedAt: Date?
         let providerSessionID: String?
         let providerCleanupHandle: ProviderConversationCleanupHandle?
+        let subscriptionAccountBinding: AgentSessionSubscriptionBinding
         let autoEditEnabled: Bool
         /// Optional because synthesized `Decodable` ignores property defaults: a pre-version-8 file
         /// carries no key at all, and a non-optional would fail the whole header decode.
@@ -169,6 +182,7 @@ actor AgentSessionDataService {
         let periodicIdleWakeIntervalSeconds: Int?
         let codexConversationID: String?
         let codexRolloutPath: String?
+        let codexInstructionMode: LenientCodexInstructionMode?
         let codexModel: String?
         let codexReasoningEffort: String?
         let codexContextWindow: Int?
@@ -177,6 +191,7 @@ actor AgentSessionDataService {
         let codexMcpSessionKey: String?
         /// Decoded leniently: one malformed capacity must not fail the header of an otherwise valid file.
         let contextWindowCapacity: LenientContextWindowCapacity?
+        let claudeWakeCompactionSpentConversation: String?
         let parentSessionID: UUID?
         let createdByOverseerSessionID: UUID?
         let organizationalParentID: UUID?
@@ -185,6 +200,7 @@ actor AgentSessionDataService {
         let worktreeMergeOperations: [AgentSessionWorktreeMergeOperation]?
         let pendingHandoffProviderSwitchDelivery: AgentProviderSwitchDelivery?
         let pendingHandoffPayload: String?
+        let pendingHandoffAwaitsLocalClaudeOverflowInput: Bool?
         let pendingHandoffCreatedAt: Date?
         let pendingHandoffSourceItemID: UUID?
         let pendingHandoffDefersProviderLockUntilSend: Bool?
@@ -425,7 +441,7 @@ actor AgentSessionDataService {
     }
 
     private func writeDataAtomically(_ data: Data, to fileURL: URL) async throws -> AgentSessionDiskWriter.Receipt? {
-        try await diskWriter.enqueueAndWait(data: data, url: fileURL.standardizedFileURL)
+        try await diskWriter.enqueueAndWait(data: data, url: fileURL.standardizedFileURL, protectsSubscriptionBinding: true)
     }
 
     private func finishMetadataPublication(for fileURL: URL) {
@@ -486,7 +502,8 @@ actor AgentSessionDataService {
         encodedData: Data,
         fileURL: URL,
         folder: URL,
-        isLoadRepair: Bool
+        isLoadRepair: Bool,
+        durability: SaveDurability = .allowCoalescing
     ) async throws {
         let fileURL = fileURL.standardizedFileURL
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
@@ -505,6 +522,7 @@ actor AgentSessionDataService {
             }
         #endif
         try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder)
+        if durability == .requireOwnCommit, receipt == nil { throw StrictSaveError.superseded }
         if let receipt {
             let record = AgentSessionMetadataRecord.record(
                 from: session, fileURL: fileURL,
@@ -1144,16 +1162,25 @@ actor AgentSessionDataService {
 
     private func metadataRecords(
         for workspace: WorkspaceModel,
-        limit: Int? = nil
+        limit: Int? = nil,
+        verifyInventory: Bool = false
     ) async throws -> [AgentSessionMetadataRecord] {
-        let index = try await metadataIndex(for: workspace, mode: .backfillIfMissing)
+        var index = try await metadataIndex(for: workspace, mode: .backfillIfMissing)
+        if verifyInventory, let current = index, let folder = try existingAgentSessionsFolder(for: workspace),
+           try metadataIndexNeedsFilenameReconciliation(current, folder: folder)
+        {
+            index = try await reconcileMetadataIndex(folder: folder)
+        }
         let records = index?.entries.sortedForAgentSessionMetadataIndex() ?? []
         guard let limit else { return records }
         return Array(records.prefix(max(limit, 0)))
     }
 
-    func indexedAgentSessionMetadataRecords(for workspace: WorkspaceModel) async throws -> [AgentSessionMetadataRecord] {
-        try await metadataRecords(for: workspace)
+    func indexedAgentSessionMetadataRecords(
+        for workspace: WorkspaceModel,
+        verifyInventory: Bool = false
+    ) async throws -> [AgentSessionMetadataRecord] {
+        try await metadataRecords(for: workspace, verifyInventory: verifyInventory)
     }
 
     func sidebarStreamMetadataRecords(for workspace: WorkspaceModel) async throws -> [AgentSessionMetadataRecord] {
@@ -1282,13 +1309,30 @@ actor AgentSessionDataService {
 
     // MARK: - Public API
 
+    enum SaveDurability {
+        case allowCoalescing
+        case requireOwnCommit
+    }
+
+    enum StrictSaveError: Error {
+        case superseded
+        case accountBindingNotWritable
+    }
+
+    /// Strict success proves this submission received a writer receipt, not that its data
+    /// remains current. The caller must still revalidate admission before use.
     /// Save an AgentSession for a given workspace, returning the file URL on success.
     func saveAgentSession(
         _ session: AgentSession,
         for workspace: WorkspaceModel,
         preparation: SavePreparation = .canonicalize,
-        trustedCanonicalItemCount: Int? = nil
+        trustedCanonicalItemCount: Int? = nil,
+        durability: SaveDurability = .allowCoalescing
     ) async throws -> URL {
+        guard !session.subscriptionAccountBinding.blocksProviderOperations else {
+            throw StrictSaveError.accountBindingNotWritable
+        }
+        if durability == .requireOwnCommit { try Task.checkCancellation() }
         let agentSessionsFolder = try ensureAgentSessionsFolder(for: workspace)
 
         let filename = "AgentSession-\(session.id.uuidString).json"
@@ -1311,8 +1355,10 @@ actor AgentSessionDataService {
             encodedData: data,
             fileURL: fileURL,
             folder: agentSessionsFolder,
-            isLoadRepair: false
+            isLoadRepair: false,
+            durability: durability
         )
+        if durability == .requireOwnCommit { try Task.checkCancellation() }
         return fileURL
     }
 
@@ -1367,6 +1413,10 @@ actor AgentSessionDataService {
         let data = try validatedSessionData(from: fileURL)
         do {
             let session = try decoder.decode(AgentSession.self, from: data)
+            // Keep managed and unsupported envelopes byte-preserved while the adapter is dark.
+            if session.subscriptionAccountBinding.blocksProviderOperations {
+                return normalizeLoadedSession(session, fileURL: fileURL).runtimeSession
+            }
             if session.selfCompactPersistenceWarning {
                 try preserveMalformedSelfCompactRecord(data, from: fileURL)
             }
@@ -1443,7 +1493,7 @@ actor AgentSessionDataService {
                     }
                 }
                 count = recoveredProjectionCounts?.canonicalVisibleRowCount ?? count
-                if persistRecoveredMetadata,
+                if persistRecoveredMetadata, !header.subscriptionAccountBinding.blocksProviderOperations,
                    let persistedSession = normalized.persistedSessionToRewrite
                 {
                     do {
@@ -1478,8 +1528,12 @@ actor AgentSessionDataService {
                 agentReasoningEffort: header.agentReasoningEffort,
                 acpModelParameterSelections: header.acpModelParameterSelections ?? [],
                 lastRunState: AgentSessionRestoreSupport.coldRestoredLastRunStateRaw(header.lastRunState),
+                originWorkflowID: header.originWorkflowID,
+                originWorkflowDisplayName: header.originWorkflowDisplayName,
+                lastRunStartedAt: header.lastRunStartedAt,
                 providerSessionID: header.providerSessionID,
                 providerCleanupHandle: header.providerCleanupHandle,
+                subscriptionAccountBinding: header.subscriptionAccountBinding,
                 autoEditEnabled: header.autoEditEnabled,
                 autoWakeOnOversightUpdates: header.autoWakeOnOversightUpdates ?? false,
                 agentSessionLinkAutoWakeTargetSessionIDs: header.agentSessionLinkAutoWakeTargetSessionIDs ?? [],
@@ -1489,6 +1543,7 @@ actor AgentSessionDataService {
                 periodicIdleWakeIntervalSeconds: header.periodicIdleWakeIntervalSeconds ?? AgentSessionLinkPeriodicWakeInterval.defaultSeconds,
                 codexConversationID: header.codexConversationID,
                 codexRolloutPath: header.codexRolloutPath,
+                codexInstructionMode: header.codexInstructionMode?.value,
                 codexModel: header.codexModel,
                 codexReasoningEffort: header.codexReasoningEffort,
                 codexContextWindow: header.codexContextWindow,
@@ -1496,12 +1551,14 @@ actor AgentSessionDataService {
                 codexTotalTotalTokens: header.codexTotalTotalTokens,
                 codexMcpSessionKey: header.codexMcpSessionKey,
                 contextWindowCapacity: header.contextWindowCapacity?.value,
+                claudeWakeCompactionSpentConversation: header.claudeWakeCompactionSpentConversation,
                 parentSessionID: header.parentSessionID,
                 createdByOverseerSessionID: header.createdByOverseerSessionID,
                 organizationalParentID: header.organizationalParentID,
                 delegationScopeID: header.delegationScopeID,
                 pendingHandoffProviderSwitchDelivery: header.pendingHandoffProviderSwitchDelivery,
                 pendingHandoffPayload: header.pendingHandoffPayload,
+                pendingHandoffAwaitsLocalClaudeOverflowInput: header.pendingHandoffAwaitsLocalClaudeOverflowInput,
                 pendingHandoffCreatedAt: header.pendingHandoffCreatedAt,
                 pendingHandoffSourceItemID: header.pendingHandoffSourceItemID,
                 pendingHandoffDefersProviderLockUntilSend: header.pendingHandoffDefersProviderLockUntilSend ?? false,

@@ -119,7 +119,8 @@ struct AgentModeView: View {
                     },
                     onNewSession: {
                         navigationController.requestNewSession(agentModeVM: agentModeVM)
-                    }
+                    },
+                    workspaceSticker: windowState.workspaceSticker
                 )
                 .navigationSplitViewColumnWidth(
                     min: sidebarMinWidth,
@@ -2204,22 +2205,38 @@ struct AgentModeChatDetailView: View {
         }
     }
 
+    private struct TranscriptScrollMountID: Hashable {
+        let revision: Int
+        let hasTranscript: Bool
+    }
+
     @available(macOS 15.0, *)
     private func modernScrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
         // Keep the ScrollView identity stable across pinned/detached transitions.
-        scrollableContent(proxy: proxy, viewportHeight: viewportHeight)
-            .onScrollGeometryChange(for: AgentTranscriptScrollMetrics.self, of: { geometry in
-                scrollMetrics(from: geometry)
-            }, action: { _, newMetrics in
-                handleScrollDriverEvent(.metricsChanged(newMetrics), proxy: proxy)
-            })
-            .onScrollPhaseChange { oldPhase, newPhase, context in
-                debugLog("scrollPhase", details: "old=\(oldPhase) new=\(newPhase)")
-                handleScrollDriverEvent(
-                    .phaseChanged(userScrollPhase(from: newPhase), metrics: scrollMetrics(from: context.geometry)),
-                    proxy: proxy
-                )
-            }
+        ScrollView {
+            messageListContent(viewportHeight: viewportHeight, proxy: proxy)
+        }
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .id(TranscriptScrollMountID(
+            revision: transcriptScrollResetRevision,
+            hasTranscript: transcriptSnapshot.panePresentation == .transcript
+        ))
+        .accessibilityIdentifier("agentTranscript.scrollView")
+        .transaction { txn in
+            if didChatChange { txn.disablesAnimations = true }
+        }
+        .onScrollGeometryChange(for: AgentTranscriptScrollMetrics.self, of: { geometry in
+            scrollMetrics(from: geometry)
+        }, action: { _, newMetrics in
+            handleScrollDriverEvent(.metricsChanged(newMetrics), proxy: proxy)
+        })
+        .onScrollPhaseChange { oldPhase, newPhase, context in
+            debugLog("scrollPhase", details: "old=\(oldPhase) new=\(newPhase)")
+            handleScrollDriverEvent(
+                .phaseChanged(userScrollPhase(from: newPhase), metrics: scrollMetrics(from: context.geometry)),
+                proxy: proxy
+            )
+        }
     }
 
     /// Single entry point for scroll reports coming back from the transcript scroll
@@ -2303,11 +2320,12 @@ struct AgentModeChatDetailView: View {
         }
     }
 
+    @ViewBuilder
     private func messageListContent(
         viewportHeight: CGFloat,
         proxy: ScrollViewProxy
     ) -> some View {
-        messagesStack()
+        let content = messagesStack()
             .onReceive(agentModeVM.ui.composer.$pendingSubmissions) { pendingSubmissions in
                 guard let tabID = currentTabID,
                       let pending = pendingSubmissions.values.first(where: { $0.destinationTabID == tabID }),
@@ -2328,16 +2346,27 @@ struct AgentModeChatDetailView: View {
                 alignment: transcriptSnapshot.panePresentation == .transcript ? .topLeading : .center
             )
         #if DEBUG
-            .onPreferenceChange(AgentToolCardRenderStatePreferenceKey.self) { states in
-                visibleToolCardRenderStatesByID = states
-                publishStressTelemetrySnapshot()
+            if stressHarness != nil {
+                content
+                    .environment(\.collectsAgentToolCardRenderStates, true)
+                    .onPreferenceChange(AgentToolCardRenderStatePreferenceKey.self) { states in
+                        visibleToolCardRenderStatesByID = states
+                        publishStressTelemetrySnapshot()
+                    }
+            } else {
+                content
             }
+        #else
+            content
         #endif
     }
 
     private func messagesStack() -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            messageRowsContent
+            LazyVStack(alignment: .leading, spacing: 12) {
+                messageRowsContent
+            }
+            liveTranscriptTail
         }
     }
 
@@ -2354,8 +2383,12 @@ struct AgentModeChatDetailView: View {
             emptyStateView
         case .restoring:
             restoringPaneView
+        case .resolving, .sendingFirstMessage:
+            EmptyView()
         case let .unavailable(reason, retry):
             unavailablePaneView(reason: reason, retry: retry)
+        case let .workspaceActivationFailed(owner):
+            workspaceActivationFailureView(owner: owner)
         case .runningOrWaiting:
             // The existing run indicator and interaction cards below present current run facts; show
             // fallback copy only when neither is visible.
@@ -2369,6 +2402,11 @@ struct AgentModeChatDetailView: View {
                     .foregroundColor(.secondary)
             }
         }
+    }
+
+    /// Keep the active interaction state and the live-bottom scroll target mounted while history is lazy.
+    @ViewBuilder
+    private var liveTranscriptTail: some View {
         runningIndicatorSlot
         DelegationApprovalSlot(
             windowID: windowID,
@@ -2589,13 +2627,33 @@ struct AgentModeChatDetailView: View {
             recentAssistantItemIDs: renderMetadata.recentAssistantItemIDs,
             interactionBlockerVisible: isInteractionBlockerVisible
         )
-        ForEach(blocks) { block in
-            transcriptBlockView(block: block, renderContext: renderContext)
-                .id(block.id)
+        ForEach(transcriptSnapshot.renderEntries?.entries ?? []) { entry in
+            #if DEBUG
+                let _ = entry.isFirstInBlock ? AgentTranscriptTailRenderProbe.sink?(.block(entry.block.id)) : nil
+            #endif
+            VStack(alignment: .leading, spacing: 0) {
+                if let item = entry.item {
+                    let transcript = transcriptSnapshot
+                    transcriptRowView(
+                        item: item,
+                        block: entry.block,
+                        renderContext: renderContext,
+                        autoExpandEnabled: toolCardAutoExpandEnabled(
+                            for: entry.block, lockTargetID: transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
+                        ),
+                        transcript: transcript,
+                        runInteraction: runInteractionSnapshot
+                    )
+                } else {
+                    transcriptBlockView(entry: entry, renderContext: renderContext)
+                }
+            }
+            .padding(.top, entry.isFirstInBlock ? 0 : -4)
+            .id(entry.isFirstInBlock ? AnyHashable(entry.block.id) : AnyHashable(entry.id))
             #if DEBUG
                 .modifier(AgentChatStressReadingProbeModifier(
-                    isEnabled: stressHarness?.readingProbe != nil,
-                    blockID: block.id,
+                    isEnabled: entry.isFirstInBlock && stressHarness?.readingProbe != nil,
+                    blockID: entry.block.id,
                     onFrameChange: recordStressReadingFrame(blockID:frame:)
                 ))
             #endif
@@ -2604,16 +2662,16 @@ struct AgentModeChatDetailView: View {
     }
 
     @ViewBuilder
-    private func transcriptBlockView(block: AgentTranscriptRenderBlock, renderContext: TranscriptRenderContext) -> some View {
-        #if DEBUG
-            let _ = AgentTranscriptTailRenderProbe.sink?(.block(block.id))
-        #endif
+    private func transcriptBlockView(entry: AgentTranscriptRenderEntries.Entry, renderContext: TranscriptRenderContext) -> some View {
+        let block = entry.block
         switch block.kind {
         case .activityCluster:
             expandableTranscriptBlock(block) { isExpanded in
                 clusterSummaryLabel(for: block, isExpanded: isExpanded)
             } expandedContent: {
-                expandedTranscriptSurface(useScroll: block.rows.count > 5, maxHeight: 220) {
+                // Ordinary activity groups flow with the transcript. Bound unusually large
+                // groups so expanding one cannot dominate the outer list's layout.
+                expandedTranscriptSurface(scrollHeight: block.rows.count > 20 ? 360 : nil) {
                     expandedClusterContent(block: block, renderContext: renderContext)
                 }
             }
@@ -2627,10 +2685,9 @@ struct AgentModeChatDetailView: View {
             expandableTranscriptBlock(block) { isExpanded in
                 groupedHistorySummaryLabel(for: block, isExpanded: isExpanded)
             } expandedContent: {
-                if let groupedHistory = block.groupedHistory {
-                    let totalRows = groupedHistory.sections.reduce(0) { $0 + $1.childBlocks.reduce(0) { $0 + $1.rows.count } }
-                    expandedTranscriptSurface(useScroll: totalRows > 5, maxHeight: 260) {
-                        expandedGroupedContent(sections: groupedHistory.sections, renderContext: renderContext)
+                if block.groupedHistory != nil {
+                    expandedTranscriptSurface(scrollHeight: entry.groupedRowCount > 5 ? 260 : nil) {
+                        expandedGroupedContent(entries: entry.groupedChildren, renderContext: renderContext)
                     }
                 }
             }
@@ -2766,21 +2823,15 @@ struct AgentModeChatDetailView: View {
         }
     }
 
-    private func expandedTranscriptSurface(
-        useScroll: Bool,
-        maxHeight: CGFloat,
-        @ViewBuilder content: () -> some View
-    ) -> some View {
+    private func expandedTranscriptSurface(scrollHeight: CGFloat?, @ViewBuilder content: () -> some View) -> some View {
         Group {
-            if useScroll {
+            if let scrollHeight {
                 ScrollView {
-                    content()
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    content().frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: maxHeight)
+                .frame(maxHeight: scrollHeight)
             } else {
-                content()
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                content().frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(8)
@@ -2966,7 +3017,7 @@ struct AgentModeChatDetailView: View {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
         let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return VStack(alignment: .leading, spacing: 6) {
+        return LazyVStack(alignment: .leading, spacing: 6) {
             ForEach(block.rows) { item in
                 transcriptRowView(
                     item: item,
@@ -2980,74 +3031,62 @@ struct AgentModeChatDetailView: View {
         }
     }
 
-    private func expandedGroupedContent(sections: [AgentTranscriptGroupedSection], renderContext: TranscriptRenderContext) -> some View {
+    private func expandedGroupedContent(
+        entries: [AgentTranscriptRenderEntries.GroupEntry], renderContext: TranscriptRenderContext
+    ) -> some View {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
         let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return VStack(alignment: .leading, spacing: 8) {
-            ForEach(sections) { section in
-                groupedHistorySectionView(section: section, renderContext: renderContext, transcript: transcript, runInteraction: runInteraction, lockTargetID: lockTargetID)
-            }
-        }
-    }
-
-    private func groupedHistorySectionView(
-        section: AgentTranscriptGroupedSection,
-        renderContext: TranscriptRenderContext,
-        transcript: AgentTranscriptUISnapshot,
-        runInteraction: AgentRunInteractionUISnapshot,
-        lockTargetID: UUID?
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Section header — compact inline
-            if section.title != nil || section.clusterSummary != nil {
-                HStack(spacing: 5) {
-                    if let icon = section.icon {
-                        Image(systemName: icon)
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                    }
-                    if let title = section.title {
-                        Text(title)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    if let summary = section.clusterSummary, summary.toolCount > 0 {
-                        Text("\(summary.toolCount)")
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.10))
-                            .cornerRadius(3)
-                    }
-                    // Inline tool chips in section header
-                    if let toolGroups = section.clusterSummary?.toolGroups, !toolGroups.isEmpty {
-                        Text("·")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.quaternary)
-                        clusterToolChips(groups: toolGroups)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            // Child blocks — compact spacing
-            ForEach(section.childBlocks) { childBlock in
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(childBlock.rows) { item in
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(entries) { entry in
+                VStack(alignment: .leading, spacing: 0) {
+                    switch entry.content {
+                    case let .header(section):
+                        groupedHistorySectionHeader(section)
+                    case let .row(block, item):
                         transcriptRowView(
-                            item: item,
-                            block: childBlock,
-                            renderContext: renderContext,
-                            autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: childBlock, lockTargetID: lockTargetID),
-                            transcript: transcript,
-                            runInteraction: runInteraction
+                            item: item, block: block, renderContext: renderContext,
+                            autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: block, lockTargetID: lockTargetID),
+                            transcript: transcript, runInteraction: runInteraction
                         )
                     }
                 }
+                .padding(.top, entry.spacingBefore)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.bottom, 2)
+    }
+
+    private func groupedHistorySectionHeader(_ section: AgentTranscriptGroupedSection) -> some View {
+        HStack(spacing: 5) {
+            if let icon = section.icon {
+                Image(systemName: icon)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+            }
+            if let title = section.title {
+                Text(title)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            if let summary = section.clusterSummary, summary.toolCount > 0 {
+                Text("\(summary.toolCount)")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.10))
+                    .cornerRadius(3)
+            }
+            // Inline tool chips in section header
+            if let toolGroups = section.clusterSummary?.toolGroups, !toolGroups.isEmpty {
+                Text("·")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.quaternary)
+                clusterToolChips(groups: toolGroups)
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     /// Tool type chips — renders pre-computed groups from the model, no grouping logic here.
@@ -3493,7 +3532,8 @@ struct AgentModeChatDetailView: View {
                 resolvePendingBottomScrollOutcomeOnSettled(for: settleReason)
             }
             recordRehydrateLayoutSampleAfterProgrammaticSettle()
-            if #unavailable(macOS 15.0), continueRehydrateRestoreIfNeeded(proxy: proxy, source: .settled) {
+            // Lazy history can revise the tail position after the first scroll settles.
+            if continueRehydrateRestoreIfNeeded(proxy: proxy, source: .settled) {
                 return
             }
             finishRehydrateRestoreIfSettled()
@@ -5631,6 +5671,18 @@ struct AgentModeChatDetailView: View {
         }
     }
 
+    private func workspaceActivationFailureView(owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner) -> some View {
+        VStack(spacing: 10) {
+            Text(AgentModeViewModel.workspaceActivationFailureMessage)
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+            Button("Retry") {
+                Task { await agentModeVM.retryWorkspaceActivation(owner) }
+            }
+        }
+    }
+
     private var emptyStateView: some View {
         VStack(spacing: 20) {
             HStack(spacing: 10) {
@@ -5721,47 +5773,55 @@ private struct AgentSessionRestorationRecoveryView: View {
     let viewModel: AgentModeViewModel
 
     var body: some View {
-        if let failure = session.qualifiedRestorationReadiness.terminalFailure {
+        let terminalFailure = session.qualifiedRestorationReadiness.terminalFailure
+        if terminalFailure != nil || session.qualifiedRestorationReadiness.isInterrupted {
+            let recoveryMessage = if terminalFailure == .missingPayload {
+                "This session's saved conversation is unavailable. Its identity has been preserved."
+            } else if terminalFailure != nil {
+                "This session could not be restored. Its saved data has not been replaced."
+            } else {
+                "This session's restoration was interrupted. Its saved data has not been replaced."
+            }
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(
-                    failure == .missingPayload
-                        ? "This session's saved conversation is unavailable. Its identity has been preserved."
-                        : "This session could not be restored. Its saved data has not been replaced."
-                )
-                .font(.callout)
+                Text(recoveryMessage)
+                    .font(.callout)
                 Spacer(minLength: 8)
                 Button("Retry Loading") {
                     let expectedSession = session
                     Task { await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession) }
                 }
                 Button("New Session") {
-                    Task { await viewModel.createAndActivateSessionTab() }
+                    Task { await viewModel.openNewAgentComposer() }
                 }
             }
             .padding(12)
             .background(Color.orange.opacity(0.1))
-        } else if let creation = session.creationState {
-            HStack(spacing: 12) {
-                switch creation.phase {
-                case .preparing:
-                    Text("This new session is being prepared.").font(.callout)
-                case .readyToPersist:
-                    Text("This prepared session has not been saved yet.").font(.callout)
-                    Spacer(minLength: 8)
-                    Button("Retry Saving") {
-                        guard let handle = viewModel.captureSessionCreationRetry(for: session) else { return }
-                        Task { await viewModel.retrySessionInitialSave(handle) }
-                    }
-                case let .failedBeforeConfiguration(message):
-                    Text(message).font(.callout)
-                    Spacer(minLength: 8)
-                    Button("New Session") {
-                        Task { await viewModel.createAndActivateSessionTab() }
-                    }
+        } else if let creation = session.creationState, !session.isSavingInitialConfiguration,
+                  session.composerStartCancellation == nil
+        {
+            switch creation.phase {
+            case .preparing:
+                EmptyView()
+            case .readyToPersist:
+                recoveryRow("Couldn’t save this chat.", actionTitle: "Retry Saving") {
+                    guard let handle = viewModel.captureSessionCreationRetry(for: session) else { return }
+                    Task { await viewModel.retrySessionInitialSave(handle) }
+                }
+            case let .failedBeforeConfiguration(message):
+                recoveryRow(message, actionTitle: "New Session") {
+                    Task { await viewModel.openNewAgentComposer() }
                 }
             }
-            .padding(12)
-            .background(Color.orange.opacity(0.1))
         }
+    }
+
+    private func recoveryRow(_ message: String, actionTitle: String, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 12) {
+            Text(message).font(.callout)
+            Spacer(minLength: 8)
+            Button(actionTitle, action: action)
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.1))
     }
 }

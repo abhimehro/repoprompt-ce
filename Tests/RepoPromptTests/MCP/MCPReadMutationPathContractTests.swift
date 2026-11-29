@@ -259,7 +259,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 }
                 let task = Task {
                     do {
-                        let result = try await MCPServerViewModel.resolveReadFileRequestAfterFreshness(
+                        let result = try await MCPWorkspaceFileRead.resolveReadFileRequestAfterFreshness(
                             WorkspaceExactFileInput.parse(path),
                             readableService: readableService,
                             rootScope: .visibleWorkspace,
@@ -640,7 +640,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             let completion = MCPPathContractReleaseGate(name: "qualified replay read completion")
             let readTask = Task { @MainActor in
                 let readableService = WorkspaceReadableFileService(store: fixture.store)
-                let resolution = try await MCPServerViewModel.resolveReadFileRequestAfterFreshness(
+                let resolution = try await MCPWorkspaceFileRead.resolveReadFileRequestAfterFreshness(
                     WorkspaceExactFileInput.parse(fixture.match.canonicalPath),
                     readableService: readableService,
                     rootScope: .visibleWorkspace,
@@ -651,7 +651,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 guard case let .workspace(match) = resolution else {
                     throw MCPPathContractTestError.unexpectedResolution(String(describing: resolution))
                 }
-                guard let snapshot = try await MCPServerViewModel.workspaceContentLoadForTesting(
+                guard let snapshot = try await MCPWorkspaceFileRead.workspaceContentLoadForTesting(
                     store: fixture.store,
                     file: match.file
                 ) else {
@@ -738,7 +738,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             )
             let completion = MCPPathContractReleaseGate(name: "bare relative read completion")
             let readTask = Task { @MainActor in
-                let resolution = try await MCPServerViewModel.resolveReadFileRequestAfterFreshness(
+                let resolution = try await MCPWorkspaceFileRead.resolveReadFileRequestAfterFreshness(
                     .relative("Target.swift"),
                     readableService: WorkspaceReadableFileService(store: fixture.store),
                     rootScope: .visibleWorkspace,
@@ -776,7 +776,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             )
             let completion = MCPPathContractReleaseGate(name: "unresolved qualified read completion")
             let readTask = Task { @MainActor in
-                let resolution = try await MCPServerViewModel.resolveReadFileRequestAfterFreshness(
+                let resolution = try await MCPWorkspaceFileRead.resolveReadFileRequestAfterFreshness(
                     .explicitRoot(alias: "MissingBinding", relativePath: "Target.swift"),
                     readableService: WorkspaceReadableFileService(store: fixture.store),
                     rootScope: .visibleWorkspace,
@@ -1880,6 +1880,54 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             let currentRecord = await store.file(rootID: root.id, relativePath: "Target.swift")
             XCTAssertEqual(currentRecord?.id, expectedRecord.id)
             XCTAssertEqual(try String(contentsOf: targetURL, encoding: .utf8), "recreated\n")
+        }
+
+        func testExactMaterializationWaitsForSuccessorCleanupBeforePublishing() async throws {
+            let rootURL = try makeTemporaryDirectory(name: "ChainedCodemapCleanup")
+            let targetURL = rootURL.appendingPathComponent("Target.swift")
+            try write("Target.swift\n", to: rootURL.appendingPathComponent(".repo_ignore"))
+            try write("target\n", to: targetURL)
+            let store = WorkspaceFileContextStore()
+            let root = try await store.loadRoot(path: rootURL.path)
+            let namespace = await WorkspaceExactFileNamespace.identity(
+                roots: store.rootRefs(scope: .visibleWorkspace)
+            )
+            let first = MCPPathContractReleaseGate(name: "first CodeMap cleanup")
+            let successor = MCPPathContractReleaseGate(name: "successor CodeMap cleanup")
+            addTeardownBlock {
+                first.release()
+                successor.release()
+            }
+            let installedFirst = await store.installCodemapCleanupFlightForTesting(rootID: root.id) {
+                await first.enterAndWait()
+            }
+            XCTAssertTrue(installedFirst)
+            let task = Task {
+                try await store.resolveExactExistingWorkspaceFile(
+                    WorkspaceExactFileInput.parse(targetURL.path), namespace: namespace
+                )
+            }
+            defer { task.cancel() }
+            try await MCPPathContractAsyncWait.waitUntil("first cleanup waiter registration", timeout: 10) {
+                await store.codemapCleanupWaiterCountForTesting(rootID: root.id) == 1
+            }
+            let installedSuccessor = await store.installCodemapCleanupFlightForTesting(
+                rootID: root.id, chainAfterExisting: true
+            ) {
+                await successor.enterAndWait()
+            }
+            XCTAssertTrue(installedSuccessor)
+            first.release()
+            try await MCPPathContractAsyncWait.waitUntil("successor cleanup waiter registration", timeout: 10) {
+                await store.codemapCleanupWaiterCountForTesting(rootID: root.id) == 1
+            }
+            let before = await store.file(rootID: root.id, relativePath: "Target.swift")
+            XCTAssertNil(before)
+            successor.release()
+            guard case let .matched(match) = try await task.value else {
+                return XCTFail("Expected exact resolution after both cleanup flights drained")
+            }
+            XCTAssertEqual(match.file.standardizedFullPath, StandardizedPath.absolute(targetURL.path))
         }
 
         func testCancellationDuringCodemapCleanupSettlesAndAllowsSubsequentMaterialization() async throws {

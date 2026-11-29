@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -83,6 +84,11 @@ final class AgentSessionRuntimeStore {
             guard case .restored = command.requirement else { return nil }
             scope = command.writer.scope
             identity = command.identity
+        }
+
+        func currentExecutableHost(for session: AgentTabSession) -> AgentSessionRuntimeHost? {
+            guard disposition(for: session) == .current else { return nil }
+            return scope?.executableHost
         }
 
         func disposition(for session: AgentTabSession) -> Disposition {
@@ -230,6 +236,10 @@ final class AgentSessionRuntimeStore {
         Array(drainingHosts.values)
     }
 
+    var retainedSessionDeletionDrains: [AgentSessionHostDrainRuntime] {
+        retainedExecutionHosts.flatMap(\.scope.sessionDeletionDrains.values)
+    }
+
     func makeScope() -> Scope {
         scopes = scopes.filter { $0.value.value != nil }
         let scope = Scope(store: self)
@@ -261,7 +271,7 @@ final class AgentSessionRuntimeStore {
         guard !session.bindingTransitionInProgress, let restoration = session.currentRestorationBindingToken else {
             return .unavailable(.bindingTransition)
         }
-        guard let incarnationID = scope.liveClaimByTabID[session.tabID]?.incarnationID else { return .unavailable(.absent) }
+        guard let incarnationID = scope.incarnations.claim(for: session.tabID)?.incarnationID else { return .unavailable(.absent) }
         return .unique(Writer(
             scope: scope, session: session, binding: binding, restoration: restoration,
             identity: WriterIdentity(scopeID: scope.id, incarnationID: incarnationID, workspaceID: boundWorkspaceID, restoration: restoration)
@@ -395,7 +405,7 @@ final class AgentSessionRuntimeStore {
                           let installed = candidate.mcpControlContext,
                           installed.writerIdentity.scopeID == owner.id,
                           installed.writerIdentity.restoration.bindingIdentity.tabID == candidate.tabID,
-                          owner.liveClaimByTabID[candidate.tabID]?.incarnationID == installed.writerIdentity.incarnationID
+                          owner.incarnations.claim(for: candidate.tabID)?.incarnationID == installed.writerIdentity.incarnationID
                     else { return false }
                     return installed.registration == context.registration
                         || (context.autoEditOverride != nil && installed.autoEditOverride == context.autoEditOverride)
@@ -411,8 +421,8 @@ final class AgentSessionRuntimeStore {
                 && sessions[session.tabID] === session
                 && session.persistentSessionBindingIdentity == identity.restoration.bindingIdentity
                 && session.persistentSessionBindingIdentity?.workspaceID == identity.workspaceID
-                && liveClaimByTabID[session.tabID]?.sessionID == identity.sessionID
-                && liveClaimByTabID[session.tabID]?.incarnationID == identity.incarnationID
+                && incarnations.claim(for: session.tabID)?.sessionID == identity.sessionID
+                && incarnations.claim(for: session.tabID)?.incarnationID == identity.incarnationID
         }
 
         var settlementObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -426,6 +436,7 @@ final class AgentSessionRuntimeStore {
 
         let usage = AgentSessionUsageRuntime()
         lazy var turnTiming = AgentSessionTurnTimingRuntime(presentation: presentation)
+        let messageDelivery = AgentSessionMessageDelivery()
         lazy var submissions = AgentSessionComposerSubmitRuntime(scope: self)
         private var interactionRuntime: AgentSessionInteractionRuntime?
 
@@ -473,6 +484,9 @@ final class AgentSessionRuntimeStore {
         }
 
         private var providerInputRuntime: AgentSessionProviderInputRuntime?
+        var installedProviderInput: AgentSessionProviderInputRuntime? {
+            providerInputRuntime
+        }
 
         /// Install once from host composition. The legacy VM has an immutable private scope,
         /// catalog and recorder; presentation attachment must reuse this service, not reconfigure it.
@@ -510,6 +524,18 @@ final class AgentSessionRuntimeStore {
             persistence.queue
         }
 
+        /// Scope-owned producers can still owe acknowledgements after their last session leaves
+        /// the runtime map. Do not infer that the host is idle from an empty map alone.
+        var hasPendingHostEffects: Bool {
+            !saveQueue.inFlightSessionIDs.isEmpty || attachments.hasPendingRetention
+                || worktrees.pendingTransitions != 0 || continuation.hasPendingStarts
+                || installedInteractions?.hasPendingEffects == true || !sessionDeletionDrains.isEmpty
+                || messageDelivery.hasPending()
+                || linkExecution?.pendingSendEffects.isEmpty == false
+                || linkExecution?.pendingStopEffects.isEmpty == false
+                || linkExecution?.pendingSelfCompactEffects.isEmpty == false
+        }
+
         /// The host fences readiness synchronously when destructive owner adoption is queued,
         /// and releases it only after that adoption's discard slice (or its own abandoned exit).
         private(set) var isAwaitingWorkspaceAdoption = false
@@ -541,6 +567,15 @@ final class AgentSessionRuntimeStore {
             return true
         }
 
+        /// A never-published candidate rejected before it had a link runtime owns no link
+        /// effects. Verify that there is nothing admitted before releasing any of its resources.
+        func releaseUnpublishedWriterClaims() -> Bool {
+            guard sessions.isEmpty, linkExecution == nil, execution == nil,
+                  retainedDrain == nil, installedInteractions?.hasPendingEffects != true
+            else { return false }
+            return releaseWriterClaimsAfterDrain()
+        }
+
         /// Host-only full policy, after exact producer/provider/domain joins and final saves.
         /// Legacy prepared teardown continues to call the compatibility entry point above.
         @discardableResult
@@ -550,38 +585,47 @@ final class AgentSessionRuntimeStore {
             return releaseWriterClaimsAfterDrain()
         }
 
-        /// Per-session release under the existing scope retirement fence. The host must first
-        /// join provider/domain teardown and acknowledge the final save; timeout is not a receipt.
-        /// A sibling's effects never release or block this exact object's claim. This primitive
-        /// has no VM caller until host cutover; presentation removal/publication belongs to that host.
+        /// A release requires positive teardown and settlement on the originating object. A
+        /// deletion can acknowledge one participant without closing sibling admission.
         @discardableResult
-        func releaseWriterClaim(for session: AgentTabSession) -> Bool {
-            guard isRetiring, worktrees.pendingTransitions == 0, settlement(for: session).isSettled else { return false }
+        func releaseWriterClaim(for session: AgentTabSession, afterCommittedDeletion: Bool = false) -> Bool {
+            if afterCommittedDeletion {
+                guard let id = session.activeAgentSessionID, AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id),
+                      sessionDeletionDrains[ObjectIdentifier(session)] != nil else { return false }
+            } else if !isRetiring { return false }
+            guard worktrees.pendingTransitions == 0, settlement(for: session).isSettled else { return false }
             var remaining = sessions
             remaining.removeValue(forKey: session.tabID)
-            releasedSessionTabIDs.insert(session.tabID)
-            replaceSessions(remaining)
+            if isRetiring { releasedSessionTabIDs.insert(session.tabID) }
+            replaceSessions(remaining, acknowledgingDeletion: afterCommittedDeletion ? ObjectIdentifier(session) : nil)
             return true
         }
 
+        var sessionDeletionDrains: [ObjectIdentifier: AgentSessionHostDrainRuntime] = [:]
         private(set) var sessions: [UUID: AgentTabSession] = [:]
         private var releasedSessionTabIDs: Set<UUID> = []
-        fileprivate struct LiveClaim {
-            let sessionID: UUID?
-            let incarnationID = UUID()
-        }
-
-        fileprivate var liveClaimByTabID: [UUID: LiveClaim] = [:]
-        private var liveTabIDsBySessionID: [UUID: Set<UUID>] = [:]
+        fileprivate var incarnations = AgentSessionIncarnationIndex()
 
         fileprivate init(store: AgentSessionRuntimeStore) {
             self.store = store
         }
 
         func replaceSessions(_ replacement: [UUID: AgentTabSession]) {
+            replaceSessions(replacement, acknowledgingDeletion: nil)
+        }
+
+        private func replaceSessions(_ replacement: [UUID: AgentTabSession], acknowledgingDeletion: ObjectIdentifier?) {
             guard !hasReleasedWriterClaims || replacement.isEmpty else { return }
             let previous = sessions
             sessions = replacement.filter { !releasedSessionTabIDs.contains($0.key) }
+            if !sessionDeletionDrains.isEmpty {
+                for (tabID, session) in previous {
+                    let identity = ObjectIdentifier(session)
+                    if identity != acknowledgingDeletion, sessionDeletionDrains[identity] != nil {
+                        sessions[tabID] = session
+                    }
+                }
+            }
             for (tabID, session) in previous where sessions[tabID] !== session {
                 store.refreshBindingObservation(for: session)
                 updateLiveSessionBindingIndex(tabID: tabID)
@@ -596,7 +640,7 @@ final class AgentSessionRuntimeStore {
 
         fileprivate func holdsSlot(session: AgentTabSession, incarnationID: UUID, binding: AgentPersistentSessionBindingIdentity?) -> Bool {
             !hasReleasedWriterClaims && sessions[session.tabID] === session
-                && liveClaimByTabID[session.tabID]?.incarnationID == incarnationID
+                && incarnations.claim(for: session.tabID)?.incarnationID == incarnationID
                 && session.persistentSessionBindingIdentity == binding
         }
 
@@ -604,9 +648,16 @@ final class AgentSessionRuntimeStore {
             identity.scopeID == id && holdsSlot(session: session, incarnationID: identity.incarnationID, binding: identity.binding)
         }
 
+        /// Presentation follows this installed object through an authorized same-object rebind.
+        /// This is not command admission and never follows a removed/reinstalled incarnation.
+        func holdsPresentationIncarnation(of writer: WriterIdentity, session: AgentTabSession) -> Bool {
+            writer.scopeID == id && sessions[session.tabID] === session
+                && incarnations.claim(for: session.tabID)?.incarnationID == writer.incarnationID
+        }
+
         func membership(of session: AgentTabSession) -> Membership? {
             guard !hasReleasedWriterClaims, sessions[session.tabID] === session,
-                  let claim = liveClaimByTabID[session.tabID] else { return nil }
+                  let claim = incarnations.claim(for: session.tabID) else { return nil }
             return Membership(scope: self, session: session, incarnationID: claim.incarnationID, binding: session.persistentSessionBindingIdentity)
         }
 
@@ -627,24 +678,16 @@ final class AgentSessionRuntimeStore {
         }
 
         func liveSessionTabIDs(for sessionID: UUID) -> Set<UUID> {
-            liveTabIDsBySessionID[sessionID] ?? []
+            incarnations.tabIDs(for: sessionID)
         }
 
         fileprivate func updateLiveSessionBindingIndex(tabID: UUID) {
-            if let previous = liveClaimByTabID.removeValue(forKey: tabID)?.sessionID {
-                liveTabIDsBySessionID[previous]?.remove(tabID)
-                if liveTabIDsBySessionID[previous]?.isEmpty == true {
-                    liveTabIDsBySessionID.removeValue(forKey: previous)
-                }
+            guard let session = sessions[tabID] else {
+                incarnations.remove(tabID: tabID)
+                return
             }
-            if let session = sessions[tabID] {
-                // Unbound members need the same ABA fence as persistent writers. They never
-                // enter the reverse session-ID index or resolve as a persistent Writer.
-                let current = session.activeAgentSessionID
-                liveClaimByTabID[tabID] = LiveClaim(sessionID: current)
-                noteSettlementChanged()
-                if let current { liveTabIDsBySessionID[current, default: []].insert(tabID) }
-            }
+            incarnations.install(tabID: tabID, sessionID: session.activeAgentSessionID)
+            noteSettlementChanged()
         }
     }
 }

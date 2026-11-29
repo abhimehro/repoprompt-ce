@@ -57,14 +57,20 @@ final class AgentSessionHostStartupResources {
             capturedActivation = activations.latestSessionIndexOwner
         }
         guard !lease.isReleased, !settings.isReleased,
-              let activation = capturedActivation, activation.workspaceID == workspaceID,
-              lease.snapshot.contexts.contains(where: { $0.metadata.identity == context && $0.health != .removed })
+              let activation = capturedActivation, activation.workspaceID == workspaceID
         else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
         // Decode the exact canonical bytes, not the currently selected tab or a later projection.
-        let document = try JSONDecoder().decode(WorkspaceModel.self, from: lease.snapshot.document.documentBytes)
-        let tabs = document.composeTabs.filter { $0.id == session.tabID }
-        guard document.id == workspaceID, tabs.count == 1, let tab = tabs.first else {
-            throw AgentHostWorkspaceResources.Failure.contextUnavailable
+        let tab: ComposeTabState
+        if let hostActivation {
+            guard let carrier = hostActivation.executionTab(in: lease.snapshot, command: origin) else {
+                throw AgentHostWorkspaceResources.Failure.contextUnavailable
+            }
+            tab = carrier
+        } else {
+            guard let carrier = lease.snapshot.contexts.first(where: { $0.metadata.identity == context && $0.health != .removed }) else {
+                throw AgentHostWorkspaceResources.Failure.contextUnavailable
+            }
+            tab = try JSONDecoder().decode(ComposeTabState.self, from: carrier.metadata.documentBytes)
         }
         carrierSessionID = tab.activeAgentSessionID
         self.lease = lease
@@ -76,8 +82,8 @@ final class AgentSessionHostStartupResources {
         selection = tab.selection
         worktreeBindings = session.worktreeBindings
         promptText = tab.promptText
-        workspacePaths = lease.snapshot.document.metadata.repoPaths
-        workspace = AgentRunWorkspaceInput(fallbackWorkspacePath: workspacePaths.first)
+        workspacePaths = lease.projectPaths
+        workspace = try AgentRunWorkspaceInput(fallbackWorkspacePath: lease.executionDirectory(for: worktreeBindings))
     }
 
     /// Command admission never substitutes for the independent activation/resource receipt.
@@ -103,8 +109,12 @@ final class AgentSessionHostStartupResources {
         #if DEBUG
             await test_beforeValidation?()
         #endif
-        guard await lease.isCurrent() else { return false }
-        return isCurrent
+        let resourcesAreCurrent: Bool = if let hostActivation {
+            await hostActivation.validateExecutionInput(lease: lease, command: origin)
+        } else {
+            await lease.isCurrent()
+        }
+        return resourcesAreCurrent && isCurrent
     }
 
     func inputWorkspace(for session: AgentTabSession) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource? {
@@ -113,7 +123,7 @@ final class AgentSessionHostStartupResources {
         }
         return .init(store: lease.resources.files, lookupSource: .init(
             activeAgentSessionID: origin.writer.identity.sessionID, worktreeBindings: worktreeBindings
-        ), workspacePaths: workspacePaths, isCurrent: { self.isCurrent }, validate: { await self.validate() })
+        ), workspacePaths: workspacePaths, retainedRoots: lease, isCurrent: { self.isCurrent }, validate: { await self.validate() })
     }
 
     func initialThreadInput(for session: AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput? {
