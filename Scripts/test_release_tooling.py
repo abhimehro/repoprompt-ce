@@ -15,9 +15,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import conductor
+import write_app_artifact_manifest as artifact_manifest
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
@@ -928,6 +930,83 @@ class EmbeddedProvisioningProfileTests(unittest.TestCase):
                     'cp "$REPOPROMPT_PROVISIONING_PROFILE"',
                     source,
                 )
+
+
+class ReleaseTelemetryMatrixContractTests(unittest.TestCase):
+    """Portable contracts for release telemetry on/off without macOS packaging."""
+
+    @staticmethod
+    def fixture_signing() -> dict[str, object]:
+        return {
+            "identifier": "com.repoprompt.ce.fixture",
+            "team_identifier": None,
+            "authorities": [],
+            "designated_requirement": None,
+            "leaf_certificate_sha256": None,
+            "entitlements_sha256": None,
+        }
+
+    def build_fixture_app(self, root: Path, *, sentry_dsn: str | None) -> Path:
+        app = root / "RepoPrompt.app"
+        macos = app / "Contents" / "MacOS"
+        macos.mkdir(parents=True)
+        (macos / "RepoPrompt").write_bytes(b"fixture-app\n")
+        (macos / "repoprompt-mcp").write_bytes(b"fixture-mcp\n")
+        info: dict[str, object] = {
+            "CFBundleExecutable": "RepoPrompt",
+            "CFBundleIdentifier": "com.repoprompt.ce.fixture",
+            "CFBundleShortVersionString": "0.0.0",
+            "CFBundleVersion": "1",
+            "RepoPromptSigningMode": "release-candidate-adhoc",
+        }
+        if sentry_dsn is not None:
+            info["RepoPromptSentryDSN"] = sentry_dsn
+        with (app / "Contents" / "Info.plist").open("wb") as handle:
+            plistlib.dump(info, handle)
+        return app
+
+    def collect_manifest(self, app: Path) -> dict[str, Any]:
+        with (
+            mock.patch.object(
+                artifact_manifest, "architectures", return_value=["arm64", "x86_64"]
+            ),
+            mock.patch.object(
+                artifact_manifest, "signing_details", return_value=self.fixture_signing()
+            ),
+        ):
+            return artifact_manifest.collect_manifest(app, ["arm64", "x86_64"])
+
+    def test_artifact_manifest_telemetry_enabled_tracks_dsn_presence(self) -> None:
+        cases = (
+            ("https://public@o0.ingest.sentry.io/0", True),
+            ("", False),
+            ("   ", False),
+            (None, False),
+        )
+        for dsn, expected in cases:
+            with self.subTest(dsn=dsn), tempfile.TemporaryDirectory() as temporary_directory:
+                app = self.build_fixture_app(Path(temporary_directory), sentry_dsn=dsn)
+                manifest = self.collect_manifest(app)
+                bundle = manifest["bundle"]
+                self.assertIsInstance(bundle, dict)
+                self.assertEqual(bundle["telemetry_enabled"], expected)
+                serialized = json.dumps(manifest)
+                self.assertNotIn("ingest.sentry.io", serialized)
+                if isinstance(dsn, str) and dsn.strip():
+                    self.assertNotIn(dsn, serialized)
+
+    def test_tip_final_artifact_requires_telemetry_enabled(self) -> None:
+        source = (SCRIPT_DIR / "main_tip_release.sh").read_text(encoding="utf-8")
+        self.assertIn("assert_tip_manifest_telemetry_enabled", source)
+        self.assertIn(
+            'manifest.get("bundle", {}).get("telemetry_enabled") is not True',
+            source,
+        )
+        self.assertIn("telemetry_enabled=true", source)
+
+    def test_packaged_smoke_disables_telemetry_for_the_process(self) -> None:
+        source = (SCRIPT_DIR / "smoke_packaged_mcp_roundtrip.sh").read_text(encoding="utf-8")
+        self.assertRegex(source, r"REPOPROMPT_TELEMETRY_DISABLED=1\s*\\")
 
 
 if __name__ == "__main__":

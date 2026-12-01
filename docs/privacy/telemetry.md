@@ -33,6 +33,11 @@ production builds, release-candidate ad-hoc builds, UI-test launches, and stress
 Local DEBUG builds may use `REPOPROMPT_SENTRY_DSN` only for integration testing; official release
 telemetry uses the signed bundle's `RepoPromptSentryDSN` instead.
 
+For the release build/run matrix (linked+DSN, linked+no-DSN, process-disabled, and
+unlinked local builds), see
+[Release telemetry configuration matrix](../releasing.md#release-telemetry-configuration-matrix)
+in the releasing guide.
+
 ## Account usage limits (separate from diagnostic telemetry)
 
 The optional usage-limit display is controlled by **Settings → Agent Mode → Overview →
