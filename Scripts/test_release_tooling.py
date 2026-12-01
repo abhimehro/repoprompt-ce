@@ -930,5 +930,109 @@ class EmbeddedProvisioningProfileTests(unittest.TestCase):
                 )
 
 
+class ReleaseTelemetryMatrixContractTests(unittest.TestCase):
+    """Portable contracts for release telemetry on/off without macOS packaging."""
+
+    @staticmethod
+    def write_stub_tool(path: Path, body: str) -> None:
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+
+    def build_fixture_app(self, root: Path, *, sentry_dsn: str | None) -> Path:
+        app = root / "RepoPrompt.app"
+        macos = app / "Contents" / "MacOS"
+        macos.mkdir(parents=True)
+        (macos / "RepoPrompt").write_bytes(b"fixture-app\n")
+        (macos / "repoprompt-mcp").write_bytes(b"fixture-mcp\n")
+        info: dict[str, object] = {
+            "CFBundleExecutable": "RepoPrompt",
+            "CFBundleIdentifier": "com.repoprompt.ce.fixture",
+            "CFBundleShortVersionString": "0.0.0",
+            "CFBundleVersion": "1",
+            "RepoPromptSigningMode": "release-candidate-adhoc",
+        }
+        if sentry_dsn is not None:
+            info["RepoPromptSentryDSN"] = sentry_dsn
+        with (app / "Contents" / "Info.plist").open("wb") as handle:
+            plistlib.dump(info, handle)
+        return app
+
+    def write_manifest(self, root: Path, app: Path) -> dict[str, object]:
+        tools = root / "tools"
+        tools.mkdir()
+        self.write_stub_tool(
+            tools / "lipo",
+            "#!/usr/bin/env bash\nprintf 'arm64 x86_64\\n'\n",
+        )
+        self.write_stub_tool(
+            tools / "codesign",
+            "#!/usr/bin/env bash\n"
+            'if [[ "$*" == *"--extract-certificates="* ]]; then exit 0; fi\n'
+            'if [[ "$*" == *"--entitlements"* ]]; then exit 1; fi\n'
+            'if [[ "$*" == *"-r-"* ]]; then exit 1; fi\n'
+            "printf 'Identifier=com.repoprompt.ce.fixture\\n' >&2\n"
+            "printf 'TeamIdentifier=not set\\n' >&2\n"
+            "exit 0\n",
+        )
+        output = root / "artifact-manifest.json"
+        env = {
+            **os.environ,
+            "PATH": f"{tools}:{os.defpath}",
+            "LIPO": str(tools / "lipo"),
+            "CODESIGN": str(tools / "codesign"),
+        }
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "write_app_artifact_manifest.py"),
+                "write",
+                "--app",
+                str(app),
+                "--output",
+                str(output),
+                "--expected-architectures",
+                "arm64,x86_64",
+            ],
+            cwd=ROOT_DIR,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(output.read_text(encoding="utf-8"))
+
+    def test_artifact_manifest_telemetry_enabled_tracks_dsn_presence(self) -> None:
+        cases = (
+            ("https://public@o0.ingest.sentry.io/0", True),
+            ("", False),
+            ("   ", False),
+            (None, False),
+        )
+        for dsn, expected in cases:
+            with self.subTest(dsn=dsn), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                app = self.build_fixture_app(root, sentry_dsn=dsn)
+                manifest = self.write_manifest(root, app)
+                self.assertEqual(manifest["bundle"]["telemetry_enabled"], expected)
+                serialized = json.dumps(manifest)
+                self.assertNotIn("ingest.sentry.io", serialized)
+                if isinstance(dsn, str) and dsn.strip():
+                    self.assertNotIn(dsn, serialized)
+
+    def test_tip_final_artifact_requires_telemetry_enabled(self) -> None:
+        source = (SCRIPT_DIR / "main_tip_release.sh").read_text(encoding="utf-8")
+        self.assertIn("assert_tip_manifest_telemetry_enabled", source)
+        self.assertIn(
+            'manifest.get("bundle", {}).get("telemetry_enabled") is not True',
+            source,
+        )
+        self.assertIn("telemetry_enabled=true", source)
+
+    def test_packaged_smoke_disables_telemetry_for_the_process(self) -> None:
+        source = (SCRIPT_DIR / "smoke_packaged_mcp_roundtrip.sh").read_text(encoding="utf-8")
+        self.assertRegex(source, r"REPOPROMPT_TELEMETRY_DISABLED=1\s*\\")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1029,6 +1029,45 @@ Sentry event detail:
 Relaunch the app once without the argument so the SDK can flush the cached native
 crash report.
 
+### Release telemetry configuration matrix
+
+Official public drafts always **link** the Sentry SDK (`REPOPROMPT_ENABLE_SENTRY=1`).
+"Telemetry on/off" for release candidates is therefore not "build without Sentry."
+It is which of the following layers are active for a given artifact or process.
+Privacy details live in [`docs/privacy/telemetry.md`](privacy/telemetry.md).
+
+| Variant | Build link | Bundle DSN | Process / Settings | Manifest `telemetry_enabled` | Typical use |
+| --- | --- | --- | --- | --- | --- |
+| A | `REPOPROMPT_ENABLE_SENTRY=1` | Injected at sign (`SENTRY_DSN` → `RepoPromptSentryDSN`) | Enabled (opt-out) | `true` | Official Tip/stable signed artifacts |
+| B | `REPOPROMPT_ENABLE_SENTRY=1` | Omitted at sign | Inactive (no DSN) | `false` | Fail-safe signed candidate; SDK linked but cannot route |
+| C | Linked (A or B binary) | Present or absent | `REPOPROMPT_TELEMETRY_DISABLED=1` and/or Settings off | Unchanged from sign | Packaged smoke; local comparison without emitting events |
+| D | Link omitted (`REPOPROMPT_ENABLE_SENTRY` unset/`0`) | N/A | Inactive | N/A (not an official stage output) | Local/debug/self-compiled builds |
+
+Contract notes:
+
+- Official `stage_prepare` / Tip signing **refuse** Variant D for public drafts.
+- Tip's final artifact assert requires Variant A (`telemetry_enabled: true`).
+- Packaged MCP smoke always forces Variant C so CI does not emit production events.
+- Artifact manifests record only the boolean; they never store the DSN.
+- Measured release RSS / CPU A/B across A–C is a macOS operator follow-up, not a Linux portable gate. See [memory-constrained indexing status](testing.md#memory-constrained-indexing-and-release-rss-status).
+
+Operator commands:
+
+```bash
+# Variant A shape: link during stage; inject DSN only in the protected signing job
+REPOPROMPT_ENABLE_SENTRY=1 ./Scripts/release.sh stage-prepare
+# Signing job supplies SENTRY_DSN → Scripts/sign_staged_release.sh
+
+# Variant B shape: same linked stage; leave SENTRY_DSN unset at sign (fail-safe off)
+# Manifest must record telemetry_enabled: false
+
+# Variant C: run any telemetry-capable binary without emitting
+REPOPROMPT_TELEMETRY_DISABLED=1 /path/to/RepoPrompt\ CE.app/Contents/MacOS/RepoPrompt
+
+# Variant D: local debug without Sentry product link
+./Scripts/package_app.sh debug
+```
+
 Official workflows do not take an application or Installer identity label from a GitHub Actions
 string variable. They derive the expected labels from `Scripts/apple_identity_policy.json` through
 `stable_rollout.py packaging-context`, then validate the imported identity in the ephemeral keychain

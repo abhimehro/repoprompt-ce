@@ -974,6 +974,34 @@ created non-overwriting with mode `0700`; files use `0600`. Review before
 sharing. Summary/scoreboard output must not be treated as privacy-scrubbed raw
 evidence.
 
+### Memory-constrained indexing and release RSS status
+
+Inventory for indexing memory and release-config benchmarks. It does **not**
+claim a shipped memory-budget gate.
+
+| Capability | Status | Entry |
+| --- | --- | --- |
+| DEBUG process RSS sampler (owned `session_id`) | Shipped | `__repoprompt_debug_diagnostics` memory ops; see above |
+| Live worktree-startup harness with sampler ownership | Shipped (DEBUG app) | `Scripts/worktree_startup_live_benchmark.py` |
+| Host-resource memory envelopes + admission unit tests | Shipped | [`docs/architecture/host-resource-admission.md`](architecture/host-resource-admission.md) |
+| Controlled Debug A/B search/read evidence | Partial | `HostAdmissionControlledEvidenceTests` (Debug XCTest; competing host) |
+| Release telemetry on/off configuration matrix | Documented | [`docs/releasing.md`](releasing.md#release-telemetry-configuration-matrix) |
+| Memory-constrained **full-source initial indexing** bench (budget, fixture, pass/fail RSS) | Open | Host-resource open items; not a CI gate |
+| Release-build indexing / RSS certification (Variants A–C) | Open | Requires macOS release packaging + sampling |
+
+Portable checks that do not need a running app:
+
+```bash
+python3 Scripts/test_release_tooling.py
+python3 Scripts/worktree_startup_live_benchmark.py self-test
+```
+
+macOS operators who need live RSS evidence: keep a DEBUG CE app running, enable
+worktree-startup diagnostics only when required, run `preflight` then `run` (or
+`codemap-gate`) with owned memory-sampler acquisition, and treat results as
+Debug evidence unless the binary is an approved release candidate under the
+[telemetry matrix](releasing.md#release-telemetry-configuration-matrix).
+
 ### Mandatory live codemap projection-demand gate
 
 `codemap-gate` is the packaged-app release authority for live codemap demand.
