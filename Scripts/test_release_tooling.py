@@ -15,9 +15,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import conductor
+import write_app_artifact_manifest as artifact_manifest
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
@@ -934,9 +936,15 @@ class ReleaseTelemetryMatrixContractTests(unittest.TestCase):
     """Portable contracts for release telemetry on/off without macOS packaging."""
 
     @staticmethod
-    def write_stub_tool(path: Path, body: str) -> None:
-        path.write_text(body, encoding="utf-8")
-        path.chmod(0o755)
+    def fixture_signing() -> dict[str, object]:
+        return {
+            "identifier": "com.repoprompt.ce.fixture",
+            "team_identifier": None,
+            "authorities": [],
+            "designated_requirement": None,
+            "leaf_certificate_sha256": None,
+            "entitlements_sha256": None,
+        }
 
     def build_fixture_app(self, root: Path, *, sentry_dsn: str | None) -> Path:
         app = root / "RepoPrompt.app"
@@ -957,50 +965,16 @@ class ReleaseTelemetryMatrixContractTests(unittest.TestCase):
             plistlib.dump(info, handle)
         return app
 
-    def write_manifest(self, root: Path, app: Path) -> dict[str, object]:
-        tools = root / "tools"
-        tools.mkdir()
-        self.write_stub_tool(
-            tools / "lipo",
-            "#!/usr/bin/env bash\nprintf 'arm64 x86_64\\n'\n",
-        )
-        self.write_stub_tool(
-            tools / "codesign",
-            "#!/usr/bin/env bash\n"
-            'if [[ "$*" == *"--extract-certificates="* ]]; then exit 0; fi\n'
-            'if [[ "$*" == *"--entitlements"* ]]; then exit 1; fi\n'
-            'if [[ "$*" == *"-r-"* ]]; then exit 1; fi\n'
-            "printf 'Identifier=com.repoprompt.ce.fixture\\n' >&2\n"
-            "printf 'TeamIdentifier=not set\\n' >&2\n"
-            "exit 0\n",
-        )
-        output = root / "artifact-manifest.json"
-        env = {
-            **os.environ,
-            "PATH": f"{tools}:{os.defpath}",
-            "LIPO": str(tools / "lipo"),
-            "CODESIGN": str(tools / "codesign"),
-        }
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT_DIR / "write_app_artifact_manifest.py"),
-                "write",
-                "--app",
-                str(app),
-                "--output",
-                str(output),
-                "--expected-architectures",
-                "arm64,x86_64",
-            ],
-            cwd=ROOT_DIR,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return json.loads(output.read_text(encoding="utf-8"))
+    def collect_manifest(self, app: Path) -> dict[str, Any]:
+        with (
+            mock.patch.object(
+                artifact_manifest, "architectures", return_value=["arm64", "x86_64"]
+            ),
+            mock.patch.object(
+                artifact_manifest, "signing_details", return_value=self.fixture_signing()
+            ),
+        ):
+            return artifact_manifest.collect_manifest(app, ["arm64", "x86_64"])
 
     def test_artifact_manifest_telemetry_enabled_tracks_dsn_presence(self) -> None:
         cases = (
@@ -1011,10 +985,11 @@ class ReleaseTelemetryMatrixContractTests(unittest.TestCase):
         )
         for dsn, expected in cases:
             with self.subTest(dsn=dsn), tempfile.TemporaryDirectory() as temporary_directory:
-                root = Path(temporary_directory)
-                app = self.build_fixture_app(root, sentry_dsn=dsn)
-                manifest = self.write_manifest(root, app)
-                self.assertEqual(manifest["bundle"]["telemetry_enabled"], expected)
+                app = self.build_fixture_app(Path(temporary_directory), sentry_dsn=dsn)
+                manifest = self.collect_manifest(app)
+                bundle = manifest["bundle"]
+                self.assertIsInstance(bundle, dict)
+                self.assertEqual(bundle["telemetry_enabled"], expected)
                 serialized = json.dumps(manifest)
                 self.assertNotIn("ingest.sentry.io", serialized)
                 if isinstance(dsn, str) and dsn.strip():
