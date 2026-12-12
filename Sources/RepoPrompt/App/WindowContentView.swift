@@ -5,6 +5,8 @@
 //  Created by Eric Provencher on 2025-03-24.
 //
 
+import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 /// This view holds exactly one @StateObject WindowState, meaning
@@ -21,9 +23,14 @@ struct WindowContentView: View {
     @EnvironmentObject var sparkleManager: SparkleUpdaterManager
 
     /// The WindowState itself (your big manager of fileManager, promptManager, etc.)
-    @StateObject private var windowState = WindowState(
-        domainRuntime: AppDomainRuntimeComposition.shared.runtime
-    )
+    @StateObject private var windowState: WindowState
+
+    init(openRequestID: UUID? = nil) {
+        _windowState = StateObject(wrappedValue: WindowState(
+            domainRuntime: AppDomainRuntimeComposition.shared.runtime,
+            openRequestID: openRequestID
+        ))
+    }
 
     var body: some View {
         ContentView(windowState: windowState)
@@ -64,7 +71,7 @@ struct WindowContentView: View {
 
                 AppWindowOpener.shared.mainWindowRegistered()
                 AppWindowOpener.shared.install {
-                    openWindow(id: "main")
+                    openWindow(id: "main", value: $0)
                 }
                 AppWindowOpener.shared.commandCenter.install { openWindow(id: "command-center") }
             }

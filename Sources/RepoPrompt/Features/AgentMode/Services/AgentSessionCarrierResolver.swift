@@ -1,12 +1,11 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// One synchronous view of presented identities and every physical claim touching them. This is
 /// request-local evidence, never a cache or authority retained across an await or mutation.
 @MainActor
 enum AgentSessionCarrierResolver {
-    weak static var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
-
     /// Evidence for projecting an already acknowledged workspace group-order edit. Only the exact
     /// before/after rank may differ; every other carrier and placement conflict remains visible.
     struct AcknowledgedGroupOrder {
@@ -81,6 +80,27 @@ enum AgentSessionCarrierResolver {
         var bindingClaimDescriptions: [UUID: Set<String>] = [:]
         fileprivate var fences: [WindowFence] = []
 
+        /// Agreement across windows is useful evidence for reads. It never confers
+        /// write access. Only the current runtime binding can identify a presenter.
+        @MainActor
+        func agrees(sessionID: UUID, workspaceID: UUID) -> Bool {
+            !ambiguousSessionIDs.contains(sessionID) && runtimeWriterRejections[sessionID] == nil
+                && affectedWorkspaceIDs(for: sessionID).allSatisfy { $0 == workspaceID }
+                && isCurrent()
+        }
+
+        @MainActor
+        func presenter(sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil) -> RuntimeOwner? {
+            guard agrees(sessionID: sessionID, workspaceID: workspaceID),
+                  let owner = uniqueRuntimeOwners[sessionID], owner.writer.isCurrent,
+                  owner.location.workspaceID == workspaceID,
+                  tabID == nil || owner.location.tab.id == tabID,
+                  !owner.location.window.isClosing,
+                  owner.location.window.workspaceManager.activeWorkspaceID == workspaceID
+            else { return nil }
+            return owner
+        }
+
         func bindingConflictDetail(for sessionID: UUID) -> String? {
             if runtimeWriterRejections[sessionID] == .conflicting {
                 return "More than one runtime claim or a mismatched workspace prevents selecting a writer."
@@ -101,11 +121,14 @@ enum AgentSessionCarrierResolver {
         @MainActor
         func isCurrent() -> Bool {
             fences.allSatisfy { fence in
-                let store = fence.window.agentModeViewModel.sessionIndexStore
+                let viewModel = fence.window.agentModeViewModel
+                let store = viewModel.sessionIndexStore
                 return !fence.window.isClosing
                     && fence.window.workspaceManager.activeWorkspaceID == fence.workspaceID
                     && store.sessionIndexOwner == fence.owner
                     && store.latestSessionIndexOwner == fence.latestOwner
+                    && viewModel.isAwaitingWorkspaceAdoption == fence.isAwaitingWorkspaceAdoption
+                    && store.ownerValidatedSessionListCacheReady == fence.sessionListCacheReady
             }
         }
     }
@@ -115,6 +138,8 @@ enum AgentSessionCarrierResolver {
         let workspaceID: UUID?
         let owner: AgentModeViewModel.SessionIndexOwner?
         let latestOwner: AgentModeViewModel.SessionIndexOwner?
+        let isAwaitingWorkspaceAdoption: Bool
+        let sessionListCacheReady: Bool
     }
 
     private struct PhysicalKey: Hashable {
@@ -173,6 +198,7 @@ enum AgentSessionCarrierResolver {
         let workspace: WorkspaceModel?
         let entries: [UUID: AgentSessionIndexEntry]
         let hasCurrentOwner: Bool
+        let sessionListCacheReady: Bool
         let directCarriers: [WorkspaceManagerViewModel.SessionCarrier]
     }
 
@@ -182,10 +208,7 @@ enum AgentSessionCarrierResolver {
         includeRuntimeOwners: Bool = false
     ) -> Snapshot {
         var seenWindows: Set<ObjectIdentifier> = []
-        let runtimeWindows = windows.filter { !$0.isClosing && seenWindows.insert(ObjectIdentifier($0)).inserted }
-        // Prepared runtimes borrow a saved carrier; they are not a second physical/UI claim.
-        // Their exact saved witness is joined below only after real carrier conflicts are checked.
-        let windows = runtimeWindows.filter { !$0.isPreparedSessionOwner }
+        let windows = windows.filter { !$0.isClosing && seenWindows.insert(ObjectIdentifier($0)).inserted }
         // A census intentionally enumerates owners. Point reads never enumerate dictionary keys,
         // unrelated workspaces, or unrelated live sessions to discover their candidate identities.
         let ids: Set<UUID>
@@ -224,9 +247,14 @@ enum AgentSessionCarrierResolver {
             let vm = window.agentModeViewModel
             let store = vm.sessionIndexStore
             let owner = store.sessionIndexOwner
-            let validOwner = owner.map { $0.workspaceID == workspace?.id && store.isOwnerCurrent($0) } ?? false
+            let isAwaitingWorkspaceAdoption = vm.isAwaitingWorkspaceAdoption
+            let sessionListCacheReady = store.ownerValidatedSessionListCacheReady
+            let validOwner = !isAwaitingWorkspaceAdoption
+                && (owner.map { $0.workspaceID == workspace?.id && store.isOwnerCurrent($0) } ?? false)
             snapshot.fences.append(WindowFence(
-                window: window, workspaceID: workspace?.id, owner: owner, latestOwner: store.latestSessionIndexOwner
+                window: window, workspaceID: workspace?.id, owner: owner, latestOwner: store.latestSessionIndexOwner,
+                isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption,
+                sessionListCacheReady: sessionListCacheReady
             ))
             let ownerEntries = validOwner ? store.ownerValidatedSessionIndex : [:]
             var entries: [UUID: AgentSessionIndexEntry] = [:]
@@ -255,6 +283,7 @@ enum AgentSessionCarrierResolver {
             tabIDs.formUnion(direct.map(\.tab.id))
             captures.append(WindowCapture(
                 window: window, workspace: workspace, entries: entries, hasCurrentOwner: validOwner,
+                sessionListCacheReady: sessionListCacheReady,
                 directCarriers: direct
             ))
         }
@@ -357,10 +386,12 @@ enum AgentSessionCarrierResolver {
                 }
                 // A historical candidate that loses fallback selection stays metadata-only.
                 guard let effectiveID, ids.contains(effectiveID), let workspace = capture.workspace else { continue }
+                let entry = capture.entries[effectiveID]
                 snapshot.rows.append(Observation(
                     window: window, workspaceID: workspace.id, workspaceName: workspace.name,
                     sessionID: effectiveID, tab: tab, stashedTabID: carrier.stashedTabID,
-                    entry: capture.entries[effectiveID], hasCurrentMetadataOwner: capture.hasCurrentOwner
+                    entry: entry,
+                    hasCurrentMetadataOwner: capture.hasCurrentOwner && (capture.sessionListCacheReady || entry != nil)
                 ))
             }
         }
@@ -378,7 +409,7 @@ enum AgentSessionCarrierResolver {
             let keys = physicalKeys[id] ?? []
             let hasUnmatchedAddress = !keys.isEmpty && addresses.contains { address in
                 !keys.contains { key in
-                    key.workspaceID == address.workspaceID && key.tabID == address.tabID && key.stashedTabID == nil
+                    key.workspaceID == address.workspaceID && key.tabID == address.tabID
                 }
             }
             if addresses.count > 1 || hasUnmatchedAddress {
@@ -403,24 +434,17 @@ enum AgentSessionCarrierResolver {
                 snapshot.replicatedSessionIDs.insert(row.sessionID)
             }
         }
-        var result = preparedSessionRuntimes?.addingPreparedRuntimeCarriers(
-            to: snapshot, sessionIDs: requestedIDs, windowIDs: Set(windows.map(\.windowID))
-        ) ?? snapshot
         if includeRuntimeOwners {
-            var owners = runtimeWindows
-            for row in result.rows where seenWindows.insert(ObjectIdentifier(row.window)).inserted {
-                owners.append(row.window)
-            }
-            let ownerIDs = requestedIDs ?? result.sessionIDs
+            let ownerIDs = requestedIDs ?? snapshot.sessionIDs
             // One binding census per window serves both the runtime owners and liveness states.
-            let censuses = owners.map { ($0, $0.agentModeViewModel.authoritativeLiveSessionCensus(for: ownerIDs)) }
-            let runtimeOwners = runtimeOwners(in: &result, sessionIDs: ownerIDs)
-            result.uniqueRuntimeOwners = runtimeOwners
-            result.runtimeStatesByWindow = Dictionary(
+            let censuses = windows.map { ($0, $0.agentModeViewModel.authoritativeLiveSessionCensus(for: ownerIDs)) }
+            let runtimeOwners = runtimeOwners(in: &snapshot, sessionIDs: ownerIDs)
+            snapshot.uniqueRuntimeOwners = runtimeOwners
+            snapshot.runtimeStatesByWindow = Dictionary(
                 censuses.map { (ObjectIdentifier($0.0), $0.1.states) }, uniquingKeysWith: { first, _ in first }
             )
         }
-        return result
+        return snapshot
     }
 
     private static func runtimeOwners(

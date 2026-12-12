@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
@@ -67,6 +68,31 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
         session.selectedModelRaw = "claude-opus-5-5"
         viewModel.updateBindingsFromSession(session)
         return session
+    }
+
+    @MainActor
+    func testAntigravitySecurePermissionNotificationRefreshesBothWindows() async throws {
+        let first = effortViewModel()
+        let second = effortViewModel(windowID: 2)
+        first.test_setupObservers()
+        second.test_setupObservers()
+        let firstPreferences = first.providerBindingService.preferences
+        let secondPreferences = second.providerBindingService.preferences
+        let secureStore = try XCTUnwrap(firstPreferences.securePermissions)
+        XCTAssertTrue(secondPreferences.securePermissions === secureStore)
+        let firstRevision = firstPreferences.revision(for: .antigravity)
+        let secondRevision = secondPreferences.revision(for: .antigravity)
+
+        NotificationCenter.default.post(
+            name: .agentPermissionSecureStoreDidChange, object: secureStore,
+            userInfo: [AgentPermissionSecureStoreNotificationKey.domain: AgentPermissionSecureDomain.antigravity.rawValue]
+        )
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        XCTAssertEqual(firstPreferences.revision(for: .antigravity), firstRevision + 1)
+        XCTAssertEqual(secondPreferences.revision(for: .antigravity), secondRevision + 1)
     }
 
     @MainActor
@@ -537,7 +563,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
     }
 
     @MainActor
-    private func fixture(_ controller: ClaudeNativeProcessSessionController) throws -> (ClaudeAgentModeCoordinator, AgentTabSession, ClaudeAgentModeCoordinator.NativeSessionIntent) {
+    private func fixture(_ controller: ClaudeNativeProcessSessionController) throws -> (ClaudeAgentModeCoordinator, AgentTabSession, ClaudeNativeSessionIntent) {
         let coordinator = ClaudeAgentModeCoordinator(
             windowID: 1, workspacePathProvider: { _ in nil },
             claudeControllerFactory: { _, _, _, _ in controller }, autoEffortConfigurationProvider: { .init(enabled: true, selectedBackendRawValue: nil, revision: 0) }

@@ -1191,6 +1191,45 @@ import XCTest
             XCTAssertEqual(reopened.copyPresetId, copyPresetID)
         }
 
+        func testReopeningCurrentFolderPreservesVisibleTabOverSavedSelection() async throws {
+            let runtime = try await makeDomainRuntime()
+            let manager = makeManager(domainRuntime: runtime)
+            let bridge = try XCTUnwrap(domainBridges.last)
+            await manager.awaitInitialized()
+            let folder = try makeFolder(named: "KeepSelectedTab")
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1919)
+            let older = ComposeTabState(name: "Saved selection", promptText: "Older prompt")
+            let visible = ComposeTabState(name: "Window selection", promptText: "Current prompt")
+            let workspace = WorkspaceModel(
+                name: "Existing workspace", repoPaths: [folder.path],
+                composeTabs: [older, visible], activeComposeTabID: older.id
+            )
+            try await createAuthorityWorkspace(workspace, using: client)
+            try await waitUntil { manager.workspace(withID: workspace.id) != nil }
+            let projected = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            let switched = await manager.switchWorkspace(to: projected, saveState: false)
+            XCTAssertTrue(switched.didSwitch)
+            await manager.promptViewModel.switchComposeTab(visible.id)
+            await manager.debugDrainScheduledSaves()
+            XCTAssertEqual(manager.promptViewModel.activeComposeTabID, visible.id)
+            await bridge.stopAndJoinForTesting()
+
+            let latest = await client.canonicalWorkspaceSnapshot(workspace.id)
+            let snapshot = try XCTUnwrap(latest)
+            var peer = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+            peer.activeComposeTabID = older.id
+            peer.dateModified = Date()
+            try await saveAuthoritativeWorkspace(peer, using: client)
+            try await manager.openWorkspace(fromFolderURL: folder, behavior: .createNewWorkspace)
+
+            XCTAssertEqual(manager.activeWorkspaceID, workspace.id)
+            XCTAssertEqual(manager.activeWorkspace?.activeComposeTabID, visible.id)
+            XCTAssertEqual(manager.promptViewModel.activeComposeTabID, visible.id)
+            XCTAssertEqual(manager.promptViewModel.promptText, visible.promptText)
+            let canonical = await client.canonicalWorkspaceSnapshot(workspace.id)
+            XCTAssertEqual(canonical?.document.metadata.activeContextID, older.id)
+        }
+
         func testInteractiveReuseReloadsStaleActiveAuthorityProjection() async throws {
             try await assertInteractiveStaleActivation(metadataPublished: false, refreshBlocked: false)
         }
@@ -1436,6 +1475,8 @@ import XCTest
             let runtime = try await makeDomainRuntime()
             let manager = makeManager(domainRuntime: runtime)
             await manager.awaitInitialized()
+            let bridge = try XCTUnwrap(domainBridges.last)
+            await bridge.awaitInitialProjection()
             let folder = try makeFolder(named: "PersistentUnownedActivation")
             let unowned = WorkspaceModel(
                 name: "Persistent Unowned",
@@ -2025,7 +2066,7 @@ import XCTest
             )
             let activeIDBeforeOpen = manager.activeWorkspaceID
             let countBeforeOpen = manager.workspaces.count
-            let sessionProvider = OpenFolderWorkspaceSwitchSessionProvider()
+            let sessionProvider = StaticWorkspaceSwitchSessionProvider(id: "open-folder-orchestration")
             manager.registerSwitchSessionProvider(sessionProvider)
 
             let openTask = Task {
@@ -2055,21 +2096,13 @@ import XCTest
             XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
         }
 
-        func testLastRootRemovalPublishesMissingDefaultBeforeActivation() async throws {
-            try await assertLastRootRemovalWhileDefaultPublishes(addRootWhilePublishing: false)
-        }
-
-        func testLastRootRemovalRechecksRootsAfterDefaultPublication() async throws {
-            try await assertLastRootRemovalWhileDefaultPublishes(addRootWhilePublishing: true)
-        }
-
-        private func assertLastRootRemovalWhileDefaultPublishes(addRootWhilePublishing: Bool) async throws {
+        func testLastRootRemovalExitsToEmptyWindowWithoutCreatingDefaultWorkspace() async throws {
             let runtime = try await makeDomainRuntime()
             let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1322)
             let manager = makeManager(domainRuntime: runtime)
             await manager.awaitInitialized()
-            let initialDefault = try XCTUnwrap(manager.workspaces.first(where: { $0.isSystemWorkspace }))
-            let folder = try makeFolder(named: "LastRootMissingDefault")
+            XCTAssertNil(manager.activeWorkspaceID)
+            let folder = try makeFolder(named: "LastRootEmptyExit")
             let workspace = WorkspaceModel(
                 name: "Last Root Workspace",
                 repoPaths: [folder.path]
@@ -2082,71 +2115,16 @@ import XCTest
             let initialSwitch = await manager.switchWorkspace(
                 to: projectedWorkspace,
                 saveState: false,
-                reason: "lastRootMissingDefaultFixture"
+                reason: "lastRootEmptyExitFixture"
             )
             XCTAssertEqual(initialSwitch, .switched)
 
-            let beforeDelete = await client.snapshot()
-            let authoritativeDefault = try XCTUnwrap(beforeDelete.workspaces.first(where: {
-                $0.document.workspaceID == initialDefault.id
-            }))
-            let deleteOutcome = await client.delete(
-                workspaceID: initialDefault.id,
-                expectedCatalogRevision: beforeDelete.catalogRevision,
-                expectedWorkspaceRevision: authoritativeDefault.revisions.workingRevision
-            )
-            XCTAssertEqual(deleteOutcome.disposition, .applied)
-            try await waitUntil {
-                manager.workspace(withID: initialDefault.id) == nil
-            }
+            await manager.removeFolder(folder.path, from: projectedWorkspace)
 
-            let publicationGate = WorkspaceRootMutationTestGate()
-            manager.setSystemWorkspaceCreationWillPublishHandlerForTesting { _ in
-                await publicationGate.pauseUntilReleased()
-            }
-            defer {
-                manager.setSystemWorkspaceCreationWillPublishHandlerForTesting(nil)
-            }
-            let removal = Task {
-                await manager.removeFolder(folder.path, from: projectedWorkspace)
-            }
-            await publicationGate.waitUntilPaused()
-            XCTAssertEqual(manager.activeWorkspaceID, workspace.id)
-
-            let addedFolder: URL?
-            do {
-                if addRootWhilePublishing {
-                    let additionalRoot = try makeFolder(named: "AddedDuringDefaultPublication")
-                    try await manager.addFolder(additionalRoot, to: projectedWorkspace)
-                    addedFolder = additionalRoot
-                } else {
-                    addedFolder = nil
-                }
-            } catch {
-                await publicationGate.release()
-                await removal.value
-                throw error
-            }
-            await publicationGate.release()
-            await removal.value
-
-            if let addedFolder {
-                XCTAssertEqual(manager.activeWorkspaceID, workspace.id)
-                XCTAssertEqual(manager.activeWorkspace?.repoPaths, [addedFolder.path])
-                let canonicalSnapshot = await client.canonicalWorkspaceSnapshot(workspace.id)
-                let canonical = try XCTUnwrap(canonicalSnapshot)
-                let persisted = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
-                XCTAssertEqual(persisted.repoPaths, [addedFolder.path])
-                return
-            }
-
-            let activatedDefault = try XCTUnwrap(manager.activeWorkspace)
-            XCTAssertTrue(activatedDefault.isSystemWorkspace)
-            XCTAssertEqual(activatedDefault.name, "Default")
-            XCTAssertTrue(activatedDefault.repoPaths.isEmpty)
-            XCTAssertNotEqual(activatedDefault.id, initialDefault.id)
-            let authoritativeCreatedDefault = await client.canonicalWorkspaceSnapshot(activatedDefault.id)
-            XCTAssertNotNil(authoritativeCreatedDefault)
+            XCTAssertNil(manager.activeWorkspaceID)
+            XCTAssertNil(manager.activeWorkspace)
+            let snapshot = await client.snapshot()
+            XCTAssertFalse(snapshot.workspaces.contains(where: \.document.metadata.isSystemWorkspace))
         }
 
         func testBlockedMatchedSwitchDoesNotCreateReplacement() async throws {
@@ -2428,7 +2406,6 @@ import XCTest
         private func makeManager(domainRuntime: MCPDomainRuntime? = nil) -> WorkspaceManagerViewModel {
             let composition = WindowStateCompositionFactory.make(
                 windowID: -1300 - Int.random(in: 1 ... 99),
-                deferredInitialAgentSystemWorkspaceRefresh: true,
                 sharedMCPService: MCPService(),
                 domainRuntime: domainRuntime
             )
@@ -2489,20 +2466,6 @@ import XCTest
                 waiter = continuation
             }
         }
-    }
-
-    @MainActor
-    private final class OpenFolderWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
-        func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
-            [WorkspaceSwitchSessionItem(
-                id: "open-folder-orchestration",
-                count: 1,
-                singularLabel: "active session",
-                pluralLabel: "active sessions"
-            )]
-        }
-
-        func cancelSwitchSessions() async {}
     }
 
     private enum WorkspaceOpenFolderOrchestrationTestError: Error {

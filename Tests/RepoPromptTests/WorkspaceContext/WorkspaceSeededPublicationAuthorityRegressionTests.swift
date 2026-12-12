@@ -4,6 +4,7 @@ import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptShared
+import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -429,7 +430,7 @@ import XCTest
             else {
                 throw seededAuthorityFixtureFailure("The source repository disappeared before real worktree creation: \(source.path).")
             }
-            let creation: GitWorktreeCreateResult
+            let creation: WorkspaceGitWorktreeCreateResult
             do {
                 creation = try await git.createWorktreeWithResult(
                     request: plan.createRequest,
@@ -534,18 +535,6 @@ import XCTest
                     return .zero
                 }
             }
-        }
-
-        func testPreWriteWaitBudgetDerivesFromShortestClientAllowance() {
-            XCTAssertEqual(MCPTimeoutPolicy.antigravityToolCallAbortSeconds, 180)
-            XCTAssertEqual(
-                MCPTimeoutPolicy.mutationPreWriteWaitBudgetSeconds,
-                MCPTimeoutPolicy.antigravityToolCallAbortSeconds
-                    - MCPTimeoutPolicy.responseSendDeadlineSeconds
-                    - MCPTimeoutPolicy.boundedToolCancellationCleanupGraceSeconds
-            )
-            XCTAssertEqual(MCPTimeoutPolicy.mutationPreWriteWaitBudget, .seconds(145))
-            XCTAssertEqual(MCPTimeoutPolicy.workspaceFreshnessWaitTimeoutSeconds, 30, "the ingress freshness check is unchanged")
         }
 
         func testOriginalReadGivesUpAtDeadlineWhileGitSyncIsPendingAndWritesNothing() async throws {

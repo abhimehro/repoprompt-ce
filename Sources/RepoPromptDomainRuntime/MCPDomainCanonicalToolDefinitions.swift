@@ -8,7 +8,13 @@ import RepoPromptShared
 /// resource or recorded from a live app window. Both app and standalone compositions bind
 /// these values, and fingerprint tests cover every catalog entry.
 package enum MCPDomainCanonicalToolDefinitions {
-    package static let definitions: [MCPDomainToolDefinition] = decodeDefinitions()
+    package static let appSettingsGroupNames = [
+        "ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode", "notifications"
+    ]
+
+    private static let baseDefinitions = decodeDefinitions()
+    package static let definitions: [MCPDomainToolDefinition] = baseDefinitions.map(advertiseOwnedSubagentCleanup)
+    package static let agentManageWithoutOwnedSubagentCleanup = baseDefinitions.first { $0.name == MCPWindowToolName.agentManage }
 
     package static func definition(named name: String) -> MCPDomainToolDefinition? {
         definitionsByName[name]
@@ -1169,6 +1175,37 @@ package enum MCPDomainCanonicalToolDefinitions {
         )
     }
 
+    private static func advertiseOwnedSubagentCleanup(_ definition: MCPDomainToolDefinition) -> MCPDomainToolDefinition {
+        guard definition.name == MCPWindowToolName.agentManage,
+              var schema = definition.inputSchema.objectValue,
+              var properties = schema["properties"]?.objectValue,
+              var op = properties["op"]?.objectValue,
+              var operations = op["enum"]?.arrayValue
+        else { return definition }
+        operations.append(.string("cleanup_subagents"))
+        op["enum"] = .array(operations)
+        properties["op"] = .object(op)
+        properties["action"] = .object(["type": .string("string"), "enum": .array([.string("delete"), .string("archive")])])
+        schema["properties"] = .object(properties)
+        var lines = definition.description.components(separatedBy: "\n")
+        if let index = lines.firstIndex(where: { $0.hasPrefix("**Operations**:") }) {
+            lines[index] += " | cleanup_subagents"
+        }
+        if let index = lines.lastIndex(where: { $0.hasPrefix("- `list_workflows`:") }) {
+            lines.insert("- `cleanup_subagents`: Delete or archive your inactive direct MCP subagents. Requires action; limit 1–256 (100).", at: index + 1)
+        }
+        return MCPDomainToolDefinition(
+            name: definition.name,
+            description: lines.joined(separator: "\n").replacingOccurrences(
+                of: "they cannot delete persisted sessions, including their own children.",
+                with: "they cannot delete persisted sessions with `cleanup_sessions`."
+            ),
+            inputSchema: .object(schema),
+            annotations: definition.annotations,
+            isEnabledByDefault: definition.isEnabledByDefault
+        )
+    }
+
     private static func advertiseSessionDiscovery(_ definition: MCPDomainToolDefinition) -> MCPDomainToolDefinition {
         guard definition.name == MCPWindowToolName.agentManage else { return definition }
         return MCPDomainToolDefinition(
@@ -1176,7 +1213,7 @@ package enum MCPDomainCanonicalToolDefinitions {
             description: definition.description + """
 
 
-            **Agent Mode discovery**: `list_sessions` returns only matching direct child sessions, never a workspace-wide count. Zero children does not mean the current workspace is empty. The result provides the exact current `workspace_id`. For workspace-wide discovery, call `become_overseer` if needed. \(MCPDomainSessionAdminToolDefinition.overseerPlaybook) With full access OFF and no covering grant, request `kind=workspace`, that workspace UUID, and `observe` plus needed mutation capabilities; after consent use `session_admin inventory`. Discovery and session IDs grant no authority. Unresolved routing returns no workspace identity or session count.
+            **Agent Mode discovery**: On app-backed routes, `list_workflows` includes custom workflows and the built-ins supported by the destination’s tools, role, and parentage. `list_sessions` returns only matching direct child sessions, never a workspace-wide count. Zero children does not mean the current workspace is empty. The result provides the exact current `workspace_id`. For workspace-wide discovery, call `become_overseer` if needed. \(MCPDomainSessionAdminToolDefinition.overseerPlaybook) With full access OFF and no covering grant, request `kind=workspace`, that workspace UUID, and `observe` plus needed mutation capabilities; after consent use `session_admin inventory`. Discovery and session IDs grant no authority. Unresolved routing returns no workspace identity or session count.
 
             **Deletion**: `cleanup_sessions` is administrative/human control only. Agent Mode sessions may retire or archive targets under user-approved scopes; they cannot delete persisted sessions, including their own children.
             """,
@@ -1397,6 +1434,11 @@ package enum MCPDomainCanonicalToolDefinitions {
             }
             propertyDescriptions = ["repo_root": Copy.manageWorktreeRepoRootProperty]
         case MCPWindowToolName.agentRun:
+            description = description
+                .replacingOccurrences(of: "`start` always creates a new session/tab; use `steer` to continue an existing session.", with: "Use `steer` with the session ID to continue an existing session.")
+                .replacingOccurrences(of: "Launch an agent run in a **new** session/tab.", with: Copy.agentRunStartAction)
+                .replacingOccurrences(of: "When started from an Agent Mode run, the new child session inherits the source session's worktree bindings by default; pass `inherit_worktree=false` to keep parent session threading but skip worktree inheritance. ", with: "")
+                .replacingOccurrences(of: "`start` creates a new session and returns `session_id` in the response.", with: "`start` returns `session_id` in the response.")
             description = replacingObsoleteLine(Copy.agentRunObsoleteWorktreeArgs, with: Copy.agentRunWorktreeArgs, in: description)
             propertyDescriptions = [
                 "worktree_repo_root": Copy.agentRunWorktreeRepoRootProperty,
@@ -1578,6 +1620,11 @@ package enum MCPDomainCanonicalToolDefinitions {
            case var .object(schema) = definition.inputSchema,
            case var .object(properties)? = schema["properties"]
         {
+            let groupDescription = appSettingsGroupNames.map { "`\($0)`" }.joined(separator: " · ")
+            if var group = properties["group"]?.objectValue {
+                group["enum"] = .array(appSettingsGroupNames.map(Value.string))
+                properties["group"] = .object(group)
+            }
             properties["value"] = .object([
                 "anyOf": .array([
                     .object(["type": .string("boolean")]),
@@ -1600,6 +1647,11 @@ package enum MCPDomainCanonicalToolDefinitions {
             return MCPDomainToolDefinition(
                 name: definition.name,
                 description: definition.description
+                    .replacingOccurrences(
+                        of: #"(?m)^\*\*Groups\*\*: .*$"#,
+                        with: "**Groups**: \(groupDescription)",
+                        options: .regularExpression
+                    )
                     .replacingOccurrences(
                         of: "`set` and `options` take one `key`.",
                         with: "`set` and `options` take one `key`. `models.additional_oracle_models` is an ordered string array with at most four entries."
@@ -4108,10 +4160,14 @@ package enum MCPDefaultRepositoryElectionCopy {
     // inheritance copies the source session's complete binding set. The agent control provider reuses these.
     static let agentRunObsoleteWorktreeArgs =
         "Optional start-only worktree args can bind the new session to an existing worktree (`worktree`/`worktree_id`) or create an app-managed worktree (`worktree_create=true`) before provider startup; explicit worktree args take precedence, suppress parent inheritance, and bind only the requested worktree."
+    package static let agentRunStartAction = "Launch an Agent run. Without an explicit app target tab, this creates a new session."
+    private static let agentRunInheritanceDefaults =
+        "New children of Agent Mode runs inherit their parent's worktree bindings by default. App-backed starts in an occupied tab preserve that session's bindings by default."
+
     package static let agentRunWorktreeArgs =
-        "Optional start-only worktree args can bind the new session to an existing worktree (`worktree`/`worktree_id`) or create an app-managed worktree (`worktree_create=true`) before provider startup; explicit worktree args take precedence, suppress parent inheritance, and bind only the requested worktree. App-backed starts bind only the declared PRIMARY workspace root: `worktree_repo_root` defaults to it and a secondary root is refused, selectors resolve only in PRIMARY's repository, and the `git`/`manage_worktree` default repository does not apply. Inheritance copies the source session's complete binding set, secondary roots included. Direct headless backend: binds existing worktrees only (no `worktree_create`), and `worktree_repo_root` may name any declared root."
+        "Optional start-only worktree args can bind the target session to an existing worktree (`worktree`/`worktree_id`) or create an app-managed worktree (`worktree_create=true`) before provider startup; explicit worktree args take precedence, suppress parent inheritance, and bind only the requested worktree. App-backed starts bind only the declared PRIMARY workspace root: `worktree_repo_root` defaults to it and a secondary root is refused, selectors resolve only in PRIMARY's repository, and the `git`/`manage_worktree` default repository does not apply. Inheritance copies the source session's complete binding set, secondary roots included. \(agentRunInheritanceDefaults) Direct headless backend: binds existing worktrees only (no `worktree_create`), and `worktree_repo_root` may name any declared root."
     package static let agentRunWorktreeRepoRootProperty =
         "[start] Repo/logical root selector for worktree resolution or creation. App-backed starts accept only the declared PRIMARY workspace root, which is the default; a secondary root is refused. The direct headless backend may name any declared root for an existing worktree."
     package static let agentRunInheritWorktreeProperty =
-        "[start] When started from an Agent Mode run, inherit the source session's complete worktree binding set, secondary roots included, before provider startup. Default true. Set false to keep parent session threading but skip the copy; bindings the target already has are kept. Explicit worktree/worktree_id/worktree_create args take precedence, suppress parent inheritance, and bind only the requested worktree."
+        "[start] Inheritance copies the source session's complete worktree binding set, secondary roots included, before provider startup. \(agentRunInheritanceDefaults) Set true to request inheritance for an existing session or false to skip copying while keeping parent session threading. Explicit worktree/worktree_id/worktree_create args take precedence, suppress parent inheritance, and bind only the requested worktree."
 }

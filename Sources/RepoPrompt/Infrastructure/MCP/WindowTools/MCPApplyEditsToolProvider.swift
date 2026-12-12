@@ -1,7 +1,6 @@
 import Foundation
-import JSONSchema
 import MCP
-import Ontology
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptShared
@@ -72,62 +71,11 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
     }
 
     func buildTools() -> [Tool] {
-        [applyEditsTool()]
-    }
-
-    private func applyEditsTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.applyEdits,
-            freshnessPolicy: .providerManaged,
-            description: """
-            Apply direct file edits. Provide exactly ONE of these three modes:
-
-            **Mode 1: Rewrite** - Replace entire file content
-            `{"path": "file.swift", "rewrite": "new content...", "on_missing": "create"}`
-
-            **Mode 2: Single replacement** - Find and replace text
-            `{"path": "file.swift", "search": "oldCode", "replace": "newCode", "all": true}`
-
-            **Mode 3: Multiple edits** - Apply several replacements
-            `{"path": "file.swift", "edits": [{"search": "old1", "replace": "new1"}, {"search": "old2", "replace": "new2"}]}`
-
-            Note: Modes are mutually exclusive. Providing more than one will result in an error.
-            Existing workspace files use exact, literal-first paths. Reuse the path returned by `read_file`; `<root-alias>//<relative-path>` explicitly selects a root when needed. Approved external read paths are not editable. Missing-file creation accepts contained absolute paths and unqualified relative destinations; explicit `//` paths and resolved display aliases identify existing files only.
-
-            Options: `verbose` (show diff), `on_missing` (for rewrite only: "error" | "create", default: "error")
-            Edits are literal. Use real JSON newlines for multi-line search/replace (not `\\n`). If a match fails, the tool may retry internally with escape decoding.
-            """,
-            annotations: .repoPromptLocalDestructive,
-            inputSchema: .object(
-                properties: [
-                    "path": .string(description: "File path"),
-                    "operation_id": .string(description: "Optional caller-stable correlation ID echoed in applied mutation replies; this does not provide deduplication or replay safety"),
-                    "rewrite": .string(description: "Replace the entire file content with this string"),
-                    "search": .string(description: "Text to find"),
-                    "replace": .string(description: "Replacement text"),
-                    "all": .boolean(description: "Replace all occurrences (default: false)"),
-                    "edits": .array(
-                        description: "Multiple edits",
-                        items: .object(
-                            properties: [
-                                "search": .string(description: "Text to find"),
-                                "replace": .string(description: "Replacement text"),
-                                "all": .boolean(description: "Replace all occurrences (default: false)")
-                            ],
-                            required: ["search", "replace"]
-                        )
-                    ),
-                    "verbose": .boolean(description: "Include diff preview"),
-                    "on_missing": .string(
-                        description: "Behavior when the file is missing (only for `rewrite`)",
-                        enum: ["error", "create"]
-                    )
-                ],
-                required: ["path"]
-            )
-        ) { [self] _, args in
-            try await Value(executeApplyEdits(args: args))
-        }
+        [
+            runtime.canonicalTool(name: MCPWindowToolName.applyEdits, freshnessPolicy: .providerManaged) { [self] _, args in
+                try await Value(executeApplyEdits(args: args))
+            }
+        ]
     }
 
     static func resolveMutationTargetAfterFreshness(
@@ -136,16 +84,57 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         store: WorkspaceFileContextStore,
         timeout: Duration = .seconds(MCPTimeoutPolicy.workspaceFreshnessWaitTimeoutSeconds)
     ) async throws -> WorkspaceExactExistingFileResolution {
-        _ = try await store.awaitAppliedIngressForExplicitRequest(
-            input,
-            namespace: namespace,
-            timeout: timeout
-        )
-        try Task.checkCancellation()
-        let resolution = try await WorkspaceFileMutationService(store: store)
-            .resolveExactExistingFile(input, namespace: namespace)
-        try Task.checkCancellation()
-        return resolution
+        let call = MCPDomainMutationCall.current
+        let effectiveDeadline = call?.preWriteWaitDeadline.clamped(to: timeout)
+            ?? MCPDomainAdmissionDeadline.after(timeout)
+        let span = call?.begin(.targetResolution)
+        func finish(_ outcome: MCPDomainMutationCall.Outcome) {
+            if let call, let span { call.end(span, outcome) }
+        }
+        do {
+            try Task.checkCancellation()
+            try effectiveDeadline.check()
+            _ = try await store.awaitAppliedIngressForExplicitRequest(
+                input,
+                namespace: namespace,
+                timeout: effectiveDeadline.remaining()
+            )
+            try Task.checkCancellation()
+            try effectiveDeadline.check()
+            let resolution = try await withThrowingTaskGroup(
+                of: WorkspaceExactExistingFileResolution.self
+            ) { group in
+                group.addTask {
+                    try await WorkspaceFileMutationService(store: store)
+                        .resolveExactExistingFile(input, namespace: namespace)
+                }
+                group.addTask {
+                    try await effectiveDeadline.waitUntilExpired()
+                }
+                guard let resolved = try await group.next() else {
+                    throw CancellationError()
+                }
+                group.cancelAll()
+                return resolved
+            }
+            try Task.checkCancellation()
+            try effectiveDeadline.check()
+            finish(.completed)
+            return resolution
+        } catch is MCPDomainAdmissionDeadline.Expired {
+            if Task.isCancelled {
+                finish(.cancelled)
+                throw CancellationError()
+            }
+            finish(.expired)
+            throw WorkspaceSeededAuthorityWaitTimeout()
+        } catch is CancellationError {
+            finish(.cancelled)
+            throw CancellationError()
+        } catch {
+            finish(.failed)
+            throw error
+        }
     }
 
     private func executeApplyEdits(args: [String: Value]) async throws -> EditSummary {

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -195,7 +196,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertTrue(session.permitsBoundOperationAndSave)
         XCTAssertNotNil(session.quietRunFacts(capturedState: .waitingForUser))
         func evidence() -> Bool? {
-            viewModel.agentSessionLinkRunFacts(for: target, capturedStatus: .awaitingUser)?.supplementalNeedsUser
+            viewModel.linkExecutionRuntime.agentSessionLinkRunFacts(for: target, capturedStatus: .awaitingUser)?.supplementalNeedsUser
         }
         XCTAssertEqual(evidence(), false)
         var publishedEvidence: [Bool] = []

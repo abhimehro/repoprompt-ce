@@ -1,6 +1,8 @@
 import AppKit
 import Combine
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 
 /// CC owns presentation/drafts only. The selected canonical runtime remains the sole writer.
@@ -161,9 +163,12 @@ final class CommandCenterComposerModel: ObservableObject {
     }
 
     func openFolder(pick: @escaping () async -> URL? = {
-        await OpenPanelService.shared.pickFolder(title: PersistentFolderWorkspaceResolver.panelTitle, message: PersistentFolderWorkspaceResolver.panelMessage)
+        await OpenPanelService.shared.pickFolder(
+            title: DomainWorkspaceAuthorityClient.openFolderPanelTitle,
+            message: DomainWorkspaceAuthorityClient.openFolderPanelMessage
+        )
     }, resolve: @escaping (URL) async throws -> WorkspaceModel = {
-        try await PersistentFolderWorkspaceResolver.resolve(folderURL: $0).workspace
+        try await DomainWorkspaceAuthorityClient.openMatchingOrCreateFolderWorkspace(folderURL: $0).workspace
     }) {
         guard !isOpeningFolder, !isSending else { return }
         isOpeningFolder = true
@@ -246,7 +251,15 @@ final class CommandCenterComposerModel: ObservableObject {
         guard isActive, GlobalSettingsStore.shared.experimentalCommandCenter() else { return }
         guard case let .session(id) = target, let owner = CommandCenterSubmissionHost.owner(id) else { return }
         runtimeOwner = owner
-        changes = owner.session.objectWillChange.throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true).receive(on: RunLoop.main).sink { [weak self] _ in self?.refresh() }
+        let vm = owner.location.window.agentModeViewModel
+        let sessionChanges = owner.session.objectWillChange.map { _ in () }
+        let oversightChanges = NotificationCenter.default
+            .publisher(for: .agentSessionLinkOverseerProjectionDidChange, object: vm)
+            .map { _ in () }
+        changes = Publishers.Merge(sessionChanges, oversightChanges)
+            .throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refresh() }
     }
 
     func refresh() {

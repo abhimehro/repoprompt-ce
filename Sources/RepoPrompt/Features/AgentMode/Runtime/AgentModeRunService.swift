@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -56,22 +57,10 @@ final class AgentModeRunService {
     /// Who asked for a cancellation. Only an explicit user or managed Stop withdraws queued
     /// cross-session work, retracts auto-wake, or invalidates queued inbound sends; internal
     /// lifecycle cancellations (instruction timeout, attachment restart, teardown) do not.
-    enum CancellationOrigin: Equatable {
-        case explicitStop
-        case internalLifecycle
-    }
+    typealias CancellationOrigin = AgentRunCancellationOrigin
 
     /// Strategy for restoring draft text back to the composer.
-    enum DraftRestorationStrategy: Equatable {
-        /// Only restore if the composer is currently empty.
-        case replaceIfEmpty
-        /// Always prepend the restored text, even if the user has started typing.
-        case prependAlways
-        /// Replace the composer content with the restored text. Used when the
-        /// caller has already composed the restored draft together with any
-        /// newer typing, so applying the event again must not re-prepend.
-        case replaceAlways
-    }
+    typealias DraftRestorationStrategy = AgentDraftRestorationStrategy
 
     private let dependencies: Dependencies
     private let hooks: Hooks
@@ -177,7 +166,10 @@ final class AgentModeRunService {
         acpRunner = ACPIntegratedAgentModeRunner(
             hooks: hooks,
             terminalCommitBarrier: terminalCommitBarrier,
-            toolTrackingHooks: toolTrackingHooks
+            toolTrackingHooks: toolTrackingHooks,
+            antigravityPermission: { profile in
+                dependencies.providerRuntimePermissionResolver(.antigravity, profile)
+            }
         )
     }
 
@@ -665,15 +657,16 @@ final class AgentModeRunService {
                     continue
                 }
 
-                // Protect the current turn before the MCP idle wait. ACP providers can
-                // complete the original prompt while we are waiting for RepoPrompt tools
-                // to drain; that terminal must be treated as superseded once steering has
-                // been accepted into the serialized ACP queue, otherwise the run finalizes
-                // before we can send the interrupt+prompt.
+                // Cancel-first steering needs to consume the interrupted turn's terminal.
+                // Antigravity's controller owns supersession once the new prompt is sent;
+                // until then the original prompt may finish naturally.
+                let masksTerminal = !controller.steersWithoutCancellingPrompt
                 let supersedingBaseline = session.pendingSupersedingTurnCompletions
-                session.pendingSupersedingTurnCompletions += 1
+                if masksTerminal {
+                    session.pendingSupersedingTurnCompletions += 1
+                }
                 let releaseSupersedingProtectionIfUnused = {
-                    guard session.runID == runID,
+                    guard masksTerminal, session.runID == runID,
                           session.activeRunAttemptID == runAttemptID
                     else { return }
                     if session.pendingSupersedingTurnCompletions > supersedingBaseline {
@@ -735,7 +728,7 @@ final class AgentModeRunService {
                     continue
                 }
 
-                let providerTextForSend = coalescedACPProviderText(for: steeringBatch)
+                let providerTextForSend = coalescedACPProviderText(for: steeringBatch, cancelFirst: masksTerminal)
                 var dequeuedUserInputTokens: [Int] = []
                 let retainedIDs = Set(steeringBatch.map(\.id))
                 for instruction in queuedBatch {
@@ -833,15 +826,19 @@ final class AgentModeRunService {
                     if sent || writeReceipt.wasWritten {
                         hooks.providerInput.recordTaggedFileFailures(augmentedSteeringText.failures, session)
                     }
-                    hooks.providerInput.recordPendingHandoffSendOutcome(session, sent || writeReceipt.wasWritten)
+                    // An uncertain handoff write must not rearm that text for the next prompt.
+                    hooks.providerInput.recordPendingHandoffSendOutcome(session, sent || writeReceipt.mayHaveBeenWritten)
                 }
-                if !sent, writeReceipt.wasWritten {
-                    // The response settles only at turn end. Stop/transport failure can lose it
-                    // after the provider has received the prompt: never restore or requeue that
-                    // text, remove its row, or release a managed idempotency key for retry.
+                if !sent, writeReceipt.mayHaveBeenWritten {
+                    // A lost response or uncertain pipe write cannot prove that the provider
+                    // missed the prompt. Do not replay it or release its managed idempotency key.
                     releaseSupersedingProtectionIfUnused()
                     for sink in managedSinks {
-                        sink.resolve(.delivered(.providerPromptWritten))
+                        if writeReceipt.wasWritten {
+                            sink.resolve(.delivered(.providerPromptWritten))
+                        } else {
+                            sink.resolve(.unconfirmed(message: AgentSessionLinkSendFailure.steerUnconfirmed.message))
+                        }
                     }
                     return
                 }
@@ -954,12 +951,14 @@ final class AgentModeRunService {
     }
 
     private func coalescedACPProviderText(
-        for instructions: [AgentTabSession.ACPSteeringInstruction]
+        for instructions: [AgentTabSession.ACPSteeringInstruction],
+        cancelFirst: Bool
     ) -> String {
         let steeringTexts = instructions
             .map(\.providerText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !steeringTexts.isEmpty else { return "" }
+        guard cancelFirst else { return steeringTexts.joined(separator: "\n\n") }
 
         var seenInterruptedTexts = Set<String>()
         let steeringTextSet = Set(steeringTexts)
@@ -1136,7 +1135,9 @@ final class AgentModeRunService {
             }
             return
         }
-        let providerText = coalescedACPProviderText(for: current)
+        let providerText = coalescedACPProviderText(
+            for: current, cancelFirst: session.selectedAgent != .antigravity
+        )
         guard !providerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             current.forEach { $0.managed?.sink.resolve(.notAccepted(message: "The ACP steer contained no provider text.")) }
             return
@@ -1922,4 +1923,9 @@ final class AgentModeRunService {
             )
         }
     #endif
+}
+
+struct OracleToolSettlementCallbacks {
+    let prepared: @MainActor @Sendable (_ groupID: OracleGroupID, _ turnID: OracleTurnID) async -> Void
+    let settled: @MainActor @Sendable (_ result: OracleGroupResult, _ turnID: OracleTurnID, _ reconciliationGuidance: String?) -> Void
 }

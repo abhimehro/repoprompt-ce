@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
 
@@ -684,8 +685,30 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
 
     private enum LoadedRuntimeObservation {
         case live(DomainAgentSessionInventoryRunState)
-        case fallback(DomainAgentSessionInventoryRunState)
+        case fallback(DomainAgentSessionInventoryRunState?)
         case bindingConflict
+    }
+
+    private func stashedRuntimeObservation(
+        for row: AgentSessionCarrierResolver.Observation,
+        fallback: DomainAgentSessionInventoryRunState?
+    ) -> LoadedRuntimeObservation {
+        // The retained writer can outlive presentation of its exact archived tab.
+        let store = AgentSessionRuntimeStore.shared
+        switch store.resolveWriter(workspaceID: row.workspaceID, sessionID: row.sessionID) {
+        case let .unique(writer):
+            guard writer.binding.tabID == row.tab.id else { return .bindingConflict }
+            guard !writer.scope.hasReleasedWriterClaims, store.deletionStatus(row.sessionID) == .live else {
+                return .fallback(nil)
+            }
+            return .live(.classify(rawValue: writer.session.runState.rawValue))
+        case .conflicting:
+            return .bindingConflict
+        case .unavailable(.absent):
+            return .fallback(fallback)
+        case .unavailable:
+            return .fallback(nil)
+        }
     }
 
     /// Keep evidence rather than just the chosen value: a fallback between two disagreeing live
@@ -698,7 +721,8 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         mutating func observe(_ observation: LoadedRuntimeObservation) {
             switch observation {
             case let .live(state): liveStates.insert(state)
-            case let .fallback(state): fallbackStates.insert(state)
+            case let .fallback(state):
+                if let state { fallbackStates.insert(state) }
             case .bindingConflict: break
             }
         }
@@ -715,14 +739,44 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
     private struct LoadedCarrierProjection {
         /// Physical uniqueness is established by the shared carrier capture. Runtime is compared
         /// separately here; every other rendered fact must still agree across window replicas.
-        let record: DomainAgentSessionInventoryRecord
+        /// A replica whose metadata owner is not current (loading, suspended, or refused adoption)
+        /// still agrees on carrier fields while yielding metadata fields to an authoritative replica.
+        var record: DomainAgentSessionInventoryRecord
+        var hasCurrentMetadataOwner: Bool
         var lastActivityAt: Date
         var runtime = LoadedRuntimeEvidence()
 
-        mutating func merge(
-            record: DomainAgentSessionInventoryRecord, lastActivityAt: Date, observation: LoadedRuntimeObservation
+        private static func carrierFieldsMatch(
+            _ lhs: DomainAgentSessionInventoryRecord,
+            _ rhs: DomainAgentSessionInventoryRecord
         ) -> Bool {
-            guard self.record == record else { return false }
+            lhs.sessionID == rhs.sessionID
+                && lhs.name == rhs.name
+                && lhs.workspaceID == rhs.workspaceID
+                && lhs.workspaceName == rhs.workspaceName
+                && lhs.isLoaded == rhs.isLoaded
+                && lhs.isArchived == rhs.isArchived
+                && lhs.isPinned == rhs.isPinned
+                && lhs.pinnedOrder == rhs.pinnedOrder
+                && lhs.sidebarGroup == rhs.sidebarGroup
+                && lhs.sidebarGroupOrder == rhs.sidebarGroupOrder
+        }
+
+        mutating func merge(
+            record: DomainAgentSessionInventoryRecord,
+            hasCurrentMetadataOwner: Bool,
+            lastActivityAt: Date,
+            observation: LoadedRuntimeObservation
+        ) -> Bool {
+            if self.hasCurrentMetadataOwner == hasCurrentMetadataOwner {
+                guard self.record == record else { return false }
+            } else {
+                guard Self.carrierFieldsMatch(self.record, record) else { return false }
+                if hasCurrentMetadataOwner {
+                    self.record = record
+                    self.hasCurrentMetadataOwner = true
+                }
+            }
             self.lastActivityAt = max(self.lastActivityAt, lastActivityAt)
             runtime.observe(observation)
             return true
@@ -788,13 +842,18 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         let observations: [LoadedRuntimeObservation] = rows.map { row in
             let candidateHistory = historyByID[row.sessionID]?.0
             let history = row.hasCurrentMetadataOwner && candidateHistory?.workspaceID == row.workspaceID ? candidateHistory : nil
-            let fallback = DomainAgentSessionInventoryRunState.classify(rawValue: row.entry?.lastRunStateRaw ?? history?.lastRunStateRaw)
-            if row.stashedTabID != nil { return .fallback(fallback) }
+            // A replica without a current metadata owner (awaiting adoption or still indexing) has
+            // no saved run-state evidence. An independently qualified live binding can still contribute below.
+            let fallback: DomainAgentSessionInventoryRunState? = row.hasCurrentMetadataOwner
+                ? .classify(rawValue: row.entry?.lastRunStateRaw ?? history?.lastRunStateRaw) : nil
+            if row.stashedTabID != nil {
+                return stashedRuntimeObservation(for: row, fallback: fallback)
+            }
             let state = bindingStates[ObjectIdentifier(row.window)]?[row.sessionID]
             if state == .ambiguous { return .bindingConflict }
             if state == .idle || state == .running {
                 guard let session = row.window.agentModeViewModel.sessions[row.tab.id], session.activeAgentSessionID == row.sessionID else {
-                    return .fallback(.unknown)
+                    return .fallback(row.hasCurrentMetadataOwner ? .unknown : nil)
                 }
                 return .live(.classify(rawValue: session.runState.rawValue))
             }
@@ -839,13 +898,22 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
                 worktreeCount: entry?.worktreeBindingSummaries.count ?? history?.worktreeBindingSummaries.count ?? 0
             )
             if var existing = projections[sessionID] {
-                if existing.merge(record: record, lastActivityAt: lastActivity, observation: observation) {
+                if existing.merge(
+                    record: record,
+                    hasCurrentMetadataOwner: row.hasCurrentMetadataOwner,
+                    lastActivityAt: lastActivity,
+                    observation: observation
+                ) {
                     projections[sessionID] = existing
                 } else {
                     unresolved[sessionID] = AgentSessionInventoryReadFailure.Reason.replicaMismatch.rawValue
                 }
             } else {
-                var projection = LoadedCarrierProjection(record: record, lastActivityAt: lastActivity)
+                var projection = LoadedCarrierProjection(
+                    record: record,
+                    hasCurrentMetadataOwner: row.hasCurrentMetadataOwner,
+                    lastActivityAt: lastActivity
+                )
                 projection.runtime.observe(observation)
                 projections[sessionID] = projection
             }

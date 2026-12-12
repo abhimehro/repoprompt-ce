@@ -2,6 +2,7 @@ import Cocoa
 import Combine
 import Darwin
 import Logging
+import RepoPromptAgentRuntime
 import RepoPromptProcess
 import RepoPromptSettingsCore
 import Sparkle
@@ -130,25 +131,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         return task
     }
 
-    #if DEBUG
-        func setGlobalMCPRegistrationOperationForTesting(
-            _ operation: @escaping GlobalMCPRegistrationOperation
-        ) {
-            precondition(domainRuntimeStartupTask == nil, "Registration operation must be injected before startup")
-            globalMCPRegistrationOperation = operation
-        }
-
-        func setDomainRuntimeShutdownOperationForTesting(
-            _ operation: @escaping DomainRuntimeShutdownOperation
-        ) {
-            domainRuntimeShutdownOperation = operation
-        }
-
-        func shutdownDomainRuntimeForTerminationForTesting() async {
-            await shutdownDomainRuntimeForTermination()
-        }
-    #endif
-
     // MARK: - NSApplicationDelegate
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -171,6 +153,10 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+            FontScalePerfDiagnostics.installDesignSystemHook()
+            AgentTextDerivationPerfDiagnostics.installDesignSystemHook()
+        #endif
         // The notification delegate must be installed before launch finishes so a click that launched
         // the app is delivered. This does not prompt for authorization (that stays in didFinishLaunching).
         NotificationService.shared.installDelegate()
@@ -342,9 +328,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // bounded `.terminateLater` settlement above, never from work attempted here.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
         remoteGatewayController?.stop()
-        if !AppLaunchConfiguration.current.suppressesWindowPersistence {
-            WindowStatesManager.shared.persistWindowSession(reason: "appWillTerminate")
-        }
     }
 
     // MARK: - App Teardown

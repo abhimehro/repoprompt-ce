@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Immutable paths captured for one admitted request. This does not elect a writer, refresh
 /// a workspace, or authorize a send; native owners retain their own Stop/attempt/controller fences.
@@ -12,13 +13,14 @@ struct AgentProviderLaunchInput {
     private let bindings: [AgentSessionWorktreeBinding]
     private let resourcesAreCurrent: @MainActor () -> Bool
     private let validateResources: (@MainActor () async -> Bool)?
-    private var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
+    private let inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource]
 
     init(
         origin: AgentSessionRuntimeStore.Command,
         workspace: AgentRunWorkspaceInput, bindings: [AgentSessionWorktreeBinding],
         resourcesAreCurrent: @escaping @MainActor () -> Bool,
-        validateResources: (@MainActor () async -> Bool)? = nil
+        validateResources: (@MainActor () async -> Bool)? = nil,
+        inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
     ) throws {
         self.origin = origin
         stopFence = AgentRunStartStopFence(session: origin.writer.session)
@@ -34,6 +36,7 @@ struct AgentProviderLaunchInput {
         claude = try workspace.resolve(bindings: bindings)
         self.resourcesAreCurrent = resourcesAreCurrent
         self.validateResources = validateResources
+        self.inputSources = inputSources
     }
 
     func isCurrent(for session: AgentTabSession) -> Bool {
@@ -50,12 +53,6 @@ struct AgentProviderLaunchInput {
             guard await source.validate(), isCurrent(for: session) else { return false }
         }
         return isCurrent(for: session)
-    }
-
-    func retainingInputSources(_ sources: [AgentSessionProviderInputRuntime.WorkspaceSource]) -> Self {
-        var captured = self
-        captured.inputSources += sources
-        return captured
     }
 
     func codexWorkspacePaths(for session: AgentTabSession) throws -> CodexRuntimeWorkspacePaths {

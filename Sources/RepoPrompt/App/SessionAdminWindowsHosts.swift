@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
@@ -12,7 +13,7 @@ enum SessionAdminWindows {
     /// Carrier metadata can veto inconsistent identities, but cannot select or manufacture a writer.
     static func requireConsistentCarriers(sessionID: UUID, expectedWorkspaceID: UUID?) throws {
         let carriers = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.sessionRuntimeWindows, sessionIDs: [sessionID]
+            windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID]
         )
         guard !carriers.ambiguousSessionIDs.contains(sessionID) else {
             throw SessionAdminHostError.refused(code: "target_ambiguous", detail: "Conflicting target identities prevent mutation.", nextCall: nil)
@@ -55,7 +56,7 @@ enum SessionAdminWindows {
 
     static func runtimeOwner(for sessionID: UUID) -> AgentSessionCarrierResolver.RuntimeOwner? {
         AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.sessionRuntimeWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+            windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
         ).uniqueRuntimeOwners[sessionID]
     }
 
@@ -66,7 +67,7 @@ enum SessionAdminWindows {
 
     static func owningViewModel(for sessionID: UUID) -> AgentModeViewModel? {
         let capture = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.sessionRuntimeWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+            windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
         )
         guard !capture.ambiguousSessionIDs.contains(sessionID),
               capture.runtimeWriterRejections[sessionID] == nil else { return nil }
@@ -75,11 +76,6 @@ enum SessionAdminWindows {
         return capture.uniqueLocations[sessionID]?.window.agentModeViewModel
             ?? capture.metadata[sessionID]?.only?.window.agentModeViewModel
     }
-
-    static func liveSession(_ sessionID: UUID) -> (AgentModeViewModel, AgentTabSession)? {
-        guard let owner = runtimeOwner(for: sessionID) else { return nil }
-        return (owner.location.window.agentModeViewModel, owner.session)
-    }
 }
 
 @MainActor
@@ -87,7 +83,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     /// Outcome of preparing a saved or never-visited session without opening its tab.
     enum ForkPreparation {
         case loaded(AgentSessionRuntimeStore.Writer)
-        case ready, missing, ambiguous, changed, unreadable, providerSettingsUnavailable
+        case ready, missing, ambiguous, changed, unreadable, catalogIncomplete, providerSettingsUnavailable
         case restorationInterrupted(String)
         case rootsUnavailable(WorkspaceRootReadinessFailure.Availability)
     }
@@ -105,6 +101,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case .failure(.ambiguous): .ambiguous
         case .failure(.changed): .changed
         case .failure(.unreadable): .unreadable
+        case .failure(.catalogIncomplete): .catalogIncomplete
         case .failure(.providerSettingsUnavailable): .providerSettingsUnavailable
         case let .failure(.restorationInterrupted(message)): .restorationInterrupted(message)
         case let .failure(.rootsUnavailable(reason)): .rootsUnavailable(reason)
@@ -154,6 +151,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case .missing: "target_missing"
         case .ambiguous: "target_ambiguous"
         case .unreadable: "target_unreadable"
+        case .catalogIncomplete: "workspace_catalog_incomplete"
         case .providerSettingsUnavailable: "provider_settings_unavailable"
         case .restorationInterrupted: "target_restoration_interrupted"
         case .rootsUnavailable: "workspace_not_ready"
@@ -171,6 +169,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case .ambiguous: "The source session is open in more than one place. Close the duplicate tab, then retry."
         case .changed: "The source session moved or changed while being prepared. Retry fork."
         case .unreadable: "The source session's saved transcript could not be read."
+        case .catalogIncomplete: "Some workspace records are unavailable, so the app cannot verify a unique fork source."
         case .providerSettingsUnavailable: "The target's provider settings did not become ready. Retry after confirming that the provider is connected."
         case let .restorationInterrupted(message): message
         case let .rootsUnavailable(reason): "The target session's workspace roots are not ready (\(reason.rawValue)). Reconcile the workspace roots and retry."
@@ -860,7 +859,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
                     request: plan.createRequest, at: repoURL, beforeCommit: { try await authorize() }
                 )
             }
-        } catch let error as GitService.GitError where error.worktreeCreateFailure != nil {
+        } catch let error as GitError where error.worktreeCreateFailure != nil {
             // The Git service classifies its creation failures where the evidence is. Only its preflight refusal
             // proves nothing was created; Git's own failure past the commit fence does not.
             if let branch, let failure = error.worktreeCreateFailure, failure.branchExists {
@@ -1071,8 +1070,14 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     }
 
     func boundWorktrees(sessionID: UUID) -> [AgentSessionWorktreeBindingSummary] {
-        if let (viewModel, _) = SessionAdminWindows.liveSession(sessionID) {
-            return viewModel.worktreeBindings(forAgentSessionID: sessionID).worktreeBindingSummaries
+        do {
+            if let command = try SessionAdminWindows.command(for: sessionID) {
+                return command.writer.session.worktreeBindings.worktreeBindingSummaries
+            }
+        } catch AgentSessionRuntimeStore.CommandRejection.restorationUnavailable {
+            // A cold carrier can still supply its validated persisted bindings.
+        } catch {
+            return []
         }
         return SessionAdminWindows.owningViewModel(for: sessionID)?
             .ownerValidatedSessionIndex[sessionID]?.worktreeBindingSummaries ?? []
@@ -1102,6 +1107,14 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
 
     func allBoundWorktrees() -> [String: Set<UUID>] {
         var result: [String: Set<UUID>] = [:]
+        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts {
+            for session in host.scope.sessions.values {
+                guard let sessionID = session.activeAgentSessionID, session.hasLoadedPersistedState else { continue }
+                for summary in session.worktreeBindings.worktreeBindingSummaries {
+                    result[summary.worktreeID, default: []].insert(sessionID)
+                }
+            }
+        }
         for window in WindowStatesManager.shared.allWindows where !window.isClosing {
             for entry in window.agentModeViewModel.ownerValidatedSessionIndex.values {
                 for summary in entry.worktreeBindingSummaries {
@@ -1113,11 +1126,20 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     }
 
     func retainedWorktreeIDsAfterReplacingBinding(sessionID: UUID) -> Set<String> {
-        let selected = SessionAdminWindows.owningViewModel(for: sessionID)
+        let selectedScope: AgentSessionRuntimeStore.Scope? = if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID), writer.isCurrent {
+            writer.scope
+        } else {
+            SessionAdminWindows.owningViewModel(for: sessionID)?.runtimeSessionStore
+        }
         var retained: Set<String> = []
+        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts where host.scope !== selectedScope {
+            for session in host.scope.sessions.values where session.activeAgentSessionID == sessionID && session.hasLoadedPersistedState {
+                retained.formUnion(session.worktreeBindings.worktreeBindingSummaries.map(\.worktreeID))
+            }
+        }
         for window in WindowStatesManager.shared.allWindows where !window.isClosing {
             let viewModel = window.agentModeViewModel
-            guard viewModel !== selected,
+            guard viewModel.runtimeSessionStore !== selectedScope,
                   let entry = viewModel.ownerValidatedSessionIndex[sessionID]
             else { continue }
             retained.formUnion(entry.worktreeBindingSummaries.map(\.worktreeID))

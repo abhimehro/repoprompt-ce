@@ -1,0 +1,422 @@
+import Foundation
+import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
+
+/// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state
+/// for an `AgentTabSession`. Explicitly separated from authoritative runtime, persistence, and
+/// oversight state.
+@MainActor
+package struct AgentTabSessionUIState {
+    // MARK: - Viewport & Expansion
+
+    package var transcriptViewportState: AgentTranscriptViewportState = .liveBottom
+    package var transcriptAutoFollowArmingState: AgentTranscriptAutoFollowArmingState = .armed
+    package var isCompressedHistoryRevealed: Bool = false
+    package var isTranscriptWindowExpanded: Bool = false
+
+    // MARK: - Transcript Projection Caches & Derived Refresh Scheduling
+
+    package var baseTranscriptProjection: AgentTranscriptProjection = .empty
+    package var fullTranscriptProjection: AgentTranscriptProjection = .empty
+    package var workingTranscriptProjection: AgentTranscriptProjection = .empty
+    package var transcriptProjection: AgentTranscriptProjection = .empty
+    package var turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:]
+    package var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty {
+        didSet {
+            quietTranscriptDisplayCacheStorage = nil
+            quietTranscriptArchiveDisplayCacheStorage = nil
+        }
+    }
+
+    package var quietTranscriptDisplayCacheStorage: Any?
+    package var quietTranscriptArchiveDisplayCacheStorage: Any?
+    package var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
+    package var transcriptCanonicalVisibleRowCount: Int = 0
+    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero
+    package var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot = .init()
+    package var transcriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot = .empty
+    package var rawToolResultPayloadRenderRevisionByItemID: [UUID: Int] = [:]
+    package var agentMessageRuntimeFootersByItemID: [UUID: AgentMessageRuntimeFooter] = [:]
+    package var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary?
+    package var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason?
+    package var pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+    package var derivedTranscriptRefreshTask: Task<Void, Never>? {
+        didSet {
+            if derivedTranscriptRefreshTask == nil { pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false }
+        }
+    }
+
+    package var derivedTranscriptRefreshGeneration: UInt64 = 0
+    package var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
+
+    // MARK: - Transient Auto-Effort Feedback, Running Status & Streaming Display Buffers
+
+    /// Last Auto Effort service choice submitted for this tab, plus a transient in-flight indication.
+    /// Neither changes the user's manual model/effort selection or persisted session state.
+    package var autoEffortFeedback: AutoEffortTurnFeedback?
+    package var autoEffortJudgmentID: UUID?
+    package var runningStatusSource: AgentRunningStatusSource?
+    package var nativeControlProgressID: UUID?
+    package var claudeReasoningStatusBuffer: String = ""
+    package var claudeReasoningStatusPendingText: String?
+    package var claudeReasoningStatusFlushTask: Task<Void, Never>?
+    package var codexReasoningSegmentsByKey: [String: AgentCodexReasoningSegmentState] = [:]
+    package var activeReasoningItemID: UUID?
+    package var reasoningItemIDsByGroupID: [String: UUID] = [:]
+    package var pendingAssistantDelta: String = ""
+    package var pendingCodexAssistantScope: CodexItemScope?
+    package var codexAssistantRowIDByScope: [CodexItemScope: UUID] = [:]
+    package var assistantDeltaFlushTask: Task<Void, Never>?
+    package var assistantDeltaTaskGeneration: UInt64 = 0
+    package var assistantDeltaFlushGeneration: UInt64 = 0
+    package var pendingCommandRunningByKey: [String: CodexCommandExecutionRunningUpdate] = [:]
+    package var pendingCommandRunningFlushTask: Task<Void, Never>?
+    package var pendingCommandRunningFlushUsesLiveOutputDelay: Bool = false
+    package var bashLiveExecutionByKey: [String: AgentBashLiveExecutionState] = [:]
+    package var bashLiveExecutionKeyByTranscriptItemID: [UUID: String] = [:]
+
+    package mutating func cancelEphemeralPresentationTasks() {
+        derivedTranscriptRefreshTask?.cancel()
+        derivedTranscriptRefreshTask = nil
+        pendingDerivedTranscriptRefreshReason = nil
+        pendingCommandRunningFlushTask?.cancel()
+        pendingCommandRunningFlushTask = nil
+        pendingCommandRunningByKey.removeAll()
+        assistantDeltaFlushTask?.cancel()
+        assistantDeltaFlushTask = nil
+        pendingAssistantDelta = ""
+    }
+}
+
+@MainActor
+package extension AgentTabSession {
+    var transcriptViewportState: AgentTranscriptViewportState {
+        get { uiState.transcriptViewportState }
+        set { uiState.transcriptViewportState = newValue }
+    }
+
+    var transcriptAutoFollowArmingState: AgentTranscriptAutoFollowArmingState {
+        get { uiState.transcriptAutoFollowArmingState }
+        set { uiState.transcriptAutoFollowArmingState = newValue }
+    }
+
+    var isCompressedHistoryRevealed: Bool {
+        get { uiState.isCompressedHistoryRevealed }
+        set { uiState.isCompressedHistoryRevealed = newValue }
+    }
+
+    var isTranscriptWindowExpanded: Bool {
+        get { uiState.isTranscriptWindowExpanded }
+        set { uiState.isTranscriptWindowExpanded = newValue }
+    }
+
+    var baseTranscriptProjection: AgentTranscriptProjection {
+        get { uiState.baseTranscriptProjection }
+        set { uiState.baseTranscriptProjection = newValue }
+    }
+
+    var fullTranscriptProjection: AgentTranscriptProjection {
+        get { uiState.fullTranscriptProjection }
+        set { uiState.fullTranscriptProjection = newValue }
+    }
+
+    var workingTranscriptProjection: AgentTranscriptProjection {
+        get { uiState.workingTranscriptProjection }
+        set { uiState.workingTranscriptProjection = newValue }
+    }
+
+    var transcriptProjection: AgentTranscriptProjection {
+        get { uiState.transcriptProjection }
+        set { uiState.transcriptProjection = newValue }
+    }
+
+    var turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] {
+        get { uiState.turnProjectionCaches }
+        set { uiState.turnProjectionCaches = newValue }
+        _modify { yield &uiState.turnProjectionCaches }
+    }
+
+    var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot {
+        get { uiState.archivedTranscriptSnapshot }
+        set { uiState.archivedTranscriptSnapshot = newValue }
+    }
+
+    var transcriptProjectionProtection: AgentTranscriptProjectionProtection {
+        get { uiState.transcriptProjectionProtection }
+        set { uiState.transcriptProjectionProtection = newValue }
+    }
+
+    var transcriptCanonicalVisibleRowCount: Int {
+        get { uiState.transcriptCanonicalVisibleRowCount }
+        set { uiState.transcriptCanonicalVisibleRowCount = newValue }
+    }
+
+    var transcriptProjectionCounts: AgentTranscriptProjectionCounts {
+        get { uiState.transcriptProjectionCounts }
+        set { uiState.transcriptProjectionCounts = newValue }
+    }
+
+    var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot {
+        get { uiState.transcriptAnalyticsSnapshot }
+        set { uiState.transcriptAnalyticsSnapshot = newValue }
+    }
+
+    var transcriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot {
+        get { uiState.transcriptPerformanceSnapshot }
+        set { uiState.transcriptPerformanceSnapshot = newValue }
+    }
+
+    var rawToolResultPayloadRenderRevisionByItemID: [UUID: Int] {
+        get { uiState.rawToolResultPayloadRenderRevisionByItemID }
+        set { uiState.rawToolResultPayloadRenderRevisionByItemID = newValue }
+    }
+
+    var agentMessageRuntimeFootersByItemID: [UUID: AgentMessageRuntimeFooter] {
+        get { uiState.agentMessageRuntimeFootersByItemID }
+        set { uiState.agentMessageRuntimeFootersByItemID = newValue }
+        _modify { yield &uiState.agentMessageRuntimeFootersByItemID }
+    }
+
+    var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary? {
+        get { uiState.pendingSourceItemsMutationSummary }
+        set { uiState.pendingSourceItemsMutationSummary = newValue }
+    }
+
+    var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason? {
+        get { uiState.pendingDerivedTranscriptRefreshReason }
+        set { uiState.pendingDerivedTranscriptRefreshReason = newValue }
+    }
+
+    var pendingDerivedTranscriptRefreshUsesLiveOutputDelay: Bool {
+        get { uiState.pendingDerivedTranscriptRefreshUsesLiveOutputDelay }
+        set { uiState.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = newValue }
+    }
+
+    var derivedTranscriptRefreshTask: Task<Void, Never>? {
+        get { uiState.derivedTranscriptRefreshTask }
+        set { uiState.derivedTranscriptRefreshTask = newValue }
+    }
+
+    var derivedTranscriptRefreshGeneration: UInt64 {
+        get { uiState.derivedTranscriptRefreshGeneration }
+        set { uiState.derivedTranscriptRefreshGeneration = newValue }
+    }
+
+    var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState? {
+        get { uiState.derivedTranscriptSyncState }
+        set { uiState.derivedTranscriptSyncState = newValue }
+    }
+
+    var autoEffortFeedback: AutoEffortTurnFeedback? {
+        get { uiState.autoEffortFeedback }
+        set { uiState.autoEffortFeedback = newValue }
+    }
+
+    var autoEffortJudgmentID: UUID? {
+        get { uiState.autoEffortJudgmentID }
+        set { uiState.autoEffortJudgmentID = newValue }
+    }
+
+    var runningStatusSource: RunningStatusSource? {
+        get { uiState.runningStatusSource }
+        set { uiState.runningStatusSource = newValue }
+    }
+
+    var nativeControlProgressID: UUID? {
+        get { uiState.nativeControlProgressID }
+        set { uiState.nativeControlProgressID = newValue }
+    }
+
+    var claudeReasoningStatusBuffer: String {
+        get { uiState.claudeReasoningStatusBuffer }
+        set { uiState.claudeReasoningStatusBuffer = newValue }
+        _modify { yield &uiState.claudeReasoningStatusBuffer }
+    }
+
+    var claudeReasoningStatusPendingText: String? {
+        get { uiState.claudeReasoningStatusPendingText }
+        set { uiState.claudeReasoningStatusPendingText = newValue }
+    }
+
+    var claudeReasoningStatusFlushTask: Task<Void, Never>? {
+        get { uiState.claudeReasoningStatusFlushTask }
+        set { uiState.claudeReasoningStatusFlushTask = newValue }
+    }
+
+    var codexReasoningSegmentsByKey: [String: CodexReasoningSegmentState] {
+        get { uiState.codexReasoningSegmentsByKey }
+        set { uiState.codexReasoningSegmentsByKey = newValue }
+        _modify { yield &uiState.codexReasoningSegmentsByKey }
+    }
+
+    var activeReasoningItemID: UUID? {
+        get { uiState.activeReasoningItemID }
+        set { uiState.activeReasoningItemID = newValue }
+    }
+
+    var reasoningItemIDsByGroupID: [String: UUID] {
+        get { uiState.reasoningItemIDsByGroupID }
+        set { uiState.reasoningItemIDsByGroupID = newValue }
+        _modify { yield &uiState.reasoningItemIDsByGroupID }
+    }
+
+    var pendingAssistantDelta: String {
+        get { uiState.pendingAssistantDelta }
+        set { uiState.pendingAssistantDelta = newValue }
+        _modify { yield &uiState.pendingAssistantDelta }
+    }
+
+    var pendingCodexAssistantScope: CodexItemScope? {
+        get { uiState.pendingCodexAssistantScope }
+        set { uiState.pendingCodexAssistantScope = newValue }
+    }
+
+    var codexAssistantRowIDByScope: [CodexItemScope: UUID] {
+        get { uiState.codexAssistantRowIDByScope }
+        set { uiState.codexAssistantRowIDByScope = newValue }
+        _modify { yield &uiState.codexAssistantRowIDByScope }
+    }
+
+    var assistantDeltaFlushTask: Task<Void, Never>? {
+        get { uiState.assistantDeltaFlushTask }
+        set { uiState.assistantDeltaFlushTask = newValue }
+    }
+
+    var assistantDeltaTaskGeneration: UInt64 {
+        get { uiState.assistantDeltaTaskGeneration }
+        set { uiState.assistantDeltaTaskGeneration = newValue }
+    }
+
+    var assistantDeltaFlushGeneration: UInt64 {
+        get { uiState.assistantDeltaFlushGeneration }
+        set { uiState.assistantDeltaFlushGeneration = newValue }
+    }
+
+    var pendingCommandRunningByKey: [String: CodexCommandExecutionRunningUpdate] {
+        get { uiState.pendingCommandRunningByKey }
+        set { uiState.pendingCommandRunningByKey = newValue }
+        _modify { yield &uiState.pendingCommandRunningByKey }
+    }
+
+    var pendingCommandRunningFlushTask: Task<Void, Never>? {
+        get { uiState.pendingCommandRunningFlushTask }
+        set { uiState.pendingCommandRunningFlushTask = newValue }
+    }
+
+    var pendingCommandRunningFlushUsesLiveOutputDelay: Bool {
+        get { uiState.pendingCommandRunningFlushUsesLiveOutputDelay }
+        set { uiState.pendingCommandRunningFlushUsesLiveOutputDelay = newValue }
+    }
+
+    var bashLiveExecutionByKey: [String: AgentBashLiveExecutionState] {
+        get { uiState.bashLiveExecutionByKey }
+        set { uiState.bashLiveExecutionByKey = newValue }
+    }
+
+    var bashLiveExecutionKeyByTranscriptItemID: [UUID: String] {
+        get { uiState.bashLiveExecutionKeyByTranscriptItemID }
+        set { uiState.bashLiveExecutionKeyByTranscriptItemID = newValue }
+    }
+
+    var bashLiveExecutionByTranscriptItemID: [UUID: AgentBashLiveExecutionState] {
+        var result: [UUID: AgentBashLiveExecutionState] = [:]
+        for (itemID, key) in uiState.bashLiveExecutionKeyByTranscriptItemID {
+            guard let state = uiState.bashLiveExecutionByKey[key] else { continue }
+            result[itemID] = state
+        }
+        return result
+    }
+
+    func bashLiveExecution(for transcriptItemID: UUID) -> AgentBashLiveExecutionState? {
+        guard let key = uiState.bashLiveExecutionKeyByTranscriptItemID[transcriptItemID] else { return nil }
+        return uiState.bashLiveExecutionByKey[key]
+    }
+
+    func setBashLiveExecution(_ state: AgentBashLiveExecutionState) {
+        uiState.bashLiveExecutionByKey[state.executionKey] = state
+        uiState.bashLiveExecutionKeyByTranscriptItemID[state.transcriptItemID] = state.executionKey
+        lastActivityAt = Date()
+    }
+
+    @discardableResult
+    func removeBashLiveExecution(forKey key: String) -> AgentBashLiveExecutionState? {
+        guard let removed = uiState.bashLiveExecutionByKey.removeValue(forKey: key) else { return nil }
+        uiState.bashLiveExecutionKeyByTranscriptItemID.removeValue(forKey: removed.transcriptItemID)
+        lastActivityAt = Date()
+        return removed
+    }
+
+    @discardableResult
+    func removeBashLiveExecution(forTranscriptItemID transcriptItemID: UUID) -> AgentBashLiveExecutionState? {
+        guard let key = uiState.bashLiveExecutionKeyByTranscriptItemID[transcriptItemID] else { return nil }
+        return removeBashLiveExecution(forKey: key)
+    }
+
+    func clearBashLiveExecutions() {
+        guard !uiState.bashLiveExecutionByKey.isEmpty || !uiState.bashLiveExecutionKeyByTranscriptItemID.isEmpty else { return }
+        uiState.bashLiveExecutionByKey.removeAll()
+        uiState.bashLiveExecutionKeyByTranscriptItemID.removeAll()
+        lastActivityAt = Date()
+    }
+
+    @discardableResult
+    func setRunningStatus(_ text: String?, source: RunningStatusSource?) -> Bool {
+        let normalized = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = (normalized?.isEmpty == false) ? normalized : nil
+        let normalizedSource = value == nil ? nil : source
+        guard runningStatusText != value || runningStatusSource != normalizedSource else { return false }
+        runningStatusText = value
+        runningStatusSource = normalizedSource
+        return true
+    }
+
+    @discardableResult
+    func clearClaudeReasoningStatus(clearDisplayedStatus: Bool = true) -> Bool {
+        claudeReasoningStatusBuffer = ""
+        claudeReasoningStatusPendingText = nil
+        claudeReasoningStatusFlushTask?.cancel()
+        claudeReasoningStatusFlushTask = nil
+        guard clearDisplayedStatus, runningStatusSource == .reasoning else { return false }
+        return setRunningStatus(nil, source: nil)
+    }
+
+    var shouldSurfaceInteractionsInUI: Bool {
+        true
+    }
+
+    var uiWaitingPrompt: String? {
+        shouldSurfaceInteractionsInUI ? waitingPrompt : nil
+    }
+
+    var uiPendingAskUser: AgentAskUserPendingState? {
+        shouldSurfaceInteractionsInUI ? pendingAskUser : nil
+    }
+
+    var uiPendingUserInputRequest: AgentRequestUserInputRequest? {
+        shouldSurfaceInteractionsInUI ? pendingUserInputRequest : nil
+    }
+
+    var uiPendingApproval: AgentApprovalRequest? {
+        shouldSurfaceInteractionsInUI ? pendingApproval : nil
+    }
+
+    var uiPendingCodexHookReview: AgentCodexHookReviewRequest? {
+        shouldSurfaceInteractionsInUI ? pendingCodexHookReview : nil
+    }
+
+    var uiPendingPermissionsRequest: AgentPermissionsRequest? {
+        shouldSurfaceInteractionsInUI ? pendingPermissionsRequest : nil
+    }
+
+    var uiPendingMCPElicitationRequest: AgentMCPElicitationRequest? {
+        shouldSurfaceInteractionsInUI ? pendingMCPElicitationRequest : nil
+    }
+
+    var uiPendingApplyEditsReview: PendingApplyEditsReview? {
+        shouldSurfaceInteractionsInUI ? pendingApplyEditsReview : nil
+    }
+
+    var uiPendingWorktreeMergeReview: PendingWorktreeMergeReview? {
+        shouldSurfaceInteractionsInUI ? pendingWorktreeMergeReview : nil
+    }
+}

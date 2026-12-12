@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 private struct AgentSessionLaneBindingLocation: Hashable {
@@ -43,6 +44,11 @@ private struct AgentSessionLaneBindingCensus {
 extension WindowStatesManager {
     func agentSessionLinkWasCreatedBy(sessionID: UUID, creatorSessionID: UUID) -> Bool {
         guard !isTerminating else { return false }
+        if case let .unique(writer) = agentRuntimeStore.resolveWriter(sessionID: sessionID),
+           writer.session.createdByOverseerSessionID == creatorSessionID
+        {
+            return true
+        }
         return allWindows.contains { window in
             !window.isClosing && window.agentModeViewModel.agentSessionLinkWasCreatedBy(
                 sessionID: sessionID, creatorSessionID: creatorSessionID
@@ -58,9 +64,15 @@ extension WindowStatesManager {
     }
 
     private func agentSessionLinkLiveChildRetirementRecords() -> [AgentSessionLaneChildRetirementRecord] {
-        allWindows.filter { !$0.isClosing }.flatMap {
+        let runtimeRecords = agentRuntimeStore.retainedExecutionHosts.flatMap {
+            AgentSessionLaneRetirement.liveChildRecords(in: $0.scope)
+        }
+        let localRecords = allWindows.filter {
+            !$0.isClosing && $0.agentModeViewModel.runtimeHost.route.identity.kind != .independent
+        }.flatMap {
             $0.agentModeViewModel.agentSessionLinkChildRetirementRecords()
         }
+        return runtimeRecords + localRecords
     }
 
     func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool {
@@ -80,23 +92,7 @@ extension WindowStatesManager {
     private func agentSessionLinkMergedChildRetirementRecords(
         persisted: [AgentSessionLaneChildRetirementRecord]
     ) -> [AgentSessionLaneChildRetirementRecord] {
-        var persistedBySessionID: [UUID: [AgentSessionLaneChildRetirementRecord]] = [:]
-        for record in persisted {
-            persistedBySessionID[record.sessionID, default: []].append(record)
-        }
-        var liveBySessionID: [UUID: [AgentSessionLaneChildRetirementRecord]] = [:]
-        for record in agentSessionLinkLiveChildRetirementRecords() {
-            liveBySessionID[record.sessionID, default: []].append(record)
-        }
-        var merged: [AgentSessionLaneChildRetirementRecord] = []
-        for sessionID in Set(persistedBySessionID.keys).union(liveBySessionID.keys) {
-            merged += AgentSessionLaneChildRetirementRecord.merging(
-                sessionID: sessionID,
-                live: liveBySessionID[sessionID] ?? [],
-                persisted: persistedBySessionID[sessionID] ?? []
-            )
-        }
-        return merged
+        AgentSessionLaneChildRetirementRecord.merge(live: agentSessionLinkLiveChildRetirementRecords(), persisted: persisted)
     }
 
     private func agentSessionLinkPersistedChildRetirementRecords() async throws -> [AgentSessionLaneChildRetirementRecord] {
@@ -150,18 +146,130 @@ extension WindowStatesManager {
         }
     #endif
 
+    private func canonicalLaneRetirement(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionLaneRetirement? {
+        independentLinkRuntime(for: endpoint).flatMap { runtime in
+            AgentSessionLaneRetirement(
+                runtime: runtime, endpoint: endpoint,
+                reservePresentation: { [workspaceActivityCoordinator] tabIDs in
+                    workspaceActivityCoordinator.fenceLaneRetirementPresentation(workspaceID: endpoint.workspaceID, tabIDs: tabIDs)
+                },
+                editorsMatch: { [workspaceActivityCoordinator] tabs in
+                    workspaceActivityCoordinator.archiveTabsMatchPublishedEdits(workspaceID: endpoint.workspaceID, tabs: tabs)
+                }
+            )
+        }
+    }
+
+    func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        if canonicalLaneRetirement(for: endpoint) != nil { return true }
+        #if DEBUG
+            return agentSessionLinkBindingCount(sessionID: endpoint.sessionID) == 1
+        #else
+            return false
+        #endif
+    }
+
+    func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        if canonicalLaneRetirement(for: endpoint) != nil {
+            return AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(
+                of: endpoint.sessionID, in: agentRuntimeStore.liveLaneChildRetirementRecords()
+            )
+        }
+        #if DEBUG
+            return agentSessionLinkHasActiveChildSessions(parentSessionID: endpoint.sessionID)
+        #else
+            return true
+        #endif
+    }
+
+    func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
+        if let retirement = canonicalLaneRetirement(for: endpoint) {
+            return await retirement.hasBlockingPersistedDescendant(live: agentRuntimeStore.liveLaneChildRetirementRecords)
+        }
+        #if DEBUG
+            return await agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: endpoint.sessionID)
+        #else
+            return true
+        #endif
+    }
+
     func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
-        guard !isTerminating,
-              let window = window(withID: endpoint.windowID),
-              !window.isClosing,
-              window.workspaceManager.activeWorkspace?.id == endpoint.workspaceID,
-              window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
-        else { return nil }
-        return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
+        if let retirement = canonicalLaneRetirement(for: endpoint) {
+            guard retirement.isReady, !workspaceActivityCoordinator.hasPresentedComposeTab(
+                workspaceID: endpoint.workspaceID, tabIDs: [endpoint.tabID]
+            ) else { return nil }
+            return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
+        }
+        #if DEBUG
+            guard !isTerminating,
+                  let window = window(withID: endpoint.windowID),
+                  !window.isClosing,
+                  window.workspaceManager.activeWorkspace?.id == endpoint.workspaceID,
+                  window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+            else { return nil }
+            return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
+        #else
+            return nil
+        #endif
     }
 
     func agentSessionLinkReleaseLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity, claimID: UUID) {
         workspaceActivityCoordinator.releaseLaneRetirement(workspaceID: endpoint.workspaceID, claimID: claimID)
+    }
+
+    /// Capture an existing workspace authority by its runtime route. A retained saved/child
+    /// host owns a single carrier and cannot become a general destination for future lanes.
+    func canonicalLaneHost(routeID: Int, workspaceID: UUID) -> AgentSessionRuntimeHost? {
+        guard !isTerminating else { return nil }
+        let hosts = agentRuntimeStore.retainedExecutionHosts.filter { host in
+            guard host.routeID == routeID, let activation = host.workspaceActivation,
+                  activation.key.owner.workspaceID == workspaceID, activation.retainedCarrierSessionID == nil,
+                  activation.workspaceLease?.snapshot.document.metadata.isEphemeral == false,
+                  activation.owns(scope: host.scope, route: host.route), !host.scope.isRetiring
+            else { return false }
+            return true
+        }
+        return hosts.count == 1 ? hosts.first : nil
+    }
+
+    func agentSessionLinkCreateLane(
+        destinationWindowID: Int,
+        workspaceID: UUID,
+        creatorSessionID: UUID,
+        sessionName: String?,
+        selection: AgentSessionLanePolicy.RoleSelection,
+        workflow: AgentWorkflowDefinition?,
+        authorizesPublication: @escaping @MainActor () async -> Bool
+    ) async throws -> AgentSessionLaneHostCreationOutcome {
+        guard !isTerminating else { throw AgentSessionLaneHostUnavailable.unavailable }
+        if let host = canonicalLaneHost(routeID: destinationWindowID, workspaceID: workspaceID) {
+            return try await host.createManagedLane(
+                workspaceID: workspaceID, creatorSessionID: creatorSessionID, sessionName: sessionName,
+                selection: selection, workflow: workflow, authorizesPublication: authorizesPublication
+            )
+        }
+        // Named destinations may still come from the compatibility window list. Capture that
+        // workspace's host once; model transactions need only the retained activation after this.
+        guard let window = window(withID: destinationWindowID), !window.isClosing,
+              window.workspaceManager.activeWorkspaceID == workspaceID,
+              let workspace = window.workspaceManager.activeWorkspace, workspace.id == workspaceID
+        else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+        let host = window.agentModeViewModel.runtimeHost
+        if !workspace.isEphemeral, host.workspaceActivation != nil {
+            return try await host.createManagedLane(
+                workspaceID: workspaceID, creatorSessionID: creatorSessionID, sessionName: sessionName,
+                selection: selection, workflow: workflow, authorizesPublication: authorizesPublication
+            )
+        }
+        // Only workspaces explicitly owned by the local store can use this route. An
+        // unavailable runtime activation never grants a second writer for a canonical workspace.
+        guard await authorizesPublication(), !window.isClosing,
+              window.workspaceManager.ownsLocalPersistence(forActiveWorkspace: workspaceID)
+        else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+        return try await agentSessionLinkCreateLane(
+            destinationWindowID: destinationWindowID, workspaceID: workspaceID, creatorSessionID: creatorSessionID,
+            sessionName: sessionName, selection: selection, workflow: workflow
+        )
     }
 
     /// Route only to a registered, non-closing window whose requested workspace is already active.
@@ -171,7 +279,8 @@ extension WindowStatesManager {
         workspaceID: UUID,
         creatorSessionID: UUID,
         sessionName: String?,
-        selection: AgentSessionLanePolicy.RoleSelection
+        selection: AgentSessionLanePolicy.RoleSelection,
+        workflow: AgentWorkflowDefinition? = nil
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         guard !isTerminating,
               let window = window(withID: destinationWindowID),
@@ -184,7 +293,7 @@ extension WindowStatesManager {
         let outcome = try await window.agentModeViewModel.mcpCreateOversightLane(
             creatorSessionID: creatorSessionID,
             sessionName: sessionName,
-            selection: selection,
+            selection: selection, workflow: workflow,
             expectedWorkspaceID: workspaceID
         )
         switch outcome {
@@ -200,6 +309,19 @@ extension WindowStatesManager {
         commit: Bool,
         isStillRetirable: @escaping @MainActor () -> Bool
     ) async -> Bool {
+        if let retirement = canonicalLaneRetirement(for: endpoint) {
+            guard workspaceActivityCoordinator.hasLaneRetirementClaim(workspaceID: endpoint.workspaceID) else { return false }
+            return await retirement.run(
+                commit: commit, live: agentRuntimeStore.liveLaneChildRetirementRecords, isStillRetirable: isStillRetirable,
+                didArchive: { canonical, archived, revision in
+                    for window in allWindows where !window.isClosing {
+                        window.workspaceManager.projectCommittedLaneArchive(canonical: canonical, archived: archived, revision: revision)
+                    }
+                }, retireDedicatedHost: { host, sessionID in
+                    _ = startSavedHostRetirement(host, sessionID: sessionID, destructive: false, committedLaneArchive: true)
+                }
+            )
+        }
         guard !isTerminating,
               let window = window(withID: endpoint.windowID),
               !window.isClosing,
@@ -281,11 +403,16 @@ extension WindowStatesManager {
     }
 
     func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        guard !isTerminating,
-              let window = window(withID: endpoint.windowID),
-              !window.isClosing
-        else { return false }
-        return window.agentModeViewModel.agentSessionLinkRetirementReadiness(endpoint: endpoint)
+        if let retirement = canonicalLaneRetirement(for: endpoint) { return retirement.isReady }
+        #if DEBUG
+            guard !isTerminating,
+                  let window = window(withID: endpoint.windowID),
+                  !window.isClosing
+            else { return false }
+            return window.agentModeViewModel.agentSessionLinkRetirementReadiness(endpoint: endpoint)
+        #else
+            return false
+        #endif
     }
 
     func agentSessionLinkLaneProvenance(
@@ -294,11 +421,15 @@ extension WindowStatesManager {
         if let runtime = independentLinkRuntime(for: endpoint) {
             return runtime.sessions[endpoint.tabID]?.createdByOverseerSessionID
         }
-        guard !isTerminating,
-              let window = window(withID: endpoint.windowID),
-              !window.isClosing
-        else { return nil }
-        return window.agentModeViewModel.agentSessionLinkLaneProvenance(for: endpoint)
+        #if DEBUG
+            guard !isTerminating,
+                  let window = window(withID: endpoint.windowID),
+                  !window.isClosing
+            else { return nil }
+            return window.agentModeViewModel.agentSessionLinkLaneProvenance(for: endpoint)
+        #else
+            return nil
+        #endif
     }
 
     func agentSessionLinkLaneCreatorLabel(

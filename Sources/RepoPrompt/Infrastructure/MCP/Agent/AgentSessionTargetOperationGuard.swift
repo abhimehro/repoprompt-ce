@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// App-side adapter for the domain-owned `DomainAgentSessionOperationAuthorizer`.
@@ -177,6 +178,16 @@ enum AgentSessionTargetOperationGuard {
         agentModeVM: AgentModeViewModel,
         workspace: WorkspaceModel?
     ) async -> DomainAgentSessionTargetProvenance {
+        switch AgentMCPCanonicalSessionResolver.resolveLiveTarget(sessionID: sessionID, agentModeVM: agentModeVM) {
+        case let .local(writer), let .detachedCanonical(writer, _):
+            if writer.session.hasLoadedPersistedState {
+                return .known(targetSessionID: sessionID, parentSessionID: writer.session.parentSessionID)
+            }
+        case .conflicting:
+            return .unknown(targetSessionID: sessionID)
+        case .otherWindowPresented, .unavailable:
+            break
+        }
         if let liveSession = try? agentModeVM.authoritativeLiveSession(for: sessionID),
            liveSession.hasLoadedPersistedState
         {

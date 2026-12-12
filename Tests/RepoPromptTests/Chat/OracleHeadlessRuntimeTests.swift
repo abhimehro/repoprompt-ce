@@ -42,7 +42,7 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
             message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
             model: .claude4Sonnet,
             tabID: tabID,
-            completionPolicy: .contextBuilderStrict,
+            completionPolicy: .providerCompleted,
             onProgress: { text, _ in progressText.append(text) }
         )
 
@@ -92,7 +92,7 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
         let message = AIMessage(systemPrompt: "system", userMessage: "prompt")
 
         do {
-            _ = try await runtime(text: "").execute(message: message, model: .claude4Sonnet, tabID: UUID(), completionPolicy: .contextBuilderStrict)
+            _ = try await runtime(text: "").execute(message: message, model: .claude4Sonnet, tabID: UUID(), completionPolicy: .providerCompleted)
             XCTFail("A strict lane must not succeed without a provider completion marker")
         } catch let error as OracleContextBuilderCompletionError {
             XCTAssertEqual(error, .streamEndedWithoutProviderCompletion(diagnostics: diagnostics))
@@ -111,6 +111,36 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
             completionPolicy: .interactive
         )
         XCTAssertEqual(interactive.text, "partial answer")
+    }
+
+    @MainActor
+    func testTransportActivityOnlyChunksDoNotInvokeProgress() async throws {
+        var progressCalls: [(String, String?)] = []
+        let runtime = OracleHeadlessRuntime(
+            sendPrompt: { _, _ in
+                let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                    continuation.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), isTransportActivity: true))
+                    continuation.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), isTransportActivity: true))
+                    continuation.yield(ChatStreamOutput(text: "answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                    continuation.finish()
+                }
+                return (UUID(), stream)
+            },
+            cancelStream: { _ in },
+            cleanupConversation: { _, _ in }
+        )
+
+        let output = try await runtime.execute(
+            message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
+            model: .claude4Sonnet,
+            tabID: UUID(),
+            completionPolicy: .providerCompleted,
+            onProgress: { text, reasoning in progressCalls.append((text, reasoning)) }
+        )
+
+        XCTAssertEqual(output.text, "answer")
+        XCTAssertEqual(progressCalls.count, 1)
+        XCTAssertEqual(progressCalls[0].0, "answer")
     }
 
     /// Issue #26: aborting the owning task (an Agent Mode thread stop during a context_builder
@@ -143,7 +173,7 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
                 message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
                 model: .claude4Sonnet,
                 tabID: tabID,
-                completionPolicy: .contextBuilderStrict,
+                completionPolicy: .providerCompleted,
                 onProgress: { text, _ in Task { await progress.record(text) } }
             )
         }
@@ -239,7 +269,7 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
             ]
         )
 
-        let reply = OracleViewModel.oracleGroupValue(result, mode: "review", tabContext: nil)
+        let reply = OracleConversationExecution.oracleGroupValue(result, mode: "review", tabContext: nil)
         XCTAssertEqual(reply["chat_id"]?.stringValue, "primary-chat")
         XCTAssertEqual(reply["response"]?.stringValue, "primary-response")
         XCTAssertEqual(reply["mode"]?.stringValue, "review")

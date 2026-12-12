@@ -1,6 +1,7 @@
 import Foundation
 import OSLog
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -938,7 +939,7 @@ final class CodexCLIProvider: AIProvider {
             await appServerClient.updateConfig(
                 CodexAppServerClient.Config(
                     commandName: "codex",
-                    additionalPathHints: CLIPathHints.codex,
+                    additionalPathHints: CLILaunchProfiles.codex.supplementalSearchPaths,
                     enableDebugLogging: true,
                     requestTimeout: nil
                 )

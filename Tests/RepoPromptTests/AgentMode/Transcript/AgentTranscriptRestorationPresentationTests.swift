@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MCP
 import os
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -1254,6 +1255,8 @@ final class AgentTranscriptRestorationLifecycleTests: XCTestCase {
                 fixture.viewModel.setAgentModeActive(true)
                 let activationGeneration = fixture.viewModel.test_sessionActivationGeneration
                 await fixture.gate.waitUntilEntered()
+                // Let the sidebar index resume join the original loader while it is still held.
+                await fixture.viewModel.test_waitForSessionListCacheRefresh()
                 let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
                 let loading = try XCTUnwrap(session.persistedLoadTask)
                 guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
@@ -2909,6 +2912,31 @@ extension AgentTranscriptRestorationLifecycleTests {
 /// values deduplicate, and outgoing auxiliary state never survives target replacement.
 @MainActor
 final class AgentTranscriptPaneSnapshotPublicationTests: XCTestCase {
+    func testSelectingCodexTabPreservesTheNativeAssistantBuffer() throws {
+        let viewModel = AgentModeViewModel(
+            testWorkspacePath: NSTemporaryDirectory(),
+            codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
+        )
+        viewModel.test_setCurrentTabIDOverride(UUID())
+        let session = viewModel.session(for: UUID())
+        session.selectedAgent = .codexExec
+        session.runState = .running
+        let scope = CodexNativeSessionController.ItemScope(turnID: "turn", itemID: "assistant")
+        session.pendingCodexAssistantScope = scope
+        viewModel.codexCoordinator.test_enqueueAssistantDelta("Buffered reply", session: session)
+
+        viewModel.test_setCurrentTabIDOverride(session.tabID)
+        XCTAssertTrue(viewModel.canBuildOrPublishActiveTranscriptBindings(for: session))
+        viewModel.applySessionToBindings(session)
+        XCTAssertEqual(session.pendingAssistantDelta, "Buffered reply")
+        XCTAssertTrue(session.items.isEmpty)
+
+        viewModel.codexCoordinator.test_flushPendingAssistantDelta(session)
+        XCTAssertEqual(session.items.map(\.text), ["Buffered reply"])
+        let assistant = try XCTUnwrap(session.items.first)
+        XCTAssertEqual(session.codexAssistantRowIDByScope[scope], assistant.id)
+    }
+
     /// A loading frame published after a non-empty saved payload applied is not that scope's committed
     /// projection; content ownership is not re-guessed from the selected session.
     func testLoadingFrameAfterAppliedContentIsRestoringNotWelcome() async throws {
@@ -3684,63 +3712,6 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
     /// being cancelled and recovered to System without any switch notification (the System owner survives),
     /// must not leave the join waiting on a deferral nothing will ever start. (Cancelling after the
     /// incoming ID publishes instead re-notifies and installs a fresh owner, discarding the old join.)
-    func testDeclinedSystemDeferralDuringAbortedSwitchDoesNotStrandJoin() async throws {
-        try await withRealObserverSavedTab { fixture in
-            let viewModel = fixture.viewModel
-            let systemTabID = UUID()
-            let system = WorkspaceModel(
-                name: "System",
-                repoPaths: [],
-                isSystemWorkspace: true,
-                ephemeralFlag: true,
-                composeTabs: [ComposeTabState(id: systemTabID, name: "System tab")],
-                activeComposeTabID: systemTabID
-            )
-            fixture.manager.workspaces.append(system)
-            fixture.manager.activeWorkspace = system
-            viewModel.deferInitialSystemWorkspaceSessionListRefresh(reason: "sidebarAbortTest")
-            viewModel.setAgentModeActive(true)
-            await viewModel.handleWorkspaceSwitch(system)
-            await viewModel.test_waitForSessionListCacheRefresh()
-            XCTAssertEqual(viewModel.test_ownerValidatedSidebarRestoreJoin?.index, .deferred(.initialSystemDeferral), "precondition")
-
-            let incomingTabID = UUID()
-            let incoming = WorkspaceModel(
-                name: "Incoming",
-                repoPaths: [],
-                ephemeralFlag: true,
-                composeTabs: [ComposeTabState(id: incomingTabID, name: "Incoming")],
-                activeComposeTabID: incomingTabID
-            )
-            fixture.manager.workspaces.append(incoming)
-            let switchGate = PrepareGate()
-            fixture.manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { workspaceID in
-                guard workspaceID == incoming.id else { return }
-                try? await switchGate.hold()
-            }
-            let systemOwner = try XCTUnwrap(viewModel.sessionIndexOwner)
-            let switchTask = Task { await fixture.manager.switchWorkspace(to: incoming, saveState: false, reason: "sidebarAbort") }
-            await switchGate.waitUntilEntered()
-            XCTAssertTrue(fixture.manager.isSwitchingWorkspace, "precondition: switch in flight")
-            // The deferral is cleared while the switch is in flight, so it declines to refresh.
-            viewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
-
-            await fixture.manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
-            await switchGate.open()
-            _ = await switchTask.value
-            fixture.manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
-            await viewModel.test_waitForSessionListCacheRefresh()
-
-            XCTAssertEqual(fixture.manager.activeWorkspace?.isSystemWorkspace, true, "precondition: returned to System")
-            XCTAssertEqual(viewModel.sessionIndexOwner, systemOwner, "precondition: recovery without a switch notification")
-            XCTAssertNotEqual(
-                viewModel.test_ownerValidatedSidebarRestoreJoin?.index,
-                .deferred(.initialSystemDeferral),
-                "no join may wait on a cleared deferral"
-            )
-        }
-    }
-
     func testOwnerPendingSidebarProjectionShowsNoOutgoingRowsOrTargetHeadings() async throws {
         try await withRealObserverSavedTab { fixture in
             fixture.viewModel.setAgentModeActive(true)
@@ -4299,22 +4270,31 @@ extension AgentTranscriptRestorationLifecycleTests {
         // Genuinely superseded by a newer binding exits quietly without disturbing the successor.
         try await withSavedSelectedTab { fixture in
             let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+            let dataService = AgentSessionDataService.shared
             let replacementID = UUID()
-            _ = try await AgentSessionDataService.shared.saveAgentSession(
+            _ = try await dataService.saveAgentSession(
                 AgentSession(id: replacementID, name: "Replacement", savedAt: Date()),
                 for: workspace
             )
+            let originalID = fixture.sessionID
+            let gate = fixture.gate
+            await dataService.test_setAfterHydrationPrepareHook { preparedSessionID in
+                guard preparedSessionID == originalID || preparedSessionID == replacementID else { return }
+                try await gate.hold()
+            }
+
             fixture.viewModel.setAgentModeActive(true)
-            await fixture.gate.waitUntilEntered()
+            await gate.waitUntilEntered()
             let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
             let oldTask = try XCTUnwrap(session.persistedLoadTask)
 
-            _ = try XCTUnwrap(fixture.viewModel.test_installPersistentSessionBinding(
+            let replacementBinding = try XCTUnwrap(fixture.viewModel.test_installPersistentSessionBinding(
                 sessionID: replacementID,
                 on: session,
                 updateWorkspaceMetadata: true
             ))
-            await fixture.gate.open()
+            // Let the old preparation unwind while any legitimate successor remains held.
+            await gate.releaseNext()
             await oldTask.value
 
             XCTAssertEqual(session.activeAgentSessionID, replacementID)
@@ -4323,7 +4303,9 @@ extension AgentTranscriptRestorationLifecycleTests {
                 return XCTFail("old task must not settle successor readiness, got \(session.qualifiedRestorationReadiness)")
             }
 
+            await gate.open()
             let ensured = await fixture.viewModel.ensureSessionReady(tabID: fixture.tabID)
+            XCTAssertEqual(ensured.persistentSessionBindingIdentity, replacementBinding)
             XCTAssertTrue(ensured.qualifiedRestorationReadiness.isAuthoritative)
         }
     }

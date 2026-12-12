@@ -1,54 +1,16 @@
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptTestSupport
+import RepoPromptWorkspaceContext
 import XCTest
-
-private actor SavedHostCatalogConnection: MCPServerConnection {
-    nonisolated var isFilesystemBacked: Bool {
-        false
-    }
-
-    nonisolated var connectionFolderURL: URL? {
-        nil
-    }
-
-    nonisolated var capabilityToken: String? {
-        nil
-    }
-
-    func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-    func stop() async {}
-    func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-    func notifyToolListChanged() async {}
-    func connectionState() -> ConnectionStateSnapshot {
-        .ready
-    }
-
-    func isViableForRetention() -> Bool {
-        true
-    }
-
-    func secondsSinceLastActivity() async -> TimeInterval {
-        0
-    }
-
-    func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-        nil
-    }
-
-    func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-        nil
-    }
-
-    func terminate(reason _: TerminationReason, message _: String?) async {}
-    func sendProgress(tool _: String, kind _: RepoPromptProgressKind, stage _: String, message _: String) async {}
-}
 
 private actor SavedHostListenerProbe {
     private(set) var startCount = 0
@@ -88,6 +50,62 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
         XCTAssertEqual(target.tab.activeAgentSessionID, tab.activeAgentSessionID)
         XCTAssertEqual(reads, 1)
         XCTAssertEqual(try Data(contentsOf: file), before, "Metadata lookup must not rewrite the payload.")
+    }
+
+    func testExactWorkspaceLookupSurvivesAnUnavailableCatalogMember() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let workspaceRoot = directory.appendingPathComponent("workspaces")
+        try FileManager.default.createDirectory(at: workspaceRoot, withIntermediateDirectories: true)
+        let missingID = UUID()
+        let missing = WorkspaceIndexEntry(
+            id: missingID, name: "Unavailable workspace", customStoragePath: nil, isSystemWorkspace: false, isHiddenInMenus: false
+        )
+        try JSONEncoder().encode([missing]).write(to: workspaceRoot.appendingPathComponent("workspacesIndex.json"))
+
+        let parentID = UUID()
+        let sessionID = UUID()
+        let tab = ComposeTabState(activeAgentSessionID: sessionID)
+        let storage = directory.appendingPathComponent("exact")
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        let workspace = WorkspaceModel(name: "Exact workspace", repoPaths: [], customStoragePath: storage, composeTabs: [tab])
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "exact-workspace-\(UUID())", storageDirectory: directory,
+            workspaceStorageDirectory: workspaceRoot, eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock { _ = await runtime.shutdown() }
+        let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
+        let created = try await client.create(workspace, fileURL: storage.appendingPathComponent("workspace.json"))
+        XCTAssertEqual(created.disposition, .applied)
+        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+            id: sessionID, workspaceID: workspace.id, composeTabID: tab.id,
+            name: "Saved child", itemCount: 0, parentSessionID: parentID
+        ), for: workspace)
+        let catalog = await runtime.workspaceStore.snapshot()
+        XCTAssertEqual(catalog.unavailableWorkspaceIDs, [missingID])
+
+        let exact = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime, workspaceID: workspace.id) { true }
+        XCTAssertEqual(exact.target.entry.id, sessionID)
+        XCTAssertEqual(exact.target.entry.parentSessionID, parentID)
+        XCTAssertEqual(exact.target.tab.id, tab.id)
+        XCTAssertTrue(AgentRunHostAdmission.allowsBoundStart(callerSessionID: parentID, parentSessionID: exact.target.entry.parentSessionID))
+        XCTAssertFalse(AgentRunHostAdmission.allowsBoundStart(callerSessionID: UUID(), parentSessionID: exact.target.entry.parentSessionID))
+        XCTAssertTrue(AgentRunHostAdmission.allowsBoundStart(callerSessionID: parentID, parentSessionID: nil))
+        do {
+            _ = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime) { true }
+            XCTFail("An unscoped lookup cannot establish uniqueness across an incomplete catalog")
+        } catch let failure as AgentSavedSessionTargetLoader.Failure {
+            XCTAssertEqual(failure, .catalogIncomplete)
+        }
+
+        do {
+            _ = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime, workspaceID: missingID) { true }
+            XCTFail("A missing origin must not fall back to another workspace")
+        } catch let failure as AgentSavedSessionTargetLoader.Failure {
+            XCTAssertEqual(failure, .changed)
+        }
     }
 
     func testReadResamplesLiveEvidenceAndAuthoritativeRuntimeDoesNotNeedDisk() async throws {
@@ -251,23 +269,49 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
 
 @MainActor
 final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
+    private func assertIndependentFileActionCatalog(_ endpoint: PersistentMCPTestEndpoint) async throws {
+        let response = try await endpoint.client.request(method: "tools/list", params: [:])
+        let envelope = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
+        let tools = try XCTUnwrap((envelope["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+        let actual = try XCTUnwrap(tools.first { $0["name"] as? String == "file_actions" })
+        let canonical = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "file_actions"))
+        XCTAssertEqual(actual["description"] as? String, canonical.description)
+        let schema = try XCTUnwrap(actual["inputSchema"] as? [String: Any])
+        let fields = try XCTUnwrap(schema["properties"] as? [String: Any])
+        let action = try XCTUnwrap(fields["action"] as? [String: Any])
+        let description = try XCTUnwrap(canonical.inputSchema.objectValue?["properties"]?.objectValue?["action"]?.objectValue?["description"]?.stringValue)
+        XCTAssertEqual(action["description"] as? String, description)
+        XCTAssertEqual(try Set(XCTUnwrap(action["enum"] as? [String])), ["create", "move", "delete"])
+    }
+
     private func assertCurrentHostCatalogRoute(
-        host: AgentSessionRuntimeHost, session: AgentTabSession, connectionID: UUID
+        host: AgentSessionRuntimeHost, session: AgentTabSession,
+        connectionID: UUID, registration: MCPRunRoutingCleanupReceipt, liveSocketIdentity: ObjectIdentifier? = nil
     ) async throws {
         let manager = ServerNetworkManager.shared
-        let baseline = await manager.debugTransportState()
-        addTeardownBlock {
-            await manager.debugRemoveConnection(connectionID)
-            if !baseline.isRunning { await manager.stop() }
-            await manager.setEnabled(baseline.isEnabled)
+        // Only a scripted child without a socket needs a synthetic connection.
+        if liveSocketIdentity == nil, await manager.runCatalogSocketIncarnation(for: connectionID) == nil {
+            let baseline = await manager.debugTransportState()
+            addTeardownBlock {
+                await manager.debugRemoveConnection(connectionID)
+                if !baseline.isRunning { await manager.stop() }
+                await manager.setEnabled(baseline.isEnabled)
+            }
+            await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connectionID, connection: TestMCPServerConnection())
         }
-        await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connectionID, connection: SavedHostCatalogConnection())
-        let connection = await manager.debugDirectAdmissionStateForTesting(connectionID: connectionID)
+        let currentSocket = await manager.runCatalogSocketIncarnation(for: connectionID)
+        let socket = try XCTUnwrap(currentSocket)
+        if let liveSocketIdentity {
+            XCTAssertEqual(socket.connectionIdentity, liveSocketIdentity, "The fixture must preserve the socket that owns tools/list")
+        }
+        XCTAssertEqual(session.runID, registration.runID)
+        XCTAssertEqual(host.routeID, registration.routeID)
         let links = try XCTUnwrap(host.scope.linkExecution)
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
-        let token = try AgentSessionLinkRunCatalogRouteToken(
-            runID: XCTUnwrap(session.runID), observerEndpoint: endpoint, connectionID: connectionID,
-            routingAuthorityGeneration: 1, connectionLifecycleGeneration: XCTUnwrap(connection.connectionLifecycleGeneration)
+        let token = AgentSessionLinkRunCatalogRouteToken(
+            runID: registration.runID, observerEndpoint: endpoint, connectionID: connectionID,
+            routingAuthorityGeneration: registration.routingAuthorityGeneration,
+            connectionLifecycleGeneration: socket.lifecycleGeneration
         )
         XCTAssertTrue(host.route.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: session.tabID), "Fixture must have a live token on the host route")
         XCTAssertTrue(links.hasCurrentRunCatalogRouteTokenInCurrentMCPServer(token, tabID: session.tabID), "The composed host must expose the live route to quiet-wake qualification")
@@ -275,12 +319,39 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
     }
 
     func testProductionSavedTargetRunsProviderAndRegisteredToolsAndPersistsWithoutWindow() async throws {
+        try await exerciseSavedHost(.restoration)
+    }
+
+    func testProductionChildStartsInExistingLinkedWorktreeWithDirtyWorkspace() async throws {
+        try await exerciseSavedHost(.linkedWorktree)
+    }
+
+    func testTopLevelDelegatesBuildToEngineerAndReadsCompletedArtifact() async throws {
+        try await exerciseSavedHost(.delegatedArtifact)
+    }
+
+    private enum SavedHostScenario { case restoration, linkedWorktree, delegatedArtifact }
+
+    private func exerciseSavedHost(_ scenario: SavedHostScenario) async throws {
+        // Direct admission of the nested socket starts the fixture network generation.
+        // Join it after all parent/child routes have finished, before the next runtime scope.
+        let network = ServerNetworkManager.shared
+        let networkWasRunning = await network.isRunning()
+        addTeardownBlock { if !networkWasRunning { await network.stop() } }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SavedHost-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let git = try ReviewGitRepositoryFixture(name: "SavedHost", parentDirectory: directory)
-        let root = try git.makeRepository(named: "repo", files: ["Witness.swift": "func savedHostNeedle() -> Int { 42 }\n"])
+        let root = try git.makeRepository(named: "repo", files: ["Witness.swift": "func savedHostNeedle() -> Int { 42 }\n// second line\n// third line\n// fourth line\n", "Transient.swift": "// temporary selection\n"])
         let file = root.appendingPathComponent("Witness.swift")
+        let manuallyAddedWorktree: URL?
+        if scenario == .linkedWorktree {
+            let checkout = git.sandbox.appendingPathComponent("manual-child", isDirectory: true)
+            try git.runGit(["worktree", "add", "-b", "manual-child", checkout.path], at: root)
+            manuallyAddedWorktree = checkout.resolvingSymlinksInPath().standardizedFileURL
+        } else {
+            manuallyAddedWorktree = nil
+        }
         let script = try AgentSessionLinkACPServerScript.write(to: directory)
         let assistantText = "The saved host completed this controlled turn."
         let preferences = GlobalSettingsStore.shared
@@ -307,7 +378,8 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         let childMessage = "Run the independent child witness"
         let followUp = "Continue the completed independent child"
         let cancelledMessage = "Hold the explicitly bound independent child"
-        let promptGates = try JSONEncoder().encode([childMessage: childGate.path, followUp: continuationGate.path, cancelledMessage: cancelledGate.path])
+        let exploreMessage = "Inspect the Deep Plan fixture"
+        let promptGates = try JSONEncoder().encode([exploreMessage: "", childMessage: childGate.path, followUp: continuationGate.path, cancelledMessage: cancelledGate.path])
         let provider = AgentSessionLinkCapturingACPProvider(
             providerID: .openCode, commandPath: script.path, environment: [
                 "ACP_ASSISTANT_TEXT_ON_PROMPT": assistantText,
@@ -317,8 +389,10 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         )
         provider.usesDefaultNormalizer = true
         let keys = KeyManager()
-        let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
+        let oracleTransport = ControlledHostOracleTransport()
+        let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys, sendPromptOverride: { await oracleTransport.send($0, model: $1) }), keyManager: keys, loadStoredDataOnInit: false)
         settings.isOpenCodeConnected = true
+        settings.isOpenAIKeyValid = true
         let providerEnvironment = AppSavedAgentSessionExecution.ProviderEnvironment(resources: .init(
             headless: { _, _ in preconditionFailure("The saved target must use its restored ACP provider") },
             acp: { _, _ in provider }, controller: {
@@ -340,10 +414,15 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 let emptyTab = ComposeTabState(name: "Existing empty tab", promptText: "Keep this draft")
                 let unparentedID = UUID()
                 let unparented = ComposeTabState(name: "Independent saved tab", activeAgentSessionID: unparentedID)
-                let stash = StashedTab(tab: fixture.tab)
+                var stashedTab = fixture.tab
+                stashedTab.contextOverrides.useOverridePrompt = true
+                stashedTab.contextOverrides.overridePromptText = "Stale override"
+                stashedTab.contextBuilder.instructions = "Use code review evidence from the saved tab."
+                let stash = StashedTab(tab: stashedTab)
                 fixture.placement.workspace.composeTabs = [visible, unparented, emptyTab]
                 fixture.placement.workspace.stashedTabs = [stash]
                 fixture.placement.workspace.repoPaths = [root.path]
+                fixture.placement.workspace.copyPresetId = BuiltInCopyPresets.codeReview.id
                 let workspace = fixture.placement.workspace
                 let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
                 let created = try await authority.create(workspace, fileURL: fixture.root.appendingPathComponent("saved.json"))
@@ -362,6 +441,8 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
 
                 let windows = WindowStatesManager.shared
                 let count = WindowState.windowCounter
+                let oracleCount = OracleViewModel.constructionCountForTesting
+                let builderCount = ContextBuilderAgentViewModel.constructionCountForTesting
                 let promptCount = PromptViewModel.constructionCountForTesting
                 let workspaceCount = WorkspaceManagerViewModel.constructionCountForTesting
                 windows.beginPreparedOversightPreparation(fixture.sessionID)
@@ -370,9 +451,16 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 let loaded = await windows.prepareSavedOversightTarget(fixture.sessionID, providerEnvironment: providerEnvironment, isStillAuthorized: { true })
                 let writer = try loaded.get()
                 let host = try XCTUnwrap(writer.scope.executableHost)
+                try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+                let parentEndpoint = try await PersistentMCPTestEndpoint.make(label: "saved-builder-parent", networkManager: .shared, requiredToolNames: [])
+                func closeParent() async {
+                    parentEndpoint.client.close()
+                    await parentEndpoint.connectionManager.stop()
+                    await ServerNetworkManager.shared.debugRemoveConnection(parentEndpoint.connectionID)
+                }
                 var originalFileReceipt: AgentSessionRuntimeHost.HostFileInvocation?
                 var acceptedChild: AgentSessionRuntimeHost?
-                do {
+                scenarioChecks: do {
                     XCTAssertEqual(writer.session.tabID, stash.tab.id)
                     XCTAssertEqual(writer.session.items.map(\.text), ["Saved request", "Saved response"])
                     XCTAssertEqual(host.route.identity.kind, .independent)
@@ -400,7 +488,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let startsOnReuse = await listener.startCount
                     XCTAssertEqual(startsOnReuse, 1, "Another request joins the same listener")
                     XCTAssertFalse(preferences.mcpAutoStart(), "Demand-driven bootstrap must not modify Auto Start")
-                    let connectionID = UUID()
+                    let connectionID = parentEndpoint.connectionID
                     let installation = await host.route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: stash.tab.id)
                     let token = try XCTUnwrap(installation?.token)
                     let bindingIsCurrent = await host.route.canCommitPendingPolicy(receipt, token: token)
@@ -427,7 +515,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                             workspaceID: workspace.id, authorizedCanonicalRoots: [root.path],
                             ephemeralGrantedToolNames: grantingAccess ? [name] : []
                         )
-                        let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: source)
+                        let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: .init(connectionID: sourceConnectionID, clientName: source.clientName, windowID: routeID, invocationID: invocationID))
                         do {
                             return try await MCPInvocationContextBridge.withInvocation(request) {
                                 try await runtime.domainHost.invoke(.init(
@@ -435,7 +523,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                                     arguments: arguments, securityContext: security
                                 ))
                             }
-                        } catch let error as MCPFileToolAuthorityFailure {
+                        } catch let error as MCPFileToolAuthorityFailure where name != MCPWindowToolName.contextBuilder {
                             let operation = arguments["op"]?.stringValue ?? ""
                             let publishesArtifacts = arguments["artifacts"]?.boolValue == true
                             let boundTab = arguments["_tabID"] != nil
@@ -453,7 +541,60 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let generation = try XCTUnwrap(receipt.routingWaitGeneration)
                     await MCPRoutingWaiter.notifyRouted(runID: receipt.runID, generation: generation)
                     try await promptGate.waitUntilEntered()
-                    try await assertCurrentHostCatalogRoute(host: host, session: writer.session, connectionID: connectionID)
+                    try await assertCurrentHostCatalogRoute(
+                        host: host, session: writer.session, connectionID: connectionID, registration: receipt,
+                        liveSocketIdentity: ObjectIdentifier(parentEndpoint.connectionManager)
+                    )
+                    let hiddenWorkflows = AgentWorkflowStore.shared.hiddenBuiltInIDs
+                    AgentWorkflowStore.shared.hiddenBuiltInIDs = []
+                    defer { AgentWorkflowStore.shared.hiddenBuiltInIDs = hiddenWorkflows }
+                    if scenario == .delegatedArtifact {
+                        XCTAssertNil(writer.session.parentSessionID)
+                        try await assertIndependentFileActionCatalog(parentEndpoint)
+                        originalFileReceipt = try await host.captureHostFileInvocation(.trustedLocal(toolName: "read_file", metadata: metadata))
+                        let preferences = GlobalSettingsStore.shared
+                        let profile = preferences.globalAgentModelsProfile()
+                        var configured = profile
+                        let model = AgentModelSelectionID(agentRaw: "openCode", modelRaw: "model-a")
+                        configured.mcpAgentRoleOverrides = (profile.mcpAgentRoleOverrides ?? [:]).merging(["engineer": model.rawValue]) { _, new in new }
+                        preferences.setGlobalAgentModelsProfile(configured, contextBuilderWriteIntent: .userInitiated)
+                        defer { preferences.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .userInitiated) }
+                        let artifact = root.appendingPathComponent("engineering/verification.md")
+                        let assignment = childMessage + ": write the verification to " + artifact.path
+                        let started = try await invoke("agent_run", [
+                            "op": .string("start"), "model_id": .string("engineer"), "workflow_name": .string(AgentWorkflow.build.displayName),
+                            "message": .string(assignment), "detach": .bool(true)
+                        ])
+                        let reference = try XCTUnwrap(started.objectValue?["session_id"])
+                        let id = try XCTUnwrap(UUID(uuidString: reference.stringValue ?? ""))
+                        guard case let .unique(launchedWriter) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id),
+                              let launchedHost = launchedWriter.scope.executableHost else { throw MCPFileToolAuthorityFailure.unavailable }
+                        acceptedChild = launchedHost
+                        XCTAssertEqual(launchedWriter.session.parentSessionID, fixture.sessionID)
+                        XCTAssertEqual(launchedWriter.session.mcpControlContext?.taskLabelKind, .engineer)
+                        let (childReceipt, childConnectionID) = try await connectChild(launchedHost, writer: launchedWriter)
+                        try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID, registration: childReceipt)
+                        try await childGate.waitUntilEntered()
+                        XCTAssertTrue(provider.promptedMessages.contains { $0.userMessage.contains(assignment) && $0.userMessage.contains("Builder Mode") })
+                        let childMetadata = MCPRequestMetadata(connectionID: childConnectionID, clientName: nil, windowID: launchedHost.routeID)
+                        let result = try await invoke("file_actions", [
+                            "action": .string("create"), "path": .string(artifact.path), "content": .string("Verification complete")
+                        ], asChild: (childMetadata, childReceipt.runID))
+                        XCTAssertEqual(result.objectValue?["mutation_state"], .string("applied"))
+                        childGate.release()
+                        let finished = try await invoke("agent_run", ["op": .string("wait"), "session_id": reference, "timeout": .int(20)])
+                        XCTAssertEqual(finished.objectValue?["status"], .string("completed"))
+                        let verified = try await invoke("read_file", ["path": .string(artifact.path)])
+                        XCTAssertEqual(verified.objectValue?["content"], .string("Verification complete"))
+                        let spawn = try await AgentRunHostAdmission(host: host, invocation: .trustedLocal(toolName: "agent_run", metadata: metadata))
+                        let targets = try await spawn.captureReadTargets([id], operation: .runWait)
+                        let cursor = try XCTUnwrap(spawn.readAccess(for: targets, operation: .runWait).waitCursor(id))
+                        await AgentRunSessionStore.shared.test_expire(cursor: cursor)
+                        try await AsyncTestWait.waitUntil("completed Engineer releases its writer") { launchedHost.scope.hasReleasedWriterClaims }
+                        promptGate.release()
+                        await writer.session.agentTask?.value
+                        break scenarioChecks
+                    }
                     let attemptID = try XCTUnwrap(writer.session.activeRunAttemptID)
                     let connection = try host.route.fileReadConnection(metadata: metadata)
                     XCTAssertFalse(host.route.renewAdoptedProviderAttempt(
@@ -475,8 +616,23 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertTrue(autoSelected.objectValue?["tree"]?.stringValue?.contains("Witness.swift") == true, "\(autoSelected)")
                     let structure = try await invoke("get_code_structure", ["paths": .array([.string(file.path)])])
                     XCTAssertTrue(String(describing: structure).contains("Witness.swift"), "\(structure)")
+                    try await verifyPlanScaffold(root: root) { try await invoke($0, $1) }
+                    let reviewExport = try await verifyIndependentContextBuilder(host: host, settings: settings, workspace: workspace, witness: file, transport: oracleTransport, parent: parentEndpoint) { try await invoke($0, $1) }
+                    let oracleModel = AIModel.gpt54Mini.rawValue
+                    let firstID = try await verifySavedOracleCalls(
+                        workspace: workspace,
+                        workspaceStorageDirectory: runtime.configuration.workspaceStorageDirectory,
+                        session: writer.session,
+                        interactions: XCTUnwrap(host.scope.installedInteractions),
+                        sessionID: fixture.sessionID,
+                        runID: receipt.runID,
+                        oracleTransport: oracleTransport
+                    ) { try await invoke($0, $1) }
                     let worktrees = try await invoke("manage_worktree", ["op": .string("list")])
-                    XCTAssertEqual(worktrees.objectValue?["total_count"]?.intValue, 1, "\(worktrees)")
+                    XCTAssertEqual(worktrees.objectValue?["total_count"]?.intValue, scenario == .linkedWorktree ? 2 : 1, "\(worktrees)")
+                    if let manuallyAddedWorktree {
+                        XCTAssertTrue(String(describing: worktrees).contains(manuallyAddedWorktree.path), "\(worktrees)")
+                    }
                     let history = try await invoke("history", [
                         "op": .string("list_sessions"), "workspace": .string(workspace.id.uuidString)
                     ])
@@ -504,6 +660,19 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         registration: receipt, connectionID: connectionID, workspaceID: UUID(), tabID: writer.session.tabID
                     ), "A valid connection must not resolve an observer for another workspace")
                     let candidate = try XCTUnwrap(windows.agentSessionLinkCandidate(for: endpoint, includeLocation: false))
+                    let laneTask = AgentSessionLinkSendRequest(
+                        linkID: UUID(), linkGeneration: 1, observerEndpoint: endpoint, observerDisplayName: nil,
+                        message: "Review this change", workflow: AgentWorkflow.oracleExport.definition, framing: .management
+                    )
+                    let refused = await linkRuntime.agentSessionLinkPerformSend(
+                        to: candidate,
+                        request: laneTask,
+                        liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                        commitAuthorization: { XCTFail("Unavailable lane workflow reached commit")
+                            return .committed
+                        }
+                    )
+                    XCTAssertEqual(refused, .blocked(.workflowUnavailable))
                     let question = Task { @MainActor in
                         try await invoke("ask_user", ["question": .string("Continue the saved session?"), "timeout_seconds": .int(10)])
                     }
@@ -545,6 +714,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("{ 42 }"))
                     // Reproduce both pieces of A → B handoff at the shared host boundary:
                     // the presenter's ordinary A save and its newer B activation epoch.
+                    let switchingOracle = Task { @MainActor in try await invoke("ask_oracle", ["message": .string("Hold Oracle across workspace switch"), "model": .string(oracleModel), "additional_oracles": .array([])]) }
+                    defer { switchingOracle.cancel() }
+                    try await AsyncTestWait.waitUntil("Oracle admitted on workspace A", timeout: 15) { await oracleTransport.isWaitingForSwitch }
                     let activation = try XCTUnwrap(host.workspaceActivation)
                     let beforeSwitchRead = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
                     let beforeSwitch = try XCTUnwrap(beforeSwitchRead)
@@ -565,6 +737,12 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertEqual(activation.activations.latestSessionIndexOwner?.workspaceID, otherWorkspace.id)
                     XCTAssertFalse(activation.isPresenterCurrent)
                     XCTAssertTrue(activation.owns(scope: writer.scope, route: host.route))
+                    await oracleTransport.finishSwitch()
+                    let switched = try await switchingOracle.value
+                    XCTAssertEqual(switched.objectValue?["context_id"], .string(stash.tab.id.uuidString))
+                    let switchedID = try XCTUnwrap(switched.objectValue?["chat_id"])
+                    let stillOnA = try await invoke("oracle_chat_log", ["chat_id": switchedID])
+                    XCTAssertEqual(stillOnA.objectValue?["messages"]?.arrayValue?.count, 1)
                     let review = try XCTUnwrap(writer.session.pendingApplyEditsReview)
                     let applied = await interactions.submitApplyEditsReviewDecision(command: command, reviewID: review.id, decision: .accept)
                     XCTAssertTrue(applied)
@@ -595,14 +773,51 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         XCTFail("The still-live A host did not issue a retirement witness receipt: \(error)")
                         throw error
                     }
+                    let workflows = try await invoke("agent_manage", ["op": .string("list_workflows")])
+                    let listed = try XCTUnwrap(workflows.objectValue?["workflows"]?.arrayValue)
+                    let builtinIDs = listed.filter { $0.objectValue?["source"] == .string("built_in") }.compactMap { $0.objectValue?["id"]?.stringValue }
+                    XCTAssertEqual(Set(builtinIDs), Set(AgentWorkflow.allCases.filter { $0 != .oracleExport }.map(\.canonicalID)))
+                    let toolSettings = ToolAvailabilityStore.shared
+                    let originalDisabled = toolSettings.disabledTools
+                    let availableIDs = Set(listed.compactMap { $0.objectValue?["id"]?.stringValue })
+                    for (tool, removed): (String, [AgentWorkflow]) in [
+                        ("file_actions", [.deepPlan]), ("apply_edits", [.build, .orchestrate])
+                    ] {
+                        await toolSettings.toggle(tool, enabled: false)
+                        let filtered: Value
+                        do {
+                            filtered = try await invoke("agent_manage", ["op": .string("list_workflows")])
+                        } catch {
+                            await toolSettings.toggle(tool, enabled: !originalDisabled.contains(tool))
+                            throw error
+                        }
+                        await toolSettings.toggle(tool, enabled: !originalDisabled.contains(tool))
+                        let ids = try XCTUnwrap(filtered.objectValue?["workflows"]?.arrayValue).compactMap { $0.objectValue?["id"]?.stringValue }
+                        XCTAssertEqual(Set(ids), availableIDs.subtracting(removed.map(\.canonicalID)), tool)
+                    }
+                    XCTAssertEqual(toolSettings.disabledTools, originalDisabled)
+                    for (name, args): (String, [String: Value]) in [
+                        ("prompt", [:]),
+                        ("workspace_context", [:]),
+                        ("oracle_send", [:]),
+                        ("agent_manage", ["op": .string("cleanup_sessions")]),
+                        ("agent_manage", ["op": .string("list_sessions")]),
+                        ("agent_manage", [:])
+                    ] {
+                        do {
+                            _ = try await invoke(name, args)
+                            XCTFail("Independent route unexpectedly executed \(name)")
+                        } catch MCPError.invalidRequest {}
+                    }
                     let models = try await invoke("agent_manage", ["op": .string("list_agents"), "roles_only": .bool(true)])
                     XCTAssertNotNil(models.objectValue)
 
                     let spawn = try await AgentRunHostAdmission(host: host, invocation: .trustedLocal(toolName: "agent_run", metadata: metadata))
-                    let provisional = try await AgentRunHostChildCreation.publish(from: spawn, name: "Provisional child")
+                    let provisional = try await AgentHostSessionCreation.publish(from: spawn, name: "Provisional child")
                     let childID = provisional.command.identity.sessionID
                     let child = provisional.command.writer.session
                     XCTAssertEqual(child.parentSessionID, fixture.sessionID)
+                    XCTAssertEqual(child.ownedSubagentOf, fixture.sessionID)
                     XCTAssertNotEqual(provisional.host.routeID, host.routeID)
                     XCTAssertThrowsError(try provisional.command.writer.admitCommand().get(), "Publishing a carrier cannot admit provider execution") {
                         XCTAssertEqual($0 as? AgentSessionRuntimeStore.CommandRejection, .restorationUnavailable)
@@ -638,10 +853,11 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let recoveredWorkspace = try await spawn.canonicalWorkspace()
                     XCTAssertEqual(recoveredWorkspace.composeTabs, [visible, unparented, emptyTab])
                     XCTAssertEqual(recoveredWorkspace.lastSearchQuery, "flushed while leaving A")
-                    let emptyAdmission = try await AgentRunHostChildCreation.publish(
+                    let emptyAdmission = try await AgentHostSessionCreation.publish(
                         from: spawn, name: "Do not rename the existing tab", bindingEmptyTabID: emptyTab.id
                     )
                     do {
+                        XCTAssertNil(emptyAdmission.command.writer.session.ownedSubagentOf)
                         let bound = try await spawn.canonicalWorkspace()
                         XCTAssertEqual(bound.composeTabs.map(\.id), [visible.id, unparented.id, emptyTab.id])
                         let carrier = try XCTUnwrap(bound.composeTabs.last)
@@ -679,6 +895,48 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertEqual(unbound, preserved)
                     XCTAssertEqual(cleared.activeComposeTabID, recoveredWorkspace.activeComposeTabID)
                     let modelID = AgentModelSelectionID(agentRaw: "openCode", modelRaw: "model-a").rawValue
+                    let beforeWorkflowRefusal = try await spawn.canonicalSnapshot()
+                    let providerChecksBeforeRefusal = provider.supportCallCount
+                    var routingDecisions = 0
+                    AgentRunHostAdmission.test_didRequestStartRouting = { routingDecisions += 1 }
+                    defer { AgentRunHostAdmission.test_didRequestStartRouting = nil }
+                    for targetTab in [nil, unparented.id] {
+                        var args: [String: Value] = [
+                            "op": .string("start"), "message": .string("Refactor"),
+                            "workflow_id": .string(AgentWorkflow.refactor.canonicalID), "model_id": .string("pair"),
+                            "worktree_create": .bool(true)
+                        ]
+                        if let targetTab { args["_tabID"] = .string(targetTab.uuidString) }
+                        do {
+                            _ = try await invoke("agent_run", args)
+                            XCTFail("Child workflow must refuse before publication or worktree preparation")
+                        } catch let MCPError.invalidRequest(message) {
+                            XCTAssertTrue(message?.contains("agent_run") == true)
+                        }
+                    }
+                    do {
+                        _ = try await invoke("agent_run", [
+                            "op": .string("start"),
+                            "message": .string("Review the edit"),
+                            "workflow_id": .string(AgentWorkflow.oracleExport.canonicalID),
+                            "model_id": .string(modelID)
+                        ])
+                        XCTFail("The child start must reject the unavailable workflow")
+                    } catch let MCPError.invalidRequest(message) {
+                        XCTAssertTrue(message?.contains("prompt") == true)
+                    }
+                    XCTAssertEqual(routingDecisions, 0)
+                    XCTAssertEqual(provider.supportCallCount, providerChecksBeforeRefusal)
+                    let worktreesAfterRefusal = try await invoke("manage_worktree", ["op": .string("list")])
+                    XCTAssertEqual(worktreesAfterRefusal.objectValue?["total_count"], worktrees.objectValue?["total_count"])
+                    try await AsyncTestWait.waitUntil("refused bound start retires its temporary saved-session host") {
+                        if case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: unparentedID) { return true }
+                        return false
+                    }
+                    let afterRefusedStart = try await spawn.canonicalSnapshot()
+                    XCTAssertEqual(afterRefusedStart.revisions.workingRevision, beforeWorkflowRefusal.revisions.workingRevision)
+                    let afterWorkflowRefusal = try await spawn.canonicalWorkspace()
+                    XCTAssertEqual(afterWorkflowRefusal.composeTabs, cleared.composeTabs)
                     do {
                         _ = try await invoke(MCPWindowToolName.agentRun, [
                             "op": .string("start"), "_tabID": .string(unparented.id.uuidString),
@@ -697,10 +955,56 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     } catch {
                         XCTAssertEqual(error.localizedDescription, AgentSessionTargetOperationGuard.denialError(sessionID: unparentedID).localizedDescription)
                     }
-                    let childOutcome = try await invoke(MCPWindowToolName.agentRun, [
-                        "op": .string("start"), "message": .string(childMessage), "model_id": .string(modelID),
-                        "session_name": .string("Accepted child"), "timeout": .int(10), "detach": .bool(true)
+                    let global = GlobalSettingsStore.shared
+                    let savedProfile = global.globalAgentModelsProfile()
+                    var profile = savedProfile
+                    var roles = profile.mcpAgentRoleOverrides ?? [:]
+                    roles["explore"] = modelID
+                    roles["pair"] = modelID
+                    profile.mcpAgentRoleOverrides = roles
+                    global.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .userInitiated)
+                    defer { global.setGlobalAgentModelsProfile(savedProfile, contextBuilderWriteIntent: .userInitiated) }
+                    XCTAssertNil(writer.session.parentSessionID)
+                    let exploration = try await invoke("agent_run", [
+                        "op": .string("start"), "model_id": .string("explore"), "message": .string(exploreMessage), "detach": .bool(true)
                     ])
+                    let exploreReference = try XCTUnwrap(exploration.objectValue?["session_id"])
+                    let exploreID = try XCTUnwrap(UUID(uuidString: exploreReference.stringValue ?? ""))
+                    guard case let .unique(explorer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: exploreID),
+                          let exploreHost = explorer.scope.executableHost else { throw MCPFileToolAuthorityFailure.unavailable }
+                    acceptedChild = exploreHost
+                    _ = try await connectChild(exploreHost, writer: explorer)
+                    let explored = try await invoke("agent_run", ["op": .string("wait"), "session_id": exploreReference, "timeout": .int(20)])
+                    XCTAssertEqual(explored.objectValue?["session_id"], exploreReference)
+                    XCTAssertTrue(provider.promptedMessages.contains { $0.userMessage.contains(exploreMessage) })
+                    let targets = try await spawn.captureReadTargets([exploreID], operation: .runWait)
+                    let cursor = try XCTUnwrap(spawn.readAccess(for: targets, operation: .runWait).waitCursor(exploreID))
+                    await AgentRunSessionStore.shared.test_expire(cursor: cursor)
+                    try await AsyncTestWait.waitUntil("the finished explore child releases its host") { exploreHost.scope.hasReleasedWriterClaims }
+                    acceptedChild = nil
+                    var childStartArgs: [String: Value] = [
+                        "op": .string("start"), "message": .string(childMessage + ". Read the review at " + reviewExport + " and edit the witness."),
+                        "workflow_id": .string(AgentWorkflow.build.canonicalID), "session_name": .string("Accepted child"), "timeout": .int(10), "detach": .bool(true)
+                    ]
+                    let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
+                    let beforeChild = try XCTUnwrap(snapshot)
+                    let savedWorkspace = try Data(contentsOf: beforeChild.document.fileURL)
+                    let peerSelection = StoredSelection(selectedPaths: [file.path])
+                    if let manuallyAddedWorktree {
+                        childStartArgs["model_id"] = .string(modelID)
+                        childStartArgs["worktree"] = .string(manuallyAddedWorktree.path)
+                        childStartArgs["worktree_repo_root"] = .string(root.path)
+                        var working = try JSONDecoder().decode(WorkspaceModel.self, from: beforeChild.document.documentBytes)
+                        let peerIndex = try XCTUnwrap(working.composeTabs.firstIndex { $0.id == unparented.id })
+                        working.composeTabs[peerIndex].selection = peerSelection
+                        let pending = try await authority.replaceWorkingFailClosed(
+                            working, fileURL: beforeChild.document.fileURL, expectedWorkspaceRevision: beforeChild.revisions.workingRevision
+                        )
+                        XCTAssertEqual(pending.disposition, .applied)
+                        XCTAssertNotNil(pending.after?.dirtyRevision)
+                        XCTAssertEqual(try Data(contentsOf: beforeChild.document.fileURL), savedWorkspace)
+                    }
+                    let childOutcome = try await invoke(MCPWindowToolName.agentRun, childStartArgs)
                     let launchedRawID = try XCTUnwrap(childOutcome.objectValue?["session_id"]?.stringValue)
                     let launchedID = try XCTUnwrap(UUID(uuidString: launchedRawID))
                     guard case let .unique(launchedWriter) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: launchedID),
@@ -709,46 +1013,37 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     acceptedChild = launchedHost
                     XCTAssertEqual(childOutcome.objectValue?["status"], .string("running"))
                     XCTAssertEqual(launchedWriter.session.parentSessionID, fixture.sessionID)
-                    XCTAssertTrue(spawn.sourceIsCurrent, "Starting the child does not rebind its caller")
-                    /// The scripted ACP provider does not connect its own MCP client. Complete
-                    /// the child's handshake independently, with its issued policy and route.
-                    @MainActor func connectChild() async throws -> (MCPRunRoutingCleanupReceipt, UUID) {
-                        let session = launchedWriter.session
-                        let childReceipt = try await originatingPolicyReceipt(for: session)
-                        let childRoute = launchedHost.route
-                        if let current = childRoute.runRouteBindings.connectionID(forRunID: childReceipt.runID) {
-                            // A reused provider renews the existing route from its own startup
-                            // task. Do not issue a synthetic successor mapping on its behalf.
-                            try await AsyncTestWait.waitUntil("the retained ACP route admits its next exact attempt") {
-                                childRoute.canonicalHostInvocation(
-                                    .init(connectionID: current, clientName: nil, windowID: launchedHost.routeID)
-                                )?.command.identity == launchedWriter.identity
-                            }
-                            if let generation = childReceipt.routingWaitGeneration {
-                                await MCPRoutingWaiter.notifyRouted(runID: childReceipt.runID, generation: generation)
-                            }
-                            return (childReceipt, current)
-                        }
-                        let childConnectionID = UUID()
-                        let childInstallation = await childRoute.installPendingPolicy(
-                            childReceipt, connectionID: childConnectionID, clientName: nil, tabID: session.tabID
-                        )
-                        let childToken = try XCTUnwrap(childInstallation?.token)
-                        let childBindingIsCurrent = await childRoute.canCommitPendingPolicy(childReceipt, token: childToken)
-                        XCTAssertTrue(childBindingIsCurrent)
-                        await ServerNetworkManager.shared.debugSeedConnectionRunRouting(
-                            connectionID: childConnectionID, runID: childReceipt.runID, purpose: .agentModeRun,
-                            windowID: launchedHost.routeID, registration: childReceipt
-                        )
-                        let childGeneration = try XCTUnwrap(childReceipt.routingWaitGeneration)
-                        await MCPRoutingWaiter.notifyRouted(runID: childReceipt.runID, generation: childGeneration)
-                        return (childReceipt, childConnectionID)
+                    if let manuallyAddedWorktree {
+                        XCTAssertEqual(launchedWriter.session.worktreeBindings.count, 1)
+                        let binding = try XCTUnwrap(launchedWriter.session.worktreeBindings.first)
+                        let checkout = URL(fileURLWithPath: binding.worktreeRootPath).resolvingSymlinksInPath().standardizedFileURL
+                        XCTAssertEqual(checkout.path, manuallyAddedWorktree.path)
+                        let afterChildRead = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
+                        let afterChild = try XCTUnwrap(afterChildRead)
+                        let working = try JSONDecoder().decode(WorkspaceModel.self, from: afterChild.document.documentBytes)
+                        XCTAssertEqual(afterChild.revisions.savedRevision, beforeChild.revisions.savedRevision)
+                        XCTAssertNotNil(afterChild.revisions.dirtyRevision)
+                        XCTAssertEqual(try Data(contentsOf: afterChild.document.fileURL), savedWorkspace)
+                        XCTAssertEqual(working.composeTabs.first(where: { $0.id == unparented.id })?.selection, peerSelection)
+                        XCTAssertEqual(working.composeTabs.first(where: { $0.id == launchedWriter.session.tabID })?.activeAgentSessionID, launchedID)
+                    } else {
+                        XCTAssertEqual(launchedWriter.session.mcpControlContext?.taskLabelKind, .pair)
                     }
-                    let (childReceipt, childConnectionID) = try await connectChild()
-                    try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID)
+                    XCTAssertTrue(spawn.sourceIsCurrent, "Starting the child does not rebind its caller")
+                    // The scripted ACP provider does not connect its own MCP client. Complete
+                    // the child's handshake independently, with its issued policy and route.
+                    let (childReceipt, childConnectionID) = try await connectChild(launchedHost, writer: launchedWriter)
+                    try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID, registration: childReceipt)
                     let originalChildConnection = try launchedHost.route.fileReadConnection(
                         metadata: .init(connectionID: childConnectionID, clientName: nil, windowID: launchedHost.routeID)
                     )
+                    let childPromptContext = await ServerNetworkManager.shared.workflowPromptContext(for: childConnectionID)
+                    let childPrompt = try XCTUnwrap(childPromptContext)
+                    XCTAssertTrue(childPrompt.sessionPolicy.isParented)
+                    if manuallyAddedWorktree != nil { XCTAssertEqual(childPrompt.sessionPolicy.role, .direct) }
+                    XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == "rp-build" })
+                    XCTAssertFalse(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == "rp-refactor" })
+                    XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: "rp-refactor", arguments: nil, agent: childPrompt))
                     let reference = Value.string(launchedID.uuidString)
                     let polled = try await invoke(MCPWindowToolName.agentRun, ["op": .string("poll"), "session_id": reference])
                     XCTAssertEqual(polled.objectValue?["session_id"], reference)
@@ -803,6 +1098,77 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertEqual(wake.snapshot.sessionID, launchedID)
                     XCTAssertEqual(wake.steeringOriginRunID, receipt.runID)
                     let childMetadata = MCPRequestMetadata(connectionID: childConnectionID, clientName: nil, windowID: launchedHost.routeID)
+                    settings.isClaudeCodeConnected = true
+                    settings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+                    launchedHost.discoveryProviderForTesting = { authority, registration, _ in
+                        RoutedDiscoveryProvider(registration: registration, name: authority.agentKind.mcpClientNameHint!) { child in
+                            let prompt = try await child.client.callTool(name: "prompt", arguments: ["op": .string("set"), "text": .string("Child prompt")])
+                            XCTAssertNotEqual(prompt.isError, true)
+                            let selection = try await child.client.callTool(name: "manage_selection", arguments: ["op": .string("set"), "paths": .array([.string(file.path)])])
+                            XCTAssertNotEqual(selection.isError, true)
+                        }
+                    }
+                    let childContext = try await invoke("context_builder", [:], asChild: (childMetadata, childReceipt.runID))
+                    XCTAssertEqual(childContext.objectValue?["prompt"], .string("Child prompt"))
+                    let childSnapshot = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
+                    let childDocument = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(childSnapshot).document.documentBytes)
+                    let committedChild = try XCTUnwrap(childDocument.composeTabs.first { $0.id == launchedWriter.session.tabID })
+                    XCTAssertEqual(committedChild.promptText, "Child prompt")
+                    XCTAssertEqual(committedChild.selection.selectedPaths, [file.path])
+                    launchedHost.discoveryProviderForTesting = nil
+                    let childPlan = root.appendingPathComponent("plans/child.md")
+                    if scenario == .restoration {
+                        let assignment = try await invoke("read_file", ["path": .string(reviewExport)], asChild: (childMetadata, childReceipt.runID))
+                        XCTAssertTrue(assignment.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
+                        let childInteractions = try XCTUnwrap(launchedHost.scope.installedInteractions)
+                        await childInteractions.approvalStore.setAutoEditEnabled(true, for: .init(windowID: launchedHost.routeID, tabID: launchedWriter.session.tabID), updateGlobalDefault: false)
+                        _ = try await invoke("apply_edits", [
+                            "path": .string(file.path), "search": .string("{ 43 }"), "replace": .string("{ 44 }")
+                        ], asChild: (childMetadata, childReceipt.runID))
+                        let childWrite = try await invoke("file_actions", ["action": .string("create"), "path": .string(childPlan.path), "content": .string("child")], asChild: (childMetadata, childReceipt.runID))
+                        XCTAssertEqual(childWrite.objectValue?["mutation_state"], .string("applied"))
+                        let childSelection = try await invoke("manage_selection", ["op": .string("get"), "path_display": .string("full")], asChild: (childMetadata, childReceipt.runID))
+                        let parentSelection = try await invoke("manage_selection", ["op": .string("get"), "path_display": .string("full")])
+                        XCTAssertTrue(try XCTUnwrap(childSelection.objectValue?["files"]?.arrayValue).contains { $0.objectValue?["path"] == .string(childPlan.path) })
+                        XCTAssertFalse(try XCTUnwrap(parentSelection.objectValue?["files"]?.arrayValue).contains { $0.objectValue?["path"] == .string(childPlan.path) })
+                    }
+                    _ = try await invoke("manage_selection", ["op": .string("clear")], asChild: (childMetadata, childReceipt.runID))
+                    let callsBeforeRefusal = await oracleTransport.count
+                    do {
+                        _ = try await invoke("ask_oracle", ["message": .string("Read sibling"), "chat_id": firstID], asChild: (childMetadata, childReceipt.runID))
+                        XCTFail("A child must not continue its parent's Oracle conversation")
+                    } catch {}
+                    let afterRefusal = await oracleTransport.count
+                    XCTAssertEqual(afterRefusal, callsBeforeRefusal)
+                    let childReview = try await invoke("ask_oracle", ["message": .string("Review the captured parent selection"), "mode": .string("review"), "model": .string(oracleModel), "additional_oracles": .array([])], asChild: (childMetadata, childReceipt.runID))
+                    XCTAssertEqual(childReview.objectValue?["context_id"], .string(launchedWriter.session.tabID.uuidString))
+                    XCTAssertEqual(childReview.objectValue?["agent_session_id"], .string(launchedID.uuidString))
+                    let captured = await oracleTransport.reviewBlocks.joined()
+                    XCTAssertTrue(captured.contains("savedHostNeedle"), "The provider received the frozen parent selection even after the child cleared its own selection")
+                    try launchedHost.scope.mcp.stageAgentRunOracleReviewSource(
+                        .unavailable(.init(
+                            delegationID: UUID(),
+                            sourceTabID: stash.tab.id,
+                            workspaceID: workspace.id,
+                            sourceAgentSessionID: fixture.sessionID,
+                            sourceAgentRunID: receipt.runID,
+                            reason: .sourceCaptureFailed("controlled parent capture")
+                        )),
+                        session: launchedWriter.session,
+                        sessionID: launchedID,
+                        workspaceID: workspace.id,
+                        expectedParentSessionID: fixture.sessionID
+                    )
+                    _ = launchedHost.scope.mcp.mcpBindPendingAgentRunOracleReviewContext(tabID: launchedWriter.session.tabID, runID: childReceipt.runID)
+                    let countBeforeFailure = await oracleTransport.count
+                    do {
+                        _ = try await invoke("ask_oracle", ["mode": .string("review"), "message": .string("Missing parent review")], asChild: (childMetadata, childReceipt.runID))
+                        XCTFail("Failed parent source capture must refuse")
+                    } catch {
+                        XCTAssertTrue(error.localizedDescription.contains("controlled parent capture"), error.localizedDescription)
+                    }
+                    let countAfterFailure = await oracleTransport.count
+                    XCTAssertEqual(countBeforeFailure, countAfterFailure)
                     let childQuestion = Task { @MainActor in
                         try await invoke(
                             "ask_user",
@@ -841,6 +1207,67 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let childAnswer = try await childQuestion.value
                     XCTAssertTrue(String(describing: childAnswer).contains("Continue child"), "\(childAnswer)")
                     XCTAssertNil(childRuntime.mcpPendingInteraction(for: childSession))
+                    @MainActor func assertUnavailable(_ op: String, interactionID: UUID? = nil) async {
+                        for (key, selector, missingTool) in [
+                            ("workflow_name", AgentWorkflow.refactor.displayName, "agent_run"),
+                            ("workflow_id", AgentWorkflow.refactor.canonicalID, "agent_run"),
+                            ("workflow_name", AgentWorkflow.oracleExport.displayName, "prompt"),
+                            ("workflow_id", AgentWorkflow.oracleExport.canonicalID, "prompt")
+                        ] {
+                            let rows = childSession.items.map(\.id)
+                            let audit = childSession.automationTurnAudit
+                            let prompts = provider.promptedMessages.count
+                            var args: [String: Value] = ["op": .string(op), "session_id": reference, key: .string(selector)]
+                            if let interactionID {
+                                args["interaction_id"] = .string(interactionID.uuidString)
+                                args["response"] = .string("Unavailable response")
+                            } else {
+                                args["message"] = .string("Unavailable steer")
+                            }
+                            do {
+                                _ = try await invoke(MCPWindowToolName.agentRun, args)
+                                XCTFail("Accepted unavailable workflow on \(op)")
+                            } catch let MCPError.invalidRequest(detail) {
+                                XCTAssertTrue(detail?.contains(missingTool) == true, "\(String(describing: detail))")
+                            } catch { XCTFail("Unexpected refusal: \(error)") }
+                            XCTAssertEqual(childSession.items.map(\.id), rows)
+                            XCTAssertEqual(childSession.automationTurnAudit, audit)
+                            XCTAssertEqual(provider.promptedMessages.count, prompts)
+                        }
+                    }
+                    try await childGate.waitUntilEntered()
+                    await assertUnavailable("steer")
+                    do {
+                        let priorState = childSession.runState
+                        childSession.runState = .waitingForUser
+                        let links = try XCTUnwrap(launchedWriter.scope.linkExecution)
+                        let pendingInstruction = Task { @MainActor in
+                            try await withCheckedThrowingContinuation { continuation in
+                                installInstructionWaitForTest(session: childSession, runtime: links, continuation: continuation)
+                            }
+                        }
+                        defer {
+                            childSession.instructionContinuation?.resume(throwing: CancellationError())
+                            childSession.instructionWait = nil
+                        }
+                        try await AsyncTestWait.waitUntil("child instruction wait") { @MainActor in childSession.instructionContinuation != nil }
+                        let waitID = try XCTUnwrap(childRuntime.mcpPendingInteraction(for: childSession)?.id)
+                        await assertUnavailable("respond", interactionID: waitID)
+                        XCTAssertEqual(childSession.instructionWaitID, waitID)
+                        let workflows = AgentWorkflowStore.shared
+                        let custom = try workflows.createWorkflow(name: "Control \(UUID())")
+                        defer { try? workflows.deleteWorkflow(custom) }
+                        _ = try await invoke(MCPWindowToolName.agentRun, [
+                            "op": .string("respond"),
+                            "session_id": reference,
+                            "interaction_id": .string(waitID.uuidString),
+                            "workflow_id": .string(custom.id),
+                            "response": .string("Custom instruction")
+                        ])
+                        let accepted = try await pendingInstruction.value
+                        XCTAssertTrue(accepted.text?.contains(custom.displayName) == true)
+                        childSession.runState = priorState
+                    }
                     let terminalWait = Task { @MainActor in
                         try await invoke(MCPWindowToolName.agentRun, ["op": .string("wait"), "session_id": reference, "timeout": .int(10)])
                     }
@@ -851,15 +1278,22 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     childGate.release()
                     let terminal = try await terminalWait.value
                     XCTAssertEqual(terminal.objectValue?["status"], .string("completed"), "\(terminal)")
+                    if scenario == .restoration {
+                        let completedArtifact = try await invoke("read_file", ["path": .string(childPlan.path)])
+                        XCTAssertEqual(completedArtifact.objectValue?["content"], .string("child"))
+                        let verifiedEdit = try await invoke("read_file", ["path": .string(file.path)])
+                        XCTAssertTrue(verifiedEdit.objectValue?["content"]?.stringValue?.contains("{ 44 }") == true)
+                    }
                     await childSession.agentTask?.value
                     XCTAssertTrue(writer.session.runState.isActive)
                     XCTAssertTrue(launchedWriter.isCurrent, "Provider exit alone must not release an admitted control owner")
 
+                    await assertUnavailable("steer")
                     let steered = try await invoke(MCPWindowToolName.agentRun, [
                         "op": .string("steer"), "session_id": reference, "message": .string(followUp), "wait": .bool(false)
                     ])
                     XCTAssertEqual(steered.objectValue?["session_id"], reference)
-                    let (resumedProcess, resumedConnectionID) = try await connectChild()
+                    let (resumedProcess, resumedConnectionID) = try await connectChild(launchedHost, writer: launchedWriter)
                     XCTAssertEqual(resumedProcess.runID, childReceipt.runID)
                     XCTAssertEqual(resumedConnectionID, childConnectionID)
                     XCTAssertFalse(launchedHost.route.fileReadConnectionIsCurrent(originalChildConnection))
@@ -927,16 +1361,39 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     try await assertReadOnlySubscriptionRefusesCanonicalInput(childSession) { arguments in
                         try await invoke(MCPWindowToolName.agentRun, arguments)
                     }
-                    let restarted = try await invoke(MCPWindowToolName.agentRun, [
+                    var restartArgs: [String: Value] = [
                         "op": .string("start"), "_tabID": .string(childSession.tabID.uuidString), "message": .string(cancelledMessage),
                         "model_id": .string(modelID), "timeout": .int(10), "detach": .bool(true)
-                    ])
+                    ]
+                    let originalBindings = childSession.worktreeBindings
+                    if manuallyAddedWorktree != nil {
+                        restartArgs["inherit_worktree"] = .bool(true)
+                        do {
+                            _ = try await invoke(MCPWindowToolName.agentRun, restartArgs)
+                            XCTFail("An explicit inheritance request must refuse conflicting bindings")
+                        } catch let MCPError.invalidParams(detail) {
+                            XCTAssertTrue(detail?.contains("child worktree bindings conflict") == true, detail ?? "Missing worktree refusal")
+                        }
+                        restartArgs.removeValue(forKey: "inherit_worktree")
+                    }
+                    let restarted = try await invoke(MCPWindowToolName.agentRun, restartArgs)
                     XCTAssertEqual(restarted.objectValue?["session_id"], reference, "An explicit bound tab must retain its exact existing session")
-                    _ = try await connectChild()
+                    XCTAssertEqual(childSession.worktreeBindings, originalBindings)
+                    let (stopReceipt, stopConnection) = try await connectChild(launchedHost, writer: launchedWriter)
                     try await cancelledGate.waitUntilEntered()
                     XCTAssertNotEqual(childSession.mcpControlContext?.registration, previousCursor.registration)
                     await AgentRunSessionStore.shared.test_expire(cursor: previousCursor)
                     XCTAssertTrue(launchedWriter.isCurrent, "An old control registration cannot retire its successor")
+                    let parkedDiscovery = ParkedHostDiscovery()
+                    launchedHost.discoveryProviderForTesting = { _, _, _ in parkedDiscovery }
+                    let stopMetadata = MCPRequestMetadata(connectionID: stopConnection, clientName: nil, windowID: launchedHost.routeID)
+                    settings.isClaudeCodeConnected = true
+                    settings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+                    let childDiscovery = Task { @MainActor in
+                        try await invoke("context_builder", ["instructions": .string("Wait for Stop")], asChild: (stopMetadata, stopReceipt.runID))
+                    }
+                    defer { childDiscovery.cancel() }
+                    try await AsyncTestWait.waitUntil("child-owned discovery reached its provider before Stop", timeout: 20) { parkedDiscovery.started }
                     let childStop = childSession.stopState.cancellationGeneration
                     let parentStop = writer.session.stopState.cancellationGeneration
                     let stopping = Task { @MainActor in
@@ -948,6 +1405,12 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     }
                     let cancelled = try await stopping.value
                     cancelledGate.release()
+                    do { _ = try await childDiscovery.value
+                        XCTFail("Stop accepted a late Context Builder result")
+                    } catch {}
+                    XCTAssertTrue(parkedDiscovery.disposed)
+                    XCTAssertTrue(launchedHost.route.contextBuilderRuns.isEmpty)
+                    launchedHost.discoveryProviderForTesting = nil
                     XCTAssertEqual(cancelled.objectValue?["status"], .string("cancelled"), "\(cancelled)")
                     XCTAssertEqual(writer.session.stopState.cancellationGeneration, parentStop)
                     XCTAssertTrue(writer.session.runState.isActive)
@@ -956,16 +1419,21 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let finalRead = spawn.readAccess(for: finalTargets, operation: .runWait)
                     let finalCursor = try XCTUnwrap(finalRead.waitCursor(launchedID))
                     await AgentRunSessionStore.shared.test_expire(cursor: finalCursor)
-                    try await AsyncTestWait.waitUntil("the exact expired child control permits natural host settlement") {
+                    try await AsyncTestWait.waitUntil("the exact expired child control permits natural host settlement", timeout: 15) {
                         launchedHost.scope.hasReleasedWriterClaims && launchedHost.route.isClosing
                     }
 
                     promptGate.release()
                     await writer.session.agentTask?.value
                     XCTAssertTrue(provider.promptedMessages.contains { $0.userMessage.contains(message) })
-                    XCTAssertTrue(provider.promptedMessages.contains { $0.userMessage.contains(childMessage) })
+                    let wrapped = try XCTUnwrap(provider.promptedMessages.first { $0.userMessage.contains(childMessage) })
+                    XCTAssertTrue(wrapped.userMessage.contains("Build"))
+                    XCTAssertTrue(wrapped.userMessage.contains(reviewExport))
+                    XCTAssertFalse(wrapped.userMessage.contains("cleanup_sessions"))
+                    XCTAssertFalse(wrapped.userMessage.contains("agent_manage list_sessions"))
                     let durableChild = try await fixture.service.loadAgentSession(id: launchedID, for: workspace)
                     XCTAssertEqual(durableChild?.parentSessionID, fixture.sessionID)
+                    XCTAssertEqual(durableChild?.ownedSubagentOf, fixture.sessionID)
                     let childRows = try XCTUnwrap(durableChild).workingSourceItems()
                     XCTAssertTrue(childRows.contains { $0.kind == .assistant && $0.text.contains(assistantText) }, "Missing durable child reply: \(childRows.map(\.text))")
                     XCTAssertTrue(childRows.contains { $0.kind == .user && $0.text.contains(followUp) })
@@ -986,16 +1454,20 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let current = await runtime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)
                     let document = try XCTUnwrap(current?.document.documentBytes)
                     let unchanged = try JSONDecoder().decode(WorkspaceModel.self, from: document)
-                    XCTAssertEqual(unchanged.composeTabs.count, 4)
+                    XCTAssertEqual(unchanged.composeTabs.count, 5)
+                    XCTAssertTrue(unchanged.composeTabs.contains { $0.activeAgentSessionID == exploreID })
                     XCTAssertEqual(unchanged.composeTabs.first, visible)
                     XCTAssertEqual(unchanged.composeTabs.last?.activeAgentSessionID, launchedID)
                     XCTAssertEqual(unchanged.activeComposeTabID, departingWorkspace.activeComposeTabID)
                     XCTAssertEqual(unchanged.stashedTabs, [stash])
                     XCTAssertEqual(unchanged.lastSearchQuery, "flushed while leaving A")
+                    XCTAssertEqual(ContextBuilderAgentViewModel.constructionCountForTesting, builderCount)
+                    XCTAssertEqual(OracleViewModel.constructionCountForTesting, oracleCount)
                     XCTAssertEqual(WindowState.windowCounter, count)
                     XCTAssertEqual(PromptViewModel.constructionCountForTesting, promptCount)
                     XCTAssertEqual(WorkspaceManagerViewModel.constructionCountForTesting, workspaceCount)
                 } catch {
+                    await closeParent()
                     releaseGates()
                     if let acceptedChild, !acceptedChild.scope.hasReleasedWriterClaims {
                         let childDrain = acceptedChild.beginFinalShutdown()
@@ -1007,9 +1479,10 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
                     throw error
                 }
+                await closeParent()
                 holdingPreparation = false
                 windows.endPreparedOversightPreparation(fixture.sessionID)
-                try await AsyncTestWait.waitUntil("ordinary saved-host completion retires its owner") {
+                try await AsyncTestWait.waitUntil("ordinary saved-host completion retires its owner", timeout: 15) {
                     writer.scope.hasReleasedWriterClaims && host.route.isClosing && writer.scope.retainedDrain == nil
                 }
                 let staleReceipt = try XCTUnwrap(originalFileReceipt)
@@ -1066,6 +1539,194 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         XCTAssertEqual(session.autoEditEnabled, autoEdit)
         XCTAssertEqual(session.items.count, rowCount)
         XCTAssertFalse(session.mcpFollowUpRunPending)
+    }
+
+    private func verifyPlanScaffold(root: URL, invoke: (String, [String: Value]) async throws -> Value) async throws {
+        let draft = root.appendingPathComponent("plans/draft.md")
+        let plan = root.appendingPathComponent("plans/plan.md")
+        let creation: [String: Value] = [
+            "action": .string("create"),
+            "path": .string(draft.path),
+            "content": .string("Draft"),
+            "operation_id": .string("scaffold")
+        ]
+        let receipt = try await invoke("file_actions", creation)
+        XCTAssertEqual(receipt.objectValue?["status"], .string("ok"))
+        XCTAssertEqual(receipt.objectValue?["action"], .string("create"))
+        XCTAssertEqual(receipt.objectValue?["path"], .string(draft.path))
+        XCTAssertEqual(receipt.objectValue?["operation_id"], .string("scaffold"))
+        XCTAssertEqual(receipt.objectValue?["mutation_state"], .string("applied"))
+        XCTAssertEqual(receipt.objectValue?["freshness"], .string("fresh"))
+        XCTAssertNil(receipt.objectValue?["warning"])
+        func selected() async throws -> Set<String> {
+            let result = try await invoke("manage_selection", ["op": .string("get"), "path_display": .string("full")])
+            return try Set(XCTUnwrap(result.objectValue?["files"]?.arrayValue).compactMap { $0.objectValue?["path"]?.stringValue })
+        }
+        let initial = try await selected()
+        XCTAssertTrue(initial.contains(draft.path))
+        do {
+            _ = try await invoke("file_actions", creation.merging(["if_exists": .string("error"), "content": .string("Collision")]) { _, new in new })
+            XCTFail("Create replaced an existing draft")
+        } catch { XCTAssertEqual(try String(contentsOf: draft, encoding: .utf8), "Draft") }
+        _ = try await invoke("file_actions", creation.merging(["if_exists": .string("overwrite"), "content": .string("Revised")]) { _, new in new })
+        do {
+            _ = try await invoke("file_actions", ["action": .string("move"), "path": .string(draft.path), "new_path": .string(root.appendingPathComponent("Witness.swift").path)])
+            XCTFail("Move replaced an existing destination")
+        } catch { XCTAssertEqual(try String(contentsOf: draft, encoding: .utf8), "Revised") }
+        let moved = try await invoke("file_actions", ["action": .string("move"), "path": .string(draft.path), "new_path": .string(plan.path)])
+        XCTAssertEqual(moved.objectValue?["new_path"], .string(plan.path))
+        XCTAssertEqual(try String(contentsOf: plan, encoding: .utf8), "Revised")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draft.path))
+        let transferred = try await selected()
+        XCTAssertEqual(transferred, initial.subtracting([draft.path]).union([plan.path]))
+        do {
+            _ = try await invoke("file_actions", ["action": .string("delete"), "path": .string("plans/plan.md")])
+            XCTFail("Delete accepted a relative path")
+        } catch { XCTAssertTrue(FileManager.default.fileExists(atPath: plan.path)) }
+    }
+
+    private func verifySavedOracleCalls(
+        workspace: WorkspaceModel,
+        workspaceStorageDirectory: URL,
+        session: AgentTabSession,
+        interactions: AgentSessionInteractionRuntime,
+        sessionID: UUID,
+        runID: UUID,
+        oracleTransport: ControlledHostOracleTransport,
+        invoke: @escaping @MainActor (String, [String: Value]) async throws -> Value
+    ) async throws -> Value {
+        let oracleModel = AIModel.gpt54Mini.rawValue
+        let preferences = GlobalSettingsStore.shared
+        let witness = try URL(fileURLWithPath: XCTUnwrap(workspace.repoPaths.first)).appendingPathComponent("Witness.swift")
+        let first = try await invoke("ask_oracle", [
+            "message": .string("First Oracle question"),
+            "model": .string(oracleModel),
+            "additional_oracles": .array([]),
+            "attachments": .array([.object(["path": .string(witness.path)])])
+        ])
+        let firstAttachments = await oracleTransport.lastAttachmentNames
+        XCTAssertEqual(firstAttachments, ["Witness.swift"])
+        let firstID = try XCTUnwrap(first.objectValue?["chat_id"])
+        XCTAssertEqual(first.objectValue?["agent_run_id"], .string(runID.uuidString))
+        let follow = try await invoke("ask_oracle", ["chat_id": firstID, "message": .string("Follow up"), "mode": .string("plan"), "export_response": .bool(true)])
+        XCTAssertEqual(follow.objectValue?["chat_id"], firstID)
+        let followAttachments = await oracleTransport.lastAttachmentNames
+        XCTAssertTrue(followAttachments.isEmpty, "Attachments are scoped to the invoking turn")
+        XCTAssertNotNil(follow.objectValue?["oracle_export_instruction"]?.stringValue)
+        let path = try XCTUnwrap(follow.objectValue?["oracle_export_path"])
+        let exported = try await invoke("read_file", ["path": path])
+        XCTAssertTrue(exported.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
+        let log = try await invoke("oracle_chat_log", ["include_user": .bool(true), "limit": .int(100)])
+        XCTAssertEqual(log.objectValue?["messages"]?.arrayValue?.count, 4)
+        let latest = try await invoke("oracle_chat_log", ["chat_id": firstID, "limit": .int(0)])
+        XCTAssertEqual(latest.objectValue?["messages"]?.arrayValue?.count, 1)
+        XCTAssertTrue(latest.objectValue?["messages"]?.arrayValue?.last?.objectValue?["text"]?.stringValue?.hasSuffix("… [truncated]") == true)
+        do {
+            _ = try await invoke("oracle_chat_log", ["chat_id": .int(42)])
+            XCTFail("An explicit non-string chat ID must not read the latest chat")
+        } catch MCPError.invalidParams {}
+
+        let priorAdditional = preferences.additionalOracleModelRaws()
+        try preferences.setAdditionalOracleModelRaws([AIModel.gpt54.rawValue], commit: false)
+        defer { try? preferences.setAdditionalOracleModelRaws(priorAdditional, commit: false) }
+        let data = ChatDataService(workspaceStorageDirectory: workspaceStorageDirectory)
+        for (message, reason) in [("Explicit incomplete", "fixture length limit"), ("Markerless exhaustion", "before reporting completion"), ("Completed title only", "without a response")] {
+            var args: [String: Value] = ["message": .string(message), "model": .string(oracleModel), "additional_oracles": .array([]), "export_response": .bool(true)]
+            let before = try await data.chatSessionFiles(for: workspace)
+            do {
+                _ = try await invoke("ask_oracle", args)
+                XCTFail("Unexpected single answer for \(message)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(reason), error.localizedDescription)
+            }
+            let after = try await data.chatSessionFiles(for: workspace)
+            XCTAssertEqual(Set(before), Set(after))
+            args["additional_oracles"] = .array([.string(AIModel.gpt54.rawValue)])
+            let failed = try await invoke("ask_oracle", args)
+            let lanes = try XCTUnwrap(failed.objectValue?["oracle_results"]?.arrayValue)
+            XCTAssertEqual(lanes.compactMap { $0.objectValue?["status"]?.stringValue }, ["failed", "failed"])
+            XCTAssertNil(failed.objectValue?["oracle_export_path"])
+            for lane in lanes {
+                let row = try XCTUnwrap(lane.objectValue)
+                XCTAssertNil(row["response"]?.stringValue)
+                let log = try await invoke("oracle_chat_log", ["chat_id": XCTUnwrap(row["chat_id"])])
+                XCTAssertEqual(log.objectValue?["messages"]?.arrayValue, [])
+            }
+        }
+        let priorCount = await oracleTransport.count
+        let chatData = ChatDataService(workspaceStorageDirectory: workspaceStorageDirectory)
+        for (tab, owner, run): (UUID, UUID?, UUID?) in [(session.tabID, nil, nil), (session.tabID, sessionID, UUID()), (session.tabID, UUID(), runID), (UUID(), sessionID, runID)] {
+            let foreign = ChatSession(workspaceID: workspace.id, composeTabID: tab, agentModeSessionID: owner, agentModeRunID: run, messages: [.init(isUser: false, rawText: "private history")])
+            _ = try await chatData.saveChatSession(foreign, for: workspace)
+            for tool in ["oracle_chat_log", "ask_oracle"] {
+                var arguments: [String: Value] = ["chat_id": .string(foreign.shortID)]
+                if tool == "ask_oracle" { arguments["message"] = .string("Foreign continuation") }
+                do {
+                    _ = try await invoke(tool, arguments)
+                    XCTFail("Foreign chat was accepted by \(tool)")
+                } catch {
+                    XCTAssertTrue(error.localizedDescription.contains("Agent Mode owner") || error.localizedDescription.contains("current run") || error.localizedDescription.contains("different tab"), error.localizedDescription)
+                }
+            }
+        }
+        let afterOwnerChecks = await oracleTransport.count
+        XCTAssertEqual(afterOwnerChecks, priorCount)
+        let groupArgs: [String: Value] = ["message": .string("Grouped Oracle"), "model": .string(oracleModel), "additional_oracles": .array([.string(AIModel.gpt54.rawValue)])]
+        let roster = try ModelPreset(name: "Controlled saved-host roster", modelStrings: [oracleModel, AIModel.gpt54.rawValue])
+        let priorExposure = preferences.mcpShowModelPresets()
+        let priorDisabled = preferences.mcpTemporarilyDisablePresets()
+        preferences.setMCPShowModelPresets(true, commit: false)
+        preferences.setMCPTemporarilyDisablePresets(false, commit: false)
+        ModelPresetsManager.shared.presets.append(roster)
+        defer {
+            ModelPresetsManager.shared.presets.removeAll { $0.id == roster.id }
+            preferences.setMCPShowModelPresets(priorExposure, commit: false)
+            preferences.setMCPTemporarilyDisablePresets(priorDisabled, commit: false)
+        }
+        let presetReply = try await invoke("ask_oracle", ["message": .string("Plan with preset"), "mode": .string("plan"), "model": .string(roster.id.uuidString)])
+        XCTAssertEqual(presetReply.objectValue?["oracle_results"]?.arrayValue?.count, 2)
+        let grouped = try await invoke("ask_oracle", groupArgs)
+        XCTAssertEqual(grouped.objectValue?["oracle_results"]?.arrayValue?.count, 2)
+        let primary = try XCTUnwrap(grouped.objectValue?["chat_id"])
+        let continued = try await invoke("ask_oracle", ["chat_id": primary, "message": .string("Continue the group"), "export_response": .bool(true)])
+        XCTAssertEqual(continued.objectValue?["chat_id"], primary)
+        XCTAssertEqual(continued.objectValue?["oracle_group_id"], grouped.objectValue?["oracle_group_id"])
+        XCTAssertEqual(continued.objectValue?["oracle_results"]?.arrayValue?.compactMap { $0.objectValue?["status"]?.stringValue }, ["completed", "completed"])
+        let groupExport = try await invoke("read_file", ["path": XCTUnwrap(continued.objectValue?["oracle_export_path"])])
+        let markdown = try XCTUnwrap(groupExport.objectValue?["content"]?.stringValue)
+        XCTAssertTrue(markdown.contains("Controlled Oracle reply from " + oracleModel))
+        XCTAssertTrue(markdown.contains("Controlled Oracle reply from " + AIModel.gpt54.rawValue))
+        let bg = try await invoke("ask_oracle", groupArgs.merging(["message": .string("Hold Oracle"), "background": .bool(true)]) { _, new in new })
+        XCTAssertEqual(bg.objectValue?["status"], .string("running"))
+        let handles: [String: Value] = try ["oracle_group_id": XCTUnwrap(bg.objectValue?["oracle_group_id"]), "oracle_turn_id": XCTUnwrap(bg.objectValue?["oracle_turn_id"])]
+        try await AsyncTestWait.waitUntil("both background Oracle streams reached the provider") { await oracleTransport.heldCount == 2 }
+        let cancelledOracle = try await invoke("ask_oracle", handles.merging(["op": .string("cancel")]) { _, new in new })
+        XCTAssertEqual(cancelledOracle.objectValue?["status"], .string("cancelling"))
+        let bgOwner = try XCTUnwrap(session.oracleBackgroundOwner)
+        let ref = try XCTUnwrap(OracleBackgroundInvocationRegistry.shared.snapshot(for: bgOwner).invocations.first?.reference)
+        try await OracleBackgroundInvocationRegistry.shared.join(owner: bgOwner, reference: ref)
+        let collected = try await invoke("oracle_chat_log", handles.merging(["op": .string("collect")]) { _, new in new })
+        XCTAssertEqual(collected.objectValue?["oracle_results"]?.arrayValue?.compactMap { $0.objectValue?["status"]?.stringValue }, ["cancelled", "cancelled"])
+        let stopped = try await invoke("ask_oracle", groupArgs.merging(["message": .string("Hold Oracle"), "background": .bool(true)]) { _, new in new })
+        XCTAssertEqual(stopped.objectValue?["status"], .string("running"))
+        try await AsyncTestWait.waitUntil("second pair of background streams reached the provider") { await oracleTransport.heldCount == 4 }
+        let drained = await interactions.awaitOracleBackgroundDrain(for: session)
+        XCTAssertTrue(drained)
+        XCTAssertTrue(OracleBackgroundInvocationRegistry.shared.isDrained(bgOwner))
+        try await AsyncTestWait.waitUntil("both targeted cancellation and Stop joined the upstream streams") { await oracleTransport.abortedStreams["Hold Oracle"] == 4 }
+        session.isChangingExecutionLocation = true
+        let blockedBackground = try await invoke("ask_oracle", groupArgs.merging(["message": .string("Transitioning"), "background": .bool(true)]) { _, new in new })
+        let blockedCollect = try await invoke("oracle_chat_log", ["op": .string("collect")])
+        session.isChangingExecutionLocation = false
+        XCTAssertEqual(blockedBackground.objectValue?["code"], .string("oracle_background_unsupported"))
+        XCTAssertEqual(blockedBackground.objectValue?["reason"], .string("session"))
+        XCTAssertEqual(blockedCollect.objectValue?["code"], .string("oracle_background_unsupported"))
+        XCTAssertEqual(blockedCollect.objectValue?["reason"], .string("session"))
+        let history = OracleConversationHistory(workspace: workspace, data: chatData, tabID: session.tabID, sessionID: sessionID, runID: runID)
+        let blankLookup = try await history.lookup("   ")
+        let omittedLookup = try await history.lookup(nil)
+        XCTAssertEqual(blankLookup.id, omittedLookup.id)
+        return firstID
     }
 
     func testIndependentModelCatalogRetainsIdleRouteWithoutAdmittingToolBodies() async throws {
@@ -1185,6 +1846,39 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 throw error
             }
         }
+    }
+
+    private func connectChild(_ launchedHost: AgentSessionRuntimeHost, writer launchedWriter: AgentSessionRuntimeStore.Writer) async throws -> (MCPRunRoutingCleanupReceipt, UUID) {
+        let session = launchedWriter.session
+        let childReceipt = try await originatingPolicyReceipt(for: session)
+        let childRoute = launchedHost.route
+        if let current = childRoute.runRouteBindings.connectionID(forRunID: childReceipt.runID) {
+            // A reused provider renews the existing route from its own startup
+            // task. Do not issue a synthetic successor mapping on its behalf.
+            try await AsyncTestWait.waitUntil("the retained ACP route admits its next exact attempt") {
+                childRoute.canonicalHostInvocation(
+                    .init(connectionID: current, clientName: nil, windowID: launchedHost.routeID)
+                )?.command.identity == launchedWriter.identity
+            }
+            if let generation = childReceipt.routingWaitGeneration {
+                await MCPRoutingWaiter.notifyRouted(runID: childReceipt.runID, generation: generation)
+            }
+            return (childReceipt, current)
+        }
+        let childConnectionID = UUID()
+        let childInstallation = await childRoute.installPendingPolicy(
+            childReceipt, connectionID: childConnectionID, clientName: nil, tabID: session.tabID
+        )
+        let childToken = try XCTUnwrap(childInstallation?.token)
+        let childBindingIsCurrent = await childRoute.canCommitPendingPolicy(childReceipt, token: childToken)
+        XCTAssertTrue(childBindingIsCurrent)
+        await ServerNetworkManager.shared.debugSeedConnectionRunRouting(
+            connectionID: childConnectionID, runID: childReceipt.runID, purpose: .agentModeRun,
+            windowID: launchedHost.routeID, registration: childReceipt
+        )
+        let childGeneration = try XCTUnwrap(childReceipt.routingWaitGeneration)
+        await MCPRoutingWaiter.notifyRouted(runID: childReceipt.runID, generation: childGeneration)
+        return (childReceipt, childConnectionID)
     }
 
     private func originatingPolicyReceipt(for session: AgentTabSession) async throws -> MCPRunRoutingCleanupReceipt {
@@ -1618,5 +2312,82 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
             scope.replaceSessions([:])
             try? FileManager.default.removeItem(at: root)
         }
+    }
+}
+
+actor ControlledHostOracleTransport {
+    private(set) var count = 0
+    private(set) var lastPromptEvidence = ""
+    private(set) var reviewBlocks: [String] = []
+    private(set) var lastAttachmentNames: [String] = []
+    private(set) var heldCount = 0
+    private(set) var abortedStreams: [String: Int] = [:]
+    var isWaitingForSwitch: Bool {
+        switchStream != nil
+    }
+
+    private var switchStream: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation?
+
+    func send(_ prompt: AIMessage, model: AIModel) -> (id: UUID, stream: AsyncThrowingStream<ChatStreamOutput, Error>) {
+        count += 1
+        lastPromptEvidence = prompt.combinedXML
+        lastAttachmentNames = prompt.attachments.map(\.fileName)
+        let (stream, output) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let instruction = prompt.conversationMessages.last?.content.split(separator: "\n").dropFirst().first.map(String.init)
+        if instruction == "Review the captured parent selection" { reviewBlocks = prompt.fileBlocks }
+        output.onTermination = { [weak self] termination in
+            if case .cancelled = termination, let instruction {
+                Task { await self?.recordCancellation(instruction) }
+            }
+        }
+        if prompt.conversationMessages.last?.content.contains("Hold the Context Builder review") == true {
+            switchStream = output
+            return (UUID(), stream)
+        }
+        if model == .gpt54Mini, let prompt = prompt.conversationMessages.last?.content {
+            if prompt.contains("failed primary fixture") {
+                output.finish(throwing: ChatToolError.internalError("failed primary fixture"))
+                return (UUID(), stream)
+            }
+            if prompt.contains("cancelled primary fixture") {
+                output.finish(throwing: CancellationError())
+                return (UUID(), stream)
+            }
+        }
+        switch instruction {
+        case "Explicit incomplete":
+            output.yield(.init(text: "unfinished answer", reasoning: nil, tokens: .init(), terminalOutcome: .incomplete(reason: "fixture length limit")))
+            output.finish()
+        case "Markerless exhaustion":
+            output.yield(.init(text: "unfinished answer", reasoning: nil, tokens: .init()))
+            output.finish()
+        case "Completed title only":
+            output.yield(.init(text: "  <chatName=Metadata>  ", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            output.finish()
+        case "Independently investigate the finding":
+            let synthesis = prompt.fileBlocks.joined().contains("savedHostNeedle") ? "Witness.swift defines savedHostNeedle." : "Missing witness."
+            output.yield(.init(text: synthesis, reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            output.finish()
+        case "Critique the proposed plan":
+            output.yield(.init(text: "Keep both Oracle recommendations and verify the edited witness.", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            output.finish()
+        case "Hold Oracle": heldCount += 1
+        case "Hold Oracle across workspace switch": switchStream = output
+        default:
+            let reply = "Controlled Oracle reply from " + model.rawValue
+            output.yield(.init(text: reply + (prompt.conversationMessages.count > 1 ? String(repeating: "x", count: 8100) : ""), reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            output.finish()
+        }
+        return (UUID(), stream)
+    }
+
+    private func recordCancellation(_ instruction: String) {
+        abortedStreams[instruction, default: 0] += 1
+    }
+
+    func finishSwitch() {
+        switchStream?.yield(.init(text: "Workspace A", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+        switchStream?.finish()
+        switchStream = nil
     }
 }

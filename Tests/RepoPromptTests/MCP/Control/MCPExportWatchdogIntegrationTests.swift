@@ -2,7 +2,9 @@ import Darwin
 import Foundation
 import JSONSchema
 import MCP
+import os
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
@@ -1510,6 +1512,384 @@ import XCTest
             }
             XCTAssertTrue(placementReady, "Restored fixture placement must be published by the real workspace index")
             return QueuedSessionAdminAgent(context: context, endpoint: endpoint, host: host, runID: runID, sessionID: sessionID, originalName: name, fileURL: fileURL)
+        }
+
+        private func withReadyRunCatalogAgent(
+            prepareInitialList: (@MainActor @Sendable (ServerNetworkManager, UUID) async throws -> Void)? = nil,
+            _ body: (ServerNetworkManager, QueuedSessionAdminAgent, MCPRunRoutingCleanupReceipt, AgentSessionLinkRunCatalogRouteToken) async throws -> Void
+        ) async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let manager = fixture.networkManager
+                let wasEnabled = await manager.isEnabledState
+                await manager.setEnabled(true)
+                var preparedAgent: QueuedSessionAdminAgent?
+                var preparedReceipt: MCPRunRoutingCleanupReceipt?
+                do {
+                    let context = fixture.contextA
+                    let window = context.window
+                    var configuredWorkspace = try XCTUnwrap(window.workspaceManager.workspace(withID: context.workspaceID))
+                    let tabIndex = try XCTUnwrap(configuredWorkspace.composeTabs.firstIndex { $0.id == context.tabID })
+                    let sessionID = UUID()
+                    configuredWorkspace.composeTabs[tabIndex].activeAgentSessionID = sessionID
+                    let name = configuredWorkspace.composeTabs[tabIndex].name
+                    let workspace = try await fixture.commitCanonicalAgentWorkspace(configuredWorkspace, in: context)
+                    let fileURL = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                        id: sessionID, workspaceID: workspace.id, composeTabID: context.tabID,
+                        name: name, agentKind: AgentProviderKind.claudeCode.rawValue, autoEditEnabled: false,
+                        autoWakeOnOversightUpdates: false
+                    ), for: workspace)
+                    try await Self.activateWorkspace(for: context)
+                    let vm = window.agentModeViewModel
+                    let session = await vm.ensureSessionReady(tabID: context.tabID, expectedWorkspaceID: workspace.id)
+                    let host = vm.runtimeHost
+                    let runID = UUID()
+                    session.installRunID(runID)
+                    _ = session.beginRunAttempt(source: "run catalog lifecycle fixture")
+                    session.runState = .running
+                    WindowStatesManager.shared.attachAgentSessionLinkBridge()
+                    let clientName = "catalog-lifecycle-\(UUID())"
+                    let installedReceipt = await manager.installClientConnectionPolicy(
+                        for: clientName, windowID: host.routeID, restrictedTools: [],
+                        reason: "Run catalog lifecycle fixture", ttl: 60,
+                        tabID: context.tabID, runID: runID, additionalTools: [], purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        routingOwner: host.route, originatingContextSource: host.originatingContextSource
+                    )
+                    let receipt = try XCTUnwrap(installedReceipt)
+                    preparedReceipt = receipt
+                    let beforeInitialToolList: (@Sendable () async throws -> Void)?
+                    var requiredToolNames: Set<String> = [MCPWindowToolName.sessionAdmin, MCPWindowToolName.readFile]
+                    if let prepareInitialList {
+                        beforeInitialToolList = { try await prepareInitialList(manager, runID) }
+                        requiredToolNames.insert(MCPWindowToolName.agentSessionLink)
+                    } else {
+                        beforeInitialToolList = nil
+                    }
+                    let endpoint = try await PersistentMCPTestEndpoint.make(
+                        label: "catalog-lifecycle", networkManager: manager, clientName: clientName,
+                        requiredToolNames: requiredToolNames, beforeInitialToolList: beforeInitialToolList
+                    )
+                    let agent = QueuedSessionAdminAgent(
+                        context: context, endpoint: endpoint, host: host,
+                        runID: runID, sessionID: sessionID, originalName: name, fileURL: fileURL
+                    )
+                    preparedAgent = agent
+                    let resolvedRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                    let route = try XCTUnwrap(resolvedRoute)
+                    if prepareInitialList == nil {
+                        await manager.debugSetSessionLinkCatalogEndpointsForTesting(
+                            anyActive: [route.observerEndpoint],
+                            outbound: [route.observerEndpoint]
+                        )
+                        let readyResponse = try await endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                        _ = try XCTUnwrap(Self.responseObject(from: readyResponse)["result"] as? [String: Any], readyResponse.rawJSON)
+                    }
+                    let initial = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertTrue(try XCTUnwrap(initial).isReady)
+                    try await body(manager, agent, receipt, route)
+                } catch {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                    await manager.debugSetSessionLinkCatalogEndpointsForTesting(anyActive: nil, outbound: nil)
+                    if let preparedReceipt { await manager.cleanupRunRoutingState(ownedBy: preparedReceipt) }
+                    if let preparedAgent {
+                        await Self.cleanupEndpoint(preparedAgent.endpoint, manager: manager)
+                        try? FileManager.default.removeItem(at: preparedAgent.fileURL)
+                    }
+                    await manager.setEnabled(wasEnabled)
+                    await fixture.cleanup()
+                    throw error
+                }
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                await manager.debugSetSessionLinkCatalogEndpointsForTesting(anyActive: nil, outbound: nil)
+                if let preparedReceipt { await manager.cleanupRunRoutingState(ownedBy: preparedReceipt) }
+                if let preparedAgent {
+                    await Self.cleanupEndpoint(preparedAgent.endpoint, manager: manager)
+                    try? FileManager.default.removeItem(at: preparedAgent.fileURL)
+                }
+                await manager.setEnabled(wasEnabled)
+                await fixture.cleanup()
+            }
+        }
+
+        func testCatalogResetSettlesWaitersAndRunIDReusePublishesLaterRevision() async throws {
+            let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
+            let run = UUID()
+            let endpoint = DomainAgentSessionLinkEndpointIdentity(
+                windowID: Int.max, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            )
+            let original = AgentSessionLinkRunCatalogRouteToken(
+                runID: run, observerEndpoint: endpoint, connectionID: UUID(),
+                routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+            )
+            let before = await manager.debugPublishRunCatalogObservation(routeToken: original, hasAgentSessionLink: nil)
+            let waiter = Task {
+                await manager.awaitRunCatalogReadiness(runID: run, observerEndpoint: endpoint, expectedRouteToken: original, timeout: 30)
+            }
+            do {
+                try await AsyncTestWait.waitUntil("pre-reset catalog waiter is registered") {
+                    await manager.debugRunCatalogWaiterCount(for: run) == 1
+                }
+                await manager.stop()
+                let count = await manager.debugRunCatalogWaiterCount(for: run)
+                XCTAssertEqual(count, 0)
+                let outcome = await waiter.value
+                guard case .superseded = outcome else {
+                    XCTFail("Expected reset to supersede existing waiter, got \(outcome)")
+                    throw CancellationError()
+                }
+                let stateAfterReset = await manager.debugHasRunCatalogState(for: run)
+                XCTAssertFalse(stateAfterReset)
+                let next = AgentSessionLinkRunCatalogRouteToken(
+                    runID: run, observerEndpoint: endpoint, connectionID: UUID(),
+                    routingAuthorityGeneration: 1, connectionLifecycleGeneration: 2
+                )
+                let reused = await manager.debugPublishRunCatalogObservation(routeToken: next, hasAgentSessionLink: true)
+                XCTAssertGreaterThan(reused.projectionRevision, before.projectionRevision + 1)
+                XCTAssertEqual(reused.routeToken, next)
+                XCTAssertTrue(reused.isReady)
+            } catch {
+                waiter.cancel()
+                _ = await waiter.value
+                await manager.stop()
+                throw error
+            }
+            await manager.stop()
+        }
+
+        func testCatalogRetirementSettlesWaiterBeforeMirrorPublication() async throws {
+            try await withReadyRunCatalogAgent { manager, agent, receipt, route in
+                await manager.setEnabled(false)
+                let before = await manager.debugRunCatalogProjection(for: agent.runID)
+                let waiter = Task {
+                    await manager.awaitRunCatalogReadiness(
+                        runID: agent.runID, observerEndpoint: route.observerEndpoint,
+                        expectedRouteToken: route, timeout: 30
+                    )
+                }
+                var retirement: Task<Void, Never>?
+                do {
+                    try await AsyncTestWait.waitUntil("catalog waiter is registered") {
+                        await manager.debugRunCatalogWaiterCount(for: agent.runID) == 1
+                    }
+                    await manager.debugSuspendNextRunCatalogPublicationBeforeMainActor()
+                    let task = Task {
+                        await manager.cleanupRunRoutingState(ownedBy: receipt)
+                    }
+                    retirement = task
+                    try await AsyncTestWait.waitUntil("catalog retirement before MainActor delivery") {
+                        await manager.debugIsRunCatalogPublicationBeforeMainActorSuspended()
+                    }
+                    let count = await manager.debugRunCatalogWaiterCount(for: agent.runID)
+                    XCTAssertEqual(count, 0, "Retirement must settle its waiter cohort before crossing actors")
+                    let retiring = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertGreaterThan(try XCTUnwrap(retiring).projectionRevision, try XCTUnwrap(before).projectionRevision)
+                    XCTAssertFalse(try XCTUnwrap(retiring).isReady)
+                    if count == 0 {
+                        let outcome = await waiter.value
+                        guard case .superseded = outcome else {
+                            XCTFail("Expected superseded waiter, got \(outcome)")
+                            throw CancellationError()
+                        }
+                    } else {
+                        waiter.cancel()
+                    }
+                    await manager.setEnabled(true)
+                    await manager.setEnabled(false)
+                    let afterDisable = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(afterDisable, retiring, "Disabling MCP must not replace a retiring observation")
+                    await manager.debugResumeRunCatalogPublicationBeforeMainActor()
+                    await task.value
+                    let hasState = await manager.debugHasRunCatalogState(for: agent.runID)
+                    XCTAssertFalse(hasState)
+                } catch {
+                    waiter.cancel()
+                    await manager.debugResumeRunCatalogPublicationBeforeMainActor()
+                    await retirement?.value
+                    _ = await waiter.value
+                    throw error
+                }
+                _ = await waiter.value
+            }
+        }
+
+        func testFencedNoncompactListRequiresRetryUntilCatalogCommit() async throws {
+            try await withReadyRunCatalogAgent { manager, agent, _, _ in
+                await manager.setEnabled(false)
+                await manager.setEnabled(true)
+                let withdrawn = await manager.debugRunCatalogProjection(for: agent.runID)
+                XCTAssertFalse(try XCTUnwrap(withdrawn).isReady)
+                let gate = TestReleaseFence(name: "Noncompact list awaiting completion")
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    await manager.broadcastToolListChanged()
+                    gate.release()
+                    let response = try await held.value
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON)
+                    XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                    let retained = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(retained, withdrawn)
+                    let fresh = try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: fresh)["result"] as? [String: Any], fresh.rawJSON)
+                    let ready = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertTrue(try XCTUnwrap(ready).isReady)
+                } catch {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
+        func testFirstCatalogListResamplesAfterPreexistingInvalidation() async throws {
+            let invalidatedInitialSamples = OSAllocatedUnfairLock(initialState: 0)
+            try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID in
+                let liveRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                let route = try XCTUnwrap(liveRoute)
+                await manager.debugSetSessionLinkCatalogEndpointsForTesting(
+                    anyActive: [route.observerEndpoint],
+                    outbound: [route.observerEndpoint]
+                )
+                await manager.notifyToolListChangedForAgentSession(route.observerEndpoint.sessionID, forceRelist: true)
+                let seeded = await manager.debugRunCatalogProjection(for: runID)
+                let invalidation = try XCTUnwrap(seeded)
+                XCTAssertEqual(invalidation.routeToken, route)
+                XCTAssertNil(invalidation.returnedSurface)
+                XCTAssertFalse(invalidation.isReady)
+
+                await manager.debugSetBeforeCatalogResponseCommitForTesting {
+                    let beforeCommit = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertEqual(beforeCommit?.routeToken, route)
+                    XCTAssertNil(beforeCommit?.returnedSurface)
+                    // Separate scope and link changes can overtake successive samples.
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting {
+                        await manager.advanceRunCatalogCausalWatermark(for: runID)
+                        invalidatedInitialSamples.withLock { $0 += 1 }
+                    }
+                    await manager.advanceRunCatalogCausalWatermark(for: runID)
+                    invalidatedInitialSamples.withLock { $0 += 1 }
+                }
+            }) { manager, agent, _, route in
+                XCTAssertEqual(invalidatedInitialSamples.withLock { $0 }, 2)
+                let latest = await manager.debugRunCatalogProjection(for: agent.runID)
+                let firstResponse = try XCTUnwrap(latest)
+                XCTAssertEqual(firstResponse.routeToken, route)
+                XCTAssertEqual(route.connectionID, agent.endpoint.connectionID)
+                XCTAssertEqual(firstResponse.returnedCatalog?[MCPWindowToolName.agentSessionLink]?.count, 1)
+            }
+        }
+
+        func testCatalogResponseCommitBoundaryRejectsStaleMutationBeforeReturn() async throws {
+            try await withReadyRunCatalogAgent { manager, agent, _, _ in
+                await manager.setEnabled(false)
+                await manager.setEnabled(true)
+                let withdrawn = await manager.debugRunCatalogProjection(for: agent.runID)
+                XCTAssertFalse(try XCTUnwrap(withdrawn).isReady)
+                let gate = TestReleaseFence(name: "List staged before response commit")
+                await manager.debugSetBeforeCatalogResponseCommitForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                    // Observation must not be committed before the response boundary runs.
+                    let beforeCommit = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(beforeCommit, withdrawn)
+                    await manager.broadcastToolListChanged()
+                    gate.release()
+                    let response = try await held.value
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON)
+                    XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                    let afterReject = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(afterReject, withdrawn)
+                } catch {
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
+        func testCatalogResponseRejectsAdvertisementChangeBeforeStaging() async throws {
+            try await withReadyRunCatalogAgent { manager, agent, _, _ in
+                let before = await manager.debugRunCatalogProjection(for: agent.runID)
+                let gate = TestReleaseFence(name: "Catalog response shaped before a settings revision")
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    // Settings invalidate synchronously before a coalesced relist can advance the run watermark.
+                    ServerNetworkManager.catalogAdvertisementDidChange()
+                    gate.release()
+                    let response = try await held.value
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON)
+                    XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                    let after = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(after, before)
+                } catch {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
+        func testUnrelatedRunCatalogPublicationDoesNotInvalidateHeldList() async throws {
+            try await withReadyRunCatalogAgent { manager, agent, _, route in
+                let beforeRaw = await manager.debugRunCatalogProjection(for: agent.runID)
+                let before = try XCTUnwrap(beforeRaw)
+                let gate = TestReleaseFence(name: "Held list during unrelated run publication")
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    let otherRun = UUID()
+                    let otherToken = AgentSessionLinkRunCatalogRouteToken(
+                        runID: otherRun,
+                        observerEndpoint: route.observerEndpoint,
+                        connectionID: UUID(),
+                        routingAuthorityGeneration: 1,
+                        connectionLifecycleGeneration: 1
+                    )
+                    _ = await manager.debugPublishRunCatalogObservation(routeToken: otherToken, hasAgentSessionLink: true)
+                    gate.release()
+                    let response = try await held.value
+                    _ = try XCTUnwrap(Self.responseObject(from: response)["result"] as? [String: Any], response.rawJSON)
+                    let afterRaw = await manager.debugRunCatalogProjection(for: agent.runID)
+                    let after = try XCTUnwrap(afterRaw)
+                    XCTAssertTrue(after.isReady)
+                    XCTAssertGreaterThan(after.projectionRevision, before.projectionRevision)
+                    XCTAssertNotNil(after.offerInputs, "Unrelated run publications must not invalidate this run's causal watermark")
+                    await manager.terminateRunCatalogObservation(runID: otherRun)
+                } catch {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
         }
 
         func testExpiredClientEnvelopeRejectsBeforeProviderAndJournalForBothPublicTools() async throws {
@@ -4728,7 +5108,6 @@ import XCTest
                 let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
                 let context = fixture.contextA
                 let window = context.window
-                let store = window.workspaceFileContextStore
                 let parent = fixture.rootURL.appendingPathComponent("ExportParent")
                 let nested = parent.appendingPathComponent("Nested")
                 let target = nested.appendingPathComponent("receipt.md")
@@ -4742,6 +5121,7 @@ import XCTest
                     window.workspaceManager.workspaces[index].composeTabs[0].promptText = Self.exportReadbackPrompt
                     let endpoint = try fixture.endpointA()
                     try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let store = window.workspaceFileContextStore
                     let roots = await store.rootRefs(scope: .visibleWorkspace)
                     let parentRoot = try XCTUnwrap(roots.first { $0.standardizedFullPath == parent.standardizedFileURL.path })
                     XCTAssertTrue(roots.contains { $0.standardizedFullPath == nested.standardizedFileURL.path })
@@ -4766,7 +5146,7 @@ import XCTest
                     XCTAssertTrue(try String(contentsOf: target, encoding: .utf8).contains(Self.exportReadbackPrompt))
                     await store.setAppliedIngressDidCaptureWatermarksHandler(nil)
                 } catch {
-                    await store.setAppliedIngressDidCaptureWatermarksHandler(nil)
+                    await window.workspaceFileContextStore.setAppliedIngressDidCaptureWatermarksHandler(nil)
                     await fixture.cleanup()
                     throw error
                 }
@@ -4800,7 +5180,9 @@ import XCTest
                     let endpoint = try fixture.endpointA()
                     let manager = fixture.networkManager
                     let window = fixture.contextA.window
-                    let store = window.workspaceFileContextStore
+                    let registry = try XCTUnwrap(window.workspaceRuntimeRegistry)
+                    let holder = await registry.acquire(workspaceID: fixture.contextA.workspaceID, viewportID: .headless(UUID()))
+                    let store = holder.runtime.fileContextStore
                     let collidingBaseName = fixture.contextA.rootURL.lastPathComponent
                     let collidingRootB = fixture.rootURL
                         .appendingPathComponent("visible-collision", isDirectory: true)
@@ -4822,7 +5204,9 @@ import XCTest
                         )
                         XCTAssertFalse(setResponse.rawJSON.contains("\"isError\":true"), setResponse.rawJSON)
 
-                        retention = try await store.retainRoots(ids: [fixture.contextA.rootID])
+                        XCTAssertTrue(window.workspaceFileContextStore === store)
+                        let rootID = try await fixture.contextA.activePrimaryRootID()
+                        retention = try await store.retainRoots(ids: [rootID])
 
                         let tabB = UUID()
                         var workspaceB = WorkspaceModel(
@@ -4850,6 +5234,8 @@ import XCTest
                             reason: "detach-a-while-retained-export-test"
                         )
                         XCTAssertTrue(switched.didSwitch)
+                        XCTAssertFalse(window.workspaceFileContextStore === store)
+                        XCTAssertTrue(try XCTUnwrap(retention).rootLifetimesAreCurrent)
                         window.promptManager.loadComposeTabsFromWorkspace(workspaceB, syncPromptText: true)
 
                         // 1. Endpoint still explicitly bound to detached Workspace A (stale frozenFileToolAuthority)
@@ -4913,6 +5299,7 @@ import XCTest
                         if let retention {
                             await store.releaseRootRetention(retention)
                         }
+                        await registry.release(viewportID: holder.viewportID)
                         await manager.debugSetDomainPeerIdentityForTesting(connectionID: endpoint.connectionID, identity: nil)
                         await fixture.cleanup()
                         try await fixture.assertCleanedUp()
@@ -4920,6 +5307,7 @@ import XCTest
                         if let retention {
                             await store.releaseRootRetention(retention)
                         }
+                        await registry.release(viewportID: holder.viewportID)
                         await manager.debugSetDomainPeerIdentityForTesting(connectionID: endpoint.connectionID, identity: nil)
                         await fixture.cleanup()
                         throw error
@@ -5717,6 +6105,29 @@ import XCTest
         private var occupied = false
         private var waiters: [CheckedContinuation<Void, Never>] = []
 
+        /// Runs live policy fixtures against their own listener when a desktop debug app is open.
+        func withIsolatedBootstrapSocket<T>(_ operation: (Ownership) async throws -> T) async throws -> T {
+            try await withLease { owner in
+                let directory = URL(fileURLWithPath: "/tmp", isDirectory: true)
+                    .appendingPathComponent("rpce-test-\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+                )
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let socket = directory.appendingPathComponent("mcp.sock")
+                let manager = ServerNetworkManager.shared
+                await manager.stop()
+                try await manager.debugInstallBootstrapSocketURLOverride(socket)
+
+                let result: Result<T, Error>
+                do { result = try await .success(operation(owner)) } catch { result = .failure(error) }
+
+                await manager.stop()
+                try await manager.debugRestoreBootstrapSocketURLOverride(expected: socket)
+                return try result.get()
+            }
+        }
+
         func withLease<T>(_ operation: (Ownership) async throws -> T) async throws -> T {
             if occupied { await withCheckedContinuation { waiters.append($0) } }
             occupied = true
@@ -5897,8 +6308,8 @@ import XCTest
             await contextA.window.mcpServer.shutdownListener()
             await AppDomainRuntimeComposition.shared.unregister(contextB.catalogService)
             await AppDomainRuntimeComposition.shared.unregister(contextA.catalogService)
-            await contextB.window.workspaceFileContextStore.unloadRoot(id: contextB.rootID)
-            await contextA.window.workspaceFileContextStore.unloadRoot(id: contextA.rootID)
+            await contextB.initialFileStore.unloadRoot(id: contextB.rootID)
+            await contextA.initialFileStore.unloadRoot(id: contextA.rootID)
             contextB.window.workspaceManager.workspaces.removeAll { $0.id == contextB.workspaceID }
             contextA.window.workspaceManager.workspaces.removeAll { $0.id == contextA.workspaceID }
             WindowStatesManager.shared.unregisterWindowState(contextB.window)
@@ -6060,7 +6471,7 @@ import XCTest
 
         private static func cleanupContext(_ context: PersistentMCPTestContext) async {
             await AppDomainRuntimeComposition.shared.unregister(context.catalogService)
-            await context.window.workspaceFileContextStore.unloadRoot(id: context.rootID)
+            await context.initialFileStore.unloadRoot(id: context.rootID)
             context.window.workspaceManager.workspaces.removeAll { $0.id == context.workspaceID }
             try? FileManager.default.removeItem(at: context.rootURL)
         }
@@ -6070,12 +6481,19 @@ import XCTest
     final class PersistentMCPTestContext {
         let rootURL: URL
         let fileURL: URL
+        let initialFileStore: WorkspaceFileContextStore
         let rootID: UUID
         let window: WindowState
         let workspaceID: UUID
         let tabID: UUID
         let sentinel: String
         let catalogService: MCPAppToolCatalogRegistration
+
+        func activePrimaryRootID() async throws -> UUID {
+            XCTAssertEqual(window.workspaceManager.activeWorkspaceID, workspaceID)
+            let root = await window.workspaceFileContextStore.exactRootRef(path: rootURL.path, kind: .primaryWorkspace)
+            return try XCTUnwrap(root).id
+        }
 
         init(
             rootURL: URL,
@@ -6089,6 +6507,7 @@ import XCTest
         ) {
             self.rootURL = rootURL
             self.fileURL = fileURL
+            initialFileStore = window.workspaceFileContextStore
             self.rootID = rootID
             self.window = window
             self.workspaceID = workspaceID
@@ -6126,7 +6545,9 @@ import XCTest
                 MCPWindowToolName.readFile,
                 MCPWindowToolName.search,
                 "bind_context"
-            ]
+            ],
+            retryCatalogDiscoveryForRunID: UUID? = nil,
+            beforeInitialToolList: (@Sendable () async throws -> Void)? = nil
         ) async throws -> PersistentMCPTestEndpoint {
             let connectionID = UUID()
             let sessionToken = overrideSessionToken ?? "persistent-mcp-distinct-\(label)-\(UUID().uuidString)"
@@ -6220,19 +6641,40 @@ import XCTest
                 _ = try MCPExportWatchdogIntegrationTests.responseObject(from: initialize)
                 try await startTask.value
                 try client.sendNotification(method: "notifications/initialized", params: [:])
-                let tools = try await client.request(method: "tools/list", params: [:])
-                let names = try Set(Self.toolNames(from: tools))
-                let missing = requiredToolNames.subtracting(names)
-                if !missing.isEmpty, useProductionAgentAdmission {
-                    // A real MCP client relists on server notifications, not a blind retry.
-                    // Keep the final required-tool assertion strict across held-turn refresh.
+                try await beforeInitialToolList?()
+                let initialNames = try await endpoint.requestToolNames(
+                    ordinal: 1, trigger: .initial, retryRunID: retryCatalogDiscoveryForRunID, networkManager: networkManager
+                )
+                let missing = requiredToolNames.subtracting(initialNames ?? [])
+                if initialNames == nil || !missing.isEmpty {
+                    guard useProductionAgentAdmission else {
+                        throw ClientFixtureError.requiredToolsMissing(missing.sorted())
+                    }
                     try await withThrowingTaskGroup(of: Void.self) { group in
                         group.addTask {
-                            for await _ in catalogChanges.stream {
-                                let refreshed = try await client.request(method: "tools/list", params: [:])
-                                if try requiredToolNames.isSubset(of: Set(Self.toolNames(from: refreshed))) { return }
+                            var notifications = catalogChanges.stream.makeAsyncIterator()
+                            var ordinal = 1
+                            var names = initialNames
+                            var didRetry = false
+                            while true {
+                                let trigger: CatalogListTrigger
+                                if names == nil, !didRetry {
+                                    // The resumed peer may honor one explicit retry from the server.
+                                    didRetry = true
+                                    trigger = .protocolRetry
+                                } else {
+                                    guard await notifications.next() != nil else {
+                                        throw ClientFixtureError.requiredToolsMissing(missing.sorted())
+                                    }
+                                    trigger = .listChanged
+                                }
+                                ordinal += 1
+                                names = try await endpoint.requestToolNames(
+                                    ordinal: ordinal, trigger: trigger,
+                                    retryRunID: retryCatalogDiscoveryForRunID, networkManager: networkManager
+                                )
+                                if let names, requiredToolNames.isSubset(of: names) { return }
                             }
-                            throw ClientFixtureError.requiredToolsMissing(missing.sorted())
                         }
                         group.addTask {
                             try await Task.sleep(for: .seconds(10))
@@ -6241,8 +6683,6 @@ import XCTest
                         defer { group.cancelAll() }
                         _ = try await group.next()
                     }
-                } else if !missing.isEmpty {
-                    throw ClientFixtureError.requiredToolsMissing(missing.sorted())
                 }
                 return endpoint
             } catch {
@@ -6269,6 +6709,44 @@ import XCTest
                 ],
                 timeoutSeconds: timeoutSeconds
             )
+        }
+
+        private enum CatalogListTrigger: String {
+            case initial
+            case listChanged
+            case protocolRetry
+        }
+
+        private func requestToolNames(
+            ordinal: Int,
+            trigger: CatalogListTrigger,
+            retryRunID: UUID?,
+            networkManager: ServerNetworkManager
+        ) async throws -> Set<String>? {
+            let response = try await client.request(method: "tools/list", params: [:])
+            guard let retryRunID else { return try Set(Self.toolNames(from: response)) }
+
+            let decoded = try JSONDecoder().decode(MCP.Response<ListTools>.self, from: Data(response.rawJSON.utf8))
+            guard decoded.id == .number(response.id) else { throw PersistentMCPTestSocketClient.ClientError.invalidResponse }
+            switch decoded.result {
+            case let .success(result):
+                return Set(result.tools.map(\.name))
+            case let .failure(.internalError(detail)) where detail == "Tool catalog not ready. Please retry.":
+                let mappedRunID = await networkManager.debugCachedRunID(for: connectionID)
+                let route = await networkManager.cachedModelRunRoute(connectionID: connectionID)
+                print(
+                    "MCP catalog retry requested ordinal=\(ordinal) trigger=\(trigger.rawValue) rpcID=\(response.id)"
+                        + " connection=\(connectionID) expectedRun=\(retryRunID) mappedRun=\(mappedRunID?.uuidString ?? "nil")"
+                        + " window=\(route.map { String($0.windowID) } ?? "nil") routingGeneration=\(route.map { String($0.routingAuthorityGeneration) } ?? "nil")"
+                        + " lifecycleGeneration=\(route.map { String($0.connectionLifecycleGeneration) } ?? "nil")"
+                )
+                guard mappedRunID == retryRunID, route.map({ $0.runID == retryRunID }) ?? true else {
+                    throw ClientFixtureError.catalogRouteChanged(connectionID: connectionID, expectedRunID: retryRunID, mappedRunID: mappedRunID)
+                }
+                return nil
+            case let .failure(error):
+                throw error
+            }
         }
 
         private static func toolNames(from response: PersistentMCPTestRPCResponse) throws -> [String] {
@@ -6654,6 +7132,7 @@ import XCTest
     }
 
     private enum ClientFixtureError: Error {
+        case catalogRouteChanged(connectionID: UUID, expectedRunID: UUID, mappedRunID: UUID?)
         case exactAbsoluteCatalogMiss
         case requiredToolsMissing([String])
         case routingServiceUnavailable

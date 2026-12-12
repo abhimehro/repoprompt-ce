@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Required terminal effects belong to the link executor, independently of presentation.
@@ -417,7 +418,7 @@ extension AgentSessionLinkExecutionRuntime {
                       session.providerSessionID == attempt.compactProviderConversation,
                       ClaudeOverflowRecoveryPolicy.hasHeadroom(
                           postTokens: attempt.claudePostCompactTokens,
-                          window: AgentModeViewModel.observationContextLoad(for: session)?.windowTokens
+                          window: session.observationContextLoad?.windowTokens
                       ) else { return false }
                 session.clearClaudeContextAutoWakeHold(matching: hold)
                 session.appendItem(AgentChatItem.system("Claude context recovered. Auto-wake can resume for new work.", sequenceIndex: session.nextSequenceIndex))

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Identity ambiguity is neither missing history nor runtime uncertainty.
@@ -52,7 +53,7 @@ struct DelegationProvenanceSnapshot {
 struct OpenWindowsDelegationProvenanceSource: DelegationProvenanceSource {
     private let windows: @MainActor () -> [WindowState]
 
-    init(windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.sessionRuntimeWindows }) {
+    init(windows: @escaping @MainActor () -> [WindowState] = { WindowStatesManager.shared.allWindows }) {
         self.windows = windows
     }
 

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
@@ -453,7 +454,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
             weak let scope = fixture?.scope
             let gate = TestReleaseFence(name: "runtime assistant delta")
             defer { gate.release() }
-            runtime.assistantFlushDelay = { await gate.enterAndWait() }
+            runtime.backgroundAssistantFlushDelay = { await gate.enterAndWait() }
             runtime.enqueueAssistantDelta("buffered without a view model", session: session)
             let task = try XCTUnwrap(session.assistantDeltaFlushTask)
             guard await gate.waitUntilEntered() else { return }

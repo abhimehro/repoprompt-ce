@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -50,6 +51,8 @@ extension AgentSessionMCPRuntime {
             try Self.requireSubscriptionAccountAdmission(session)
         }
         try requireActivationOwner()
+        let releasePreparation = session.holdMCPControlPreparation(for: activationBindingToken)
+        defer { releasePreparation() }
         let admission = try await registerControlActivation(
             command: activationCommand, activationID: activationID, revalidateAdmission: requireActivationOwner
         )

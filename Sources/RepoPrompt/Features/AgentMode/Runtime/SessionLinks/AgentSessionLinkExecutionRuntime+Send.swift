@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -168,22 +169,42 @@ extension AgentSessionLinkExecutionRuntime {
               let payload = preparation.handoff.payload
         else { return nil }
         let writer = preparation.command.writer
+        let wasDirty = session.isDirty
+        let beforeItemsRevision = session.sourceItemsRevision
         session.pendingHandoff.providerSwitchDelivery = .sending
         session.pendingHandoff.isStagedForSend = true
         session.pendingHandoff.providerSwitchDispatch = preparation.physicalDispatch
         let sending = session.pendingHandoff
         session.isDirty = true
-        var sendingSaverReturned = false
+        let stagedMutationGeneration = session.persistenceMutationGeneration
+        var sendingSavePhase: AgentSessionRequiredSavePhase = .beforeWrite
         let sendingSave = await flushSaveRequired(writer: writer, observingSavePhase: {
-            if case .writeReturned = $0 { sendingSaverReturned = true }
+            sendingSavePhase = $0
         })
         guard case .success = sendingSave else {
-            if sendingSaverReturned, writer.isCurrent, sessions[session.tabID] === session,
+            if writer.isCurrent, sessions[session.tabID] === session,
                session.currentRestorationBindingToken == preparation.binding, session.pendingHandoff == sending
             {
-                // This runtime has not released input to a runner. A known returned write may re-save
-                // ready, but never authorizes dispatch or replay of the accepted input.
-                await providerSwitchRestoreReadyBeforeDispatch(writer: writer, sending: sending)
+                switch sendingSavePhase {
+                case .beforeWrite:
+                    // Storage was never written, so disk still holds `.ready`. Revert only the
+                    // in-memory staging mutation without inventing a fresh disk write.
+                    session.pendingHandoff.providerSwitchDelivery = .ready
+                    session.pendingHandoff.isStagedForSend = false
+                    session.pendingHandoff.providerSwitchDispatch = nil
+                    if !wasDirty,
+                       session.persistenceMutationGeneration == stagedMutationGeneration,
+                       session.sourceItemsRevision == beforeItemsRevision
+                    {
+                        session.isDirty = false
+                    }
+                case .writeReturned, .durablySaved:
+                    // This runtime has not released input to a runner. A known returned write may re-save
+                    // ready, but never authorizes dispatch or replay of the accepted input.
+                    await providerSwitchRestoreReadyBeforeDispatch(writer: writer, sending: sending)
+                case .writeMayHaveCommitted:
+                    break
+                }
             }
             // Unknown writes or loss of writer currency remain inert sending. Equality includes
             // the originating writer incarnation, so this only releases our transient proof.
@@ -442,6 +463,8 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(.invalidated(admissionLiveness))
         }
 
+        if !admitsWorkflow(request.workflow, for: session) { return .blocked(.workflowUnavailable) }
+
         // 2. Pure readiness admission.
         if let failure = AgentSessionLinkDeliveryReadiness.failure(
             snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
@@ -462,7 +485,7 @@ extension AgentSessionLinkExecutionRuntime {
         )
         let providerMessage = AgentSessionLinkMessageEnvelope.providerPayload(
             envelope: envelope, workflow: request.workflow,
-            includeBuiltInSessionCleanupGuidance: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
+            housekeeping: (owner.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted).workflowHousekeeping(enabled: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance())
         )
         let computerUseArmedAtAdmission = session.isCodexComputerUseArmed
         let dispatchedMessage = computerUseArmedAtAdmission
@@ -569,6 +592,10 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    func admitsWorkflow(_ workflow: AgentWorkflowDefinition?, for session: TabSession) -> Bool {
+        AgentWorkflowAvailability.current(workflow, routeToolSupport: scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .none, sessionPolicy: session.workflowSessionPolicy) == .available
+    }
+
     func persistAndStartNoncomposerTurn(
         session liveSession: TabSession,
         tabID: UUID,
@@ -586,6 +613,7 @@ extension AgentSessionLinkExecutionRuntime {
         directStartOptions: AgentDirectRunStartOptions? = nil,
         audit: (@MainActor (AgentChatItem) -> AgentAutomationTurnAudit)? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
+        startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         guard let owner = scope, !owner.hasReleasedWriterClaims, !owner.isRetiring else {
@@ -657,6 +685,10 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.targetSubscriptionReadOnly)
         }
+        guard admitsWorkflow(workflow, for: liveSession) else {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(.workflowUnavailable)
+        }
         liveSession.noteAcceptedTaskInput()
         // 6. Durable acceptance. The bubble keeps raw words; the exact provider payload is metadata.
         var userItem = AgentChatItem.user(
@@ -706,10 +738,11 @@ extension AgentSessionLinkExecutionRuntime {
 
         return await startPersistedNoncomposerTurn(
             session: liveSession, tabID: tabID, claim: claim, savedItemID: userItem.id,
-            acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence,
+            acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence, workflow: workflow,
             attachments: attachments, providerSwitchPreparation: switchPreparation,
             managedStart: managedStart, directStartOptions: directStartOptions,
-            revalidateBeforeDispatch: revalidateBeforeDispatch, dispatchIsCurrent: dispatchIsCurrent
+            revalidateBeforeDispatch: revalidateBeforeDispatch,
+            startupIsCurrent: startupIsCurrent, dispatchIsCurrent: dispatchIsCurrent
         )
     }
 
@@ -717,11 +750,13 @@ extension AgentSessionLinkExecutionRuntime {
         session liveSession: TabSession, tabID: UUID, claim: AgentComposerSubmitClaim,
         savedItemID: UUID, acceptedAt: Date, providerMessage: String,
         stopFence: AgentRunStartStopFence,
+        workflow: AgentWorkflowDefinition? = nil,
         attachments: [AgentFileAttachment] = [],
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
         managedStart: LinkStartedAttempt? = nil,
         directStartOptions: AgentDirectRunStartOptions? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
+        startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         let persistedOnly = AgentSessionLinkSendDelivery(
@@ -766,7 +801,7 @@ extension AgentSessionLinkExecutionRuntime {
         // make the same key deliverable twice.
         guard let command = claim.command,
               command.writer.session === liveSession,
-              command.isCurrent,
+              command.isCurrent, admitsWorkflow(workflow, for: liveSession),
               composerSubmitClaimIsCurrent(claim),
               liveSession.permitsBoundOperationAndSave,
               providerSwitchPreparation.map({ providerSwitchPreparationIsCurrent($0, session: liveSession) })
@@ -806,7 +841,7 @@ extension AgentSessionLinkExecutionRuntime {
         // The run service's `nil` return is "not a Codex native send", not "started", so the
         // recorder is what distinguishes a Claude/ACP/headless pre-start failure from success.
         let startRecorder = AgentRunStartOutcomeRecorder(
-            allowsStartup: { managedStart?.isRevoked != true },
+            allowsStartup: { managedStart?.isRevoked != true && startupIsCurrent() },
             attemptStarted: { managedStart?.ownership = $0 }
         )
         var options = directStartOptions ?? AgentDirectRunStartOptions(ignoresPendingHandoff: true)
@@ -840,18 +875,7 @@ extension AgentSessionLinkExecutionRuntime {
         ))
     }
 
-    @MainActor
-    final class LinkStartedAttempt {
-        let reference: DomainAgentSessionLinkReference
-        let writer: AgentSessionRuntimeStore.WriterIdentity
-        var ownership: AgentRunOwnership?
-        var isRevoked = false
-
-        init(reference: DomainAgentSessionLinkReference, writer: AgentSessionRuntimeStore.WriterIdentity) {
-            self.reference = reference
-            self.writer = writer
-        }
-    }
+    typealias LinkStartedAttempt = AgentSessionLinkStartedAttempt
 
     /// The authority has already withdrawn this link generation. Cancel only a turn that it
     /// started, not a local run it observed or steered. The cleanup effect outlives the caller.

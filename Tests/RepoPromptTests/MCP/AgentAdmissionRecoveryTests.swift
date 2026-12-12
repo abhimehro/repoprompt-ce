@@ -1,4 +1,5 @@
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -7,6 +8,7 @@ import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 #if DEBUG
@@ -144,6 +146,137 @@ import XCTest
             XCTAssertEqual(surviving.composeTabs, [foreground])
             XCTAssertEqual(surviving.activeComposeTabID, foreground.id)
             XCTAssertFalse(coordinator.hasActiveProvisionalSession(workspaceID: workspace.id, sessionID: allocation.sessionID))
+        }
+
+        func testCanonicalChildAdmissionAndCompensationPreserveWorkingSelections() async throws {
+            let foreground = ComposeTabState(name: "Parent", activeAgentSessionID: UUID())
+            let sibling = ComposeTabState(name: "Sibling", activeAgentSessionID: UUID())
+            let workspace = WorkspaceModel(
+                name: "Child admission with changing selection", repoPaths: [],
+                composeTabs: [foreground, sibling], activeComposeTabID: foreground.id
+            )
+            let store = try await seedIndependentWorkspace(workspace)
+            let authority = DomainWorkspaceAuthorityClient(store: store, windowID: -910)
+            let baseline = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let before = try XCTUnwrap(baseline)
+            let savedBytes = try Data(contentsOf: before.document.fileURL)
+            var working = workspace
+            working.composeTabs[1].selection = .init(selectedPaths: ["first.swift"])
+            let first = try await authority.replaceWorkingFailClosed(
+                working, fileURL: before.document.fileURL, expectedWorkspaceRevision: before.revisions.workingRevision
+            )
+            XCTAssertEqual(first.disposition, .applied)
+            let firstRevision = try XCTUnwrap(first.after?.workingRevision)
+
+            let sessionID = UUID()
+            let child = ComposeTabState(name: "Child", activeAgentSessionID: sessionID)
+            let transaction = WorkspaceAgentCanonicalFreshAdmission(
+                authority: authority, connectionID: UUID(), coordinator: WorkspaceAgentAdmissionCoordinator()
+            )
+            var writerReady = false
+            var raced = false
+            let result = try await transaction.publish(workspaceID: workspace.id, sessionID: sessionID, adapters: .init(
+                makeTab: { _ in child }, prepareWriter: { _ in
+                    XCTAssertFalse(writerReady, "Retry must retain its provisional writer")
+                    writerReady = true
+                    return true
+                }, ownsWriter: { writerReady }, validateSource: {
+                    if writerReady, !raced {
+                        raced = true
+                        working.composeTabs[1].selection = .init(selectedPaths: ["latest.swift"])
+                        let peerWrite = try? await authority.replaceWorkingFailClosed(
+                            working, fileURL: before.document.fileURL, expectedWorkspaceRevision: firstRevision
+                        )
+                        XCTAssertEqual(peerWrite?.disposition, .applied)
+                    }
+                    return true
+                }, sourceIsCurrent: { true }
+            ))
+            guard case let .created(carrier, receipt, claim) = result else { return XCTFail("Expected a journaled child, got \(result)") }
+            XCTAssertTrue(raced)
+            XCTAssertEqual(carrier, child)
+            let publishedValue = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let published = try XCTUnwrap(publishedValue)
+            XCTAssertEqual(receipt.commitEvidence, .journaled(revision: published.revisions.workingRevision, digest: published.document.contentDigest))
+            XCTAssertEqual(published.revisions.savedRevision, before.revisions.savedRevision)
+            let withChild = try JSONDecoder().decode(WorkspaceModel.self, from: published.document.documentBytes)
+            XCTAssertEqual(withChild.composeTabs, working.composeTabs + [child])
+            XCTAssertEqual(withChild.activeComposeTabID, foreground.id)
+
+            let outcome = await transaction.discard(claim) { writerReady }
+            let afterValue = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let after = try XCTUnwrap(afterValue)
+            XCTAssertEqual(outcome, .recovered(revision: after.revisions.workingRevision, digest: after.document.contentDigest))
+            XCTAssertEqual(after.revisions.savedRevision, before.revisions.savedRevision)
+            XCTAssertEqual(after.revisions.dirtyRevision, after.revisions.workingRevision)
+            let recovered = try JSONDecoder().decode(WorkspaceModel.self, from: after.document.documentBytes)
+            XCTAssertEqual(recovered.composeTabs, working.composeTabs)
+            XCTAssertEqual(recovered.activeComposeTabID, foreground.id)
+            XCTAssertEqual(try Data(contentsOf: before.document.fileURL), savedBytes)
+        }
+
+        func testCanonicalEmptyCarrierAdmissionRebasesConcurrentTabEdit() async throws {
+            let foreground = ComposeTabState(name: "Source", activeAgentSessionID: UUID())
+            let target = ComposeTabState(name: "Empty target", promptText: "Original draft")
+            let workspace = WorkspaceModel(
+                name: "Existing tab admission", repoPaths: [], composeTabs: [foreground, target], activeComposeTabID: foreground.id
+            )
+            let store = try await seedIndependentWorkspace(workspace)
+            let authority = DomainWorkspaceAuthorityClient(store: store, windowID: -910)
+            let baseline = await authority.canonicalWorkspaceSnapshot(workspace.id)
+            let before = try XCTUnwrap(baseline)
+            let savedBytes = try Data(contentsOf: before.document.fileURL)
+            let sessionID = UUID()
+            let transaction = WorkspaceAgentCanonicalFreshAdmission(
+                authority: authority, connectionID: UUID(), bindingEmptyTabID: target.id,
+                coordinator: WorkspaceAgentAdmissionCoordinator()
+            )
+            var preparedTab: ComposeTabState?
+            var editedTab = target
+            editedTab.name = "Renamed during admission"
+            editedTab.isPinned = true
+            editedTab.promptText = "Edited draft"
+            editedTab.selection = .init(selectedPaths: ["new.swift"])
+            var raced = false
+            let result = try await transaction.publish(workspaceID: workspace.id, sessionID: sessionID, adapters: .init(
+                makeTab: { _ in
+                    XCTFail("Explicit admission must place the writer on the requested tab")
+                    return nil
+                }, prepareWriter: { candidate in
+                    XCTAssertNil(preparedTab, "Retry must reuse the provisional writer")
+                    XCTAssertEqual(candidate.id, target.id)
+                    XCTAssertEqual(candidate.activeAgentSessionID, sessionID)
+                    preparedTab = candidate
+                    return true
+                }, ownsWriter: { preparedTab != nil }, validateSource: {
+                    if let preparedTab, !raced {
+                        raced = true
+                        editedTab.lastModified = preparedTab.lastModified.addingTimeInterval(1)
+                        var edited = workspace
+                        edited.composeTabs[1] = editedTab
+                        edited.dateModified = editedTab.lastModified
+                        let peerWrite = try? await authority.replaceWorkingFailClosed(
+                            edited, fileURL: before.document.fileURL, expectedWorkspaceRevision: before.revisions.workingRevision
+                        )
+                        XCTAssertEqual(peerWrite?.disposition, .applied)
+                    }
+                    return true
+                }, sourceIsCurrent: { true }
+            ))
+            guard case let .created(carrier, receipt, claim) = result else { return XCTFail("Expected the existing tab to bind, got \(result)") }
+            XCTAssertTrue(raced)
+            XCTAssertEqual(claim.identity.tabID, target.id)
+            var expected = editedTab
+            expected.activeAgentSessionID = sessionID
+            XCTAssertEqual(carrier, expected)
+            let publishedValue = await authority.canonicalWorkspaceSnapshot(workspace.id)
+            let published = try XCTUnwrap(publishedValue)
+            XCTAssertEqual(receipt.commitEvidence, .journaled(revision: published.revisions.workingRevision, digest: published.document.contentDigest))
+            XCTAssertEqual(published.revisions.savedRevision, before.revisions.savedRevision)
+            let persisted = try JSONDecoder().decode(WorkspaceModel.self, from: published.document.documentBytes)
+            XCTAssertEqual(persisted.composeTabs, [foreground, expected])
+            XCTAssertEqual(persisted.activeComposeTabID, foreground.id)
+            XCTAssertEqual(try Data(contentsOf: before.document.fileURL), savedBytes)
         }
 
         private func seedIndependentWorkspace(_ workspace: WorkspaceModel) async throws -> DomainWorkspaceStore {
@@ -938,6 +1071,7 @@ import XCTest
                 XCTAssertEqual(reconstructed.document.contentDigest, wedged.document.contentDigest)
                 let (relaunched, relaunchedPrompt) = makeManager(client: freshClient, windowID: -884)
                 await relaunched.awaitInitialized()
+                try await adoptFullCanonicalCatalog(client: freshClient, manager: relaunched)
                 let relaunchedWorkspace = try XCTUnwrap(relaunched.workspace(withID: workspaceID))
                 relaunched.activeWorkspace = relaunchedWorkspace
                 relaunchedPrompt.loadComposeTabsFromWorkspace(relaunchedWorkspace)
@@ -2306,44 +2440,56 @@ import XCTest
             })
         }
 
-        func testLostSaveResponseConvergesThroughCanonicalReread() async throws {
-            let fixture = try await makeFixture()
-            fixture.manager.activeWorkspace = fixture.workspaceA
-            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
-            var droppedResponseCount = 0
-            fixture.manager.setAgentAdmissionRecoverySaveResponseHandlerForTesting { workspaceID, outcome in
-                XCTAssertEqual(workspaceID, fixture.workspaceA.id)
-                XCTAssertTrue(
-                    outcome.disposition == .applied
-                        || outcome.disposition == .unchanged
-                        || outcome.disposition == .deduplicated
+        func testLostCommitResponseConvergesThroughCanonicalReread() async throws {
+            for isReplacement in [false, true] {
+                let label = isReplacement ? "replacement" : "save"
+                let fixture = try await makeFixture()
+                fixture.manager.activeWorkspace = fixture.workspaceA
+                fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
+                var droppedResponseCount = 0
+                let handler: @MainActor (UUID, DomainCommandOutcome) async -> Bool = { workspaceID, outcome in
+                    XCTAssertEqual(workspaceID, fixture.workspaceA.id, label)
+                    XCTAssertTrue(
+                        outcome.disposition == .applied
+                            || outcome.disposition == .unchanged
+                            || outcome.disposition == .deduplicated,
+                        label
+                    )
+                    droppedResponseCount += 1
+                    return false
+                }
+                if isReplacement {
+                    fixture.manager.setAgentAdmissionRecoveryReplacementResponseHandlerForTesting(handler)
+                } else {
+                    fixture.manager.setAgentAdmissionRecoverySaveResponseHandlerForTesting(handler)
+                }
+
+                let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
+
+                guard case .recovered = outcome else {
+                    XCTFail("Expected canonical re-read convergence (\(label)), got \(outcome)")
+                    continue
+                }
+                XCTAssertEqual(droppedResponseCount, 1, label)
+                let snapshotValue = await fixture.client.canonicalWorkspaceSnapshot(fixture.workspaceA.id)
+                let snapshot = try XCTUnwrap(snapshotValue, label)
+                XCTAssertNil(snapshot.revisions.dirtyRevision, label)
+                let canonical = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                    documentBytes: snapshot.document.documentBytes,
+                    fileURL: snapshot.document.fileURL
                 )
-                droppedResponseCount += 1
-                return false
+                XCTAssertFalse(canonical.composeTabs.contains { $0.id == fixture.identity.tabID }, label)
+                let baseline = fixture.manager.debugDomainAuthorityBaseline(for: fixture.workspaceA.id)
+                XCTAssertEqual(baseline.revisions, snapshot.revisions, label)
+                XCTAssertEqual(baseline.digest, snapshot.document.contentDigest, label)
+                if !isReplacement {
+                    let disk = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+                        at: fixture.workspaceAURL,
+                        scheduleNormalizationWriteback: false
+                    )
+                    XCTAssertFalse(disk.composeTabs.contains { $0.id == fixture.identity.tabID }, label)
+                }
             }
-
-            let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
-
-            guard case .recovered = outcome else {
-                return XCTFail("Expected canonical re-read convergence, got \(outcome)")
-            }
-            XCTAssertEqual(droppedResponseCount, 1)
-            let snapshotValue = await fixture.client.canonicalWorkspaceSnapshot(fixture.workspaceA.id)
-            let snapshot = try XCTUnwrap(snapshotValue)
-            XCTAssertNil(snapshot.revisions.dirtyRevision)
-            let canonical = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                documentBytes: snapshot.document.documentBytes,
-                fileURL: snapshot.document.fileURL
-            )
-            XCTAssertFalse(canonical.composeTabs.contains { $0.id == fixture.identity.tabID })
-            let baseline = fixture.manager.debugDomainAuthorityBaseline(for: fixture.workspaceA.id)
-            XCTAssertEqual(baseline.revisions, snapshot.revisions)
-            XCTAssertEqual(baseline.digest, snapshot.document.contentDigest)
-            let disk = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
-                at: fixture.workspaceAURL,
-                scheduleNormalizationWriteback: false
-            )
-            XCTAssertFalse(disk.composeTabs.contains { $0.id == fixture.identity.tabID })
         }
 
         func testReplacementPreparationFailureLeavesEveryProjectionAndCanonicalStateUnchanged() async throws {
@@ -2374,40 +2520,6 @@ import XCTest
             XCTAssertEqual(canonicalAfter.revisions, canonicalBefore.revisions)
             XCTAssertEqual(canonicalAfter.document.contentDigest, canonicalBefore.document.contentDigest)
             XCTAssertEqual(try Data(contentsOf: fixture.workspaceAURL), diskBefore)
-        }
-
-        func testLostReplacementResponseConvergesThroughCanonicalReread() async throws {
-            let fixture = try await makeFixture()
-            fixture.manager.activeWorkspace = fixture.workspaceA
-            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
-            var droppedResponseCount = 0
-            fixture.manager.setAgentAdmissionRecoveryReplacementResponseHandlerForTesting { workspaceID, outcome in
-                XCTAssertEqual(workspaceID, fixture.workspaceA.id)
-                XCTAssertTrue(
-                    outcome.disposition == .applied
-                        || outcome.disposition == .unchanged
-                        || outcome.disposition == .deduplicated
-                )
-                droppedResponseCount += 1
-                return false
-            }
-
-            let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
-
-            guard case .recovered = outcome else {
-                return XCTFail("Expected canonical re-read convergence, got \(outcome)")
-            }
-            XCTAssertEqual(droppedResponseCount, 1)
-            let snapshotValue = await fixture.client.canonicalWorkspaceSnapshot(fixture.workspaceA.id)
-            let snapshot = try XCTUnwrap(snapshotValue)
-            XCTAssertNil(snapshot.revisions.dirtyRevision)
-            let canonical = try await canonicalModel(fixture)
-            XCTAssertFalse(canonical.composeTabs.contains {
-                $0.id == fixture.identity.tabID
-            })
-            let baseline = fixture.manager.debugDomainAuthorityBaseline(for: fixture.workspaceA.id)
-            XCTAssertEqual(baseline.revisions, snapshot.revisions)
-            XCTAssertEqual(baseline.digest, snapshot.document.contentDigest)
         }
 
         func testUnavailablePostReplacementRereadRetainsAnticipatedFenceThenConverges() async throws {
@@ -2508,87 +2620,67 @@ import XCTest
             XCTAssertEqual(final.document.contentDigest, anticipated.digest)
         }
 
-        func testReplacementCASConflictReconcilesDurableSuccessorBeforeOrdinarySave() async throws {
-            let fixture = try await makeFixture()
-            fixture.manager.activeWorkspace = fixture.workspaceA
-            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
-            let competitor = try await makeCompetingClient(fixture)
-            let successorSessionID = UUID()
-            var competingCommitError: Error?
-            var dispatchedRevision: UInt64?
-            fixture.manager.setAgentAdmissionRecoveryReplacementDispatchHandlerForTesting { workspaceID, revision in
-                XCTAssertEqual(workspaceID, fixture.workspaceA.id)
-                dispatchedRevision = revision
-                do {
-                    _ = try await self.commitCanonicalSuccessor(
-                        client: competitor,
-                        fixture: fixture,
-                        sessionID: successorSessionID,
-                        marker: "replacement CAS successor"
-                    )
-                } catch {
-                    competingCommitError = error
+        func testCASConflictReconcilesDurableSuccessorBeforeOrdinarySave() async throws {
+            for isReplacement in [true, false] {
+                let label = isReplacement ? "replacement" : "save"
+                let fixture = try await makeFixture()
+                fixture.manager.activeWorkspace = fixture.workspaceA
+                fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
+                let competitor = try await makeCompetingClient(fixture)
+                let successorSessionID = UUID()
+                var competingCommitError: Error?
+                var intercepted = false
+                if isReplacement {
+                    fixture.manager.setAgentAdmissionRecoveryReplacementDispatchHandlerForTesting { workspaceID, _ in
+                        XCTAssertEqual(workspaceID, fixture.workspaceA.id, label)
+                        intercepted = true
+                        do {
+                            _ = try await self.commitCanonicalSuccessor(
+                                client: competitor,
+                                fixture: fixture,
+                                sessionID: successorSessionID,
+                                marker: "\(label) CAS successor"
+                            )
+                        } catch {
+                            competingCommitError = error
+                        }
+                        return nil
+                    }
+                } else {
+                    fixture.manager.setAgentAdmissionRecoveryWorkingCommitHandlerForTesting { workspaceID, owned in
+                        XCTAssertEqual(workspaceID, fixture.workspaceA.id, label)
+                        intercepted = true
+                        do {
+                            let successor = try await self.commitCanonicalSuccessor(
+                                client: competitor,
+                                fixture: fixture,
+                                sessionID: successorSessionID,
+                                marker: "\(label) CAS successor"
+                            )
+                            XCTAssertGreaterThan(successor.revisions.workingRevision, owned.revision, label)
+                        } catch {
+                            competingCommitError = error
+                        }
+                        return true
+                    }
                 }
-                return nil
+
+                let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
+
+                XCTAssertNil(competingCommitError, label)
+                XCTAssertTrue(intercepted, label)
+                XCTAssertEqual(outcome, .ownershipChanged, label)
+                try assertSuccessorProjection(
+                    fixture,
+                    sessionID: successorSessionID,
+                    marker: "\(label) CAS successor"
+                )
+                try await publishOrdinarySuccessorEdit(
+                    fixture,
+                    successorSessionID: successorSessionID,
+                    marker: "ordinary save after \(label) conflict"
+                )
             }
-
-            let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
-
-            XCTAssertNil(competingCommitError)
-            XCTAssertNotNil(dispatchedRevision)
-            XCTAssertEqual(outcome, .ownershipChanged)
-            try assertSuccessorProjection(
-                fixture,
-                sessionID: successorSessionID,
-                marker: "replacement CAS successor"
-            )
-            try await publishOrdinarySuccessorEdit(
-                fixture,
-                successorSessionID: successorSessionID,
-                marker: "ordinary save after replacement conflict"
-            )
-        }
-
-        func testSaveCASConflictReconcilesDurableSuccessorBeforeOrdinarySave() async throws {
-            let fixture = try await makeFixture()
-            fixture.manager.activeWorkspace = fixture.workspaceA
-            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
-            let competitor = try await makeCompetingClient(fixture)
-            let successorSessionID = UUID()
-            var competingCommitError: Error?
-            var interceptedWorkingCommit: AgentAdmissionRecoveryWorkingCommit?
-            fixture.manager.setAgentAdmissionRecoveryWorkingCommitHandlerForTesting { workspaceID, owned in
-                XCTAssertEqual(workspaceID, fixture.workspaceA.id)
-                interceptedWorkingCommit = owned
-                do {
-                    let successor = try await self.commitCanonicalSuccessor(
-                        client: competitor,
-                        fixture: fixture,
-                        sessionID: successorSessionID,
-                        marker: "save CAS successor"
-                    )
-                    XCTAssertGreaterThan(successor.revisions.workingRevision, owned.revision)
-                } catch {
-                    competingCommitError = error
-                }
-                return true
-            }
-
-            let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
-
-            XCTAssertNil(competingCommitError)
-            XCTAssertNotNil(interceptedWorkingCommit)
-            XCTAssertEqual(outcome, .ownershipChanged)
-            try assertSuccessorProjection(
-                fixture,
-                sessionID: successorSessionID,
-                marker: "save CAS successor"
-            )
-            try await publishOrdinarySuccessorEdit(
-                fixture,
-                successorSessionID: successorSessionID,
-                marker: "ordinary save after save conflict"
-            )
         }
 
         func testRecoveryUsesDeterministicReplacementWhenProvisionalTabIsOnlyTab() async throws {

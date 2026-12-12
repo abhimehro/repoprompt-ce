@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 import RepoPromptProcess
 import RepoPromptSettingsCore
@@ -24,6 +25,11 @@ struct AgentMCPStartWorktreeCoordinator {
             case create
         }
 
+        enum Target: Equatable {
+            case newSession
+            case existingSession
+        }
+
         static let argumentKeys: Set<String> = [
             "worktree",
             "worktree_id",
@@ -46,7 +52,13 @@ struct AgentMCPStartWorktreeCoordinator {
         let label: String?
         let color: String?
         let allowExternalPath: Bool
-        let inheritParentWorktreeBindings: Bool
+        let requestedParentInheritance: Bool?
+
+        /// A start can populate a new child from its parent. A restart keeps the existing
+        /// execution location unless the caller explicitly requests inheritance.
+        func inheritsParentWorktreeBindings(for target: Target) -> Bool {
+            !hasExplicitWorktreeArgs && (requestedParentInheritance ?? (target == .newSession))
+        }
 
         var hasExplicitWorktreeArgs: Bool {
             switch mode {
@@ -112,10 +124,10 @@ struct AgentMCPStartWorktreeCoordinator {
         let label = AgentMCPToolHelpers.normalizedString(args["worktree_label"])
         let color = AgentMCPToolHelpers.normalizedString(args["worktree_color"])
         let allowExternalPath = AgentMCPToolHelpers.parseBool(args["allow_external_worktree_path"]) ?? false
-        let inheritParentWorktreeBindings = try parseOptionalBool(
+        let requestedParentInheritance = try parseOptionalBool(
             args["inherit_worktree"],
             name: "inherit_worktree"
-        ) ?? true
+        )
         if let color, !GlobalSettingsStore.isValidWorktreeColorHex(color) {
             throw MCPError.invalidParams("worktree_color must be a valid #RRGGBB value.")
         }
@@ -155,7 +167,7 @@ struct AgentMCPStartWorktreeCoordinator {
             label: label,
             color: color,
             allowExternalPath: allowExternalPath,
-            inheritParentWorktreeBindings: inheritParentWorktreeBindings
+            requestedParentInheritance: requestedParentInheritance
         )
     }
 
@@ -584,7 +596,7 @@ struct AgentMCPStartWorktreeCoordinator {
         sessionID: UUID,
         expectedOwnerBindingGeneration: UInt64,
         startupContext: WorktreeStartupContext?
-    ) async throws -> GitWorktreeCreateResult {
+    ) async throws -> WorkspaceGitWorktreeCreateResult {
         let existingWorktrees = try await vcsService.listGitWorktrees(at: context.repo.rootURL)
         let mainRootPath = existingWorktrees.first(where: \.isMain)?.path ?? context.repo.rootPath
         let plan = try GitWorktreeDefaultPathPlanner.plan(
@@ -667,7 +679,7 @@ struct AgentMCPStartWorktreeCoordinator {
         } else {
             nil
         }
-        let result: GitWorktreeCreateResult
+        let result: WorkspaceGitWorktreeCreateResult
         #if DEBUG
             result = try await WorktreeStartupInstrumentation.currentBenchmarkMetricTagTaskLocal.withValue(benchmarkMetricTag) {
                 try await vcsService.createGitWorktreeWithResult(

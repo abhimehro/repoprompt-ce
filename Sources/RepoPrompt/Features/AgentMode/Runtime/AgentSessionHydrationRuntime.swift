@@ -1,15 +1,10 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
-struct AgentPersistentBindingTransitionToken: Equatable {
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier
-    let binding: AgentPersistentSessionBindingIdentity?
-    let transitionGeneration: UInt64
-    let sourceItemsRevision: Int
-
+extension AgentPersistentBindingTransitionToken {
     @MainActor
     func matches(_ session: AgentTabSession) -> Bool {
         session.tabID == tabID && ObjectIdentifier(session) == sessionIdentity
@@ -134,7 +129,14 @@ enum AgentSessionHydrationRuntime {
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
             guard session.qualifiedRestorationReadiness.isAuthoritative else { return false }
             session.hasLoadedPersistedState = true
-            attempt.writer.scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
+            let scope = attempt.writer.scope
+            scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
+            if attempt.ownsBinding, session.oversight.periodicIdleWakeEnabled,
+               let runtime = scope.linkExecution,
+               let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
+            {
+                runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+            }
             return true
         }
     }
@@ -214,6 +216,7 @@ enum AgentSessionHydrationRuntime {
         session.oversight.routineWakeIntervalEnabled = persisted.routineWakeIntervalEnabled
         session.oversight.routineWakeIntervalSeconds = AgentSessionLinkRoutineWakeInterval.normalized(persisted.routineWakeIntervalSeconds)
         session.oversight.periodicIdleWakeEnabled = persisted.periodicIdleWakeEnabled
+        session.oversight.periodicIdleWakeAllowsStandalone = persisted.periodicIdleWakeAllowsStandalone == true
         session.oversight.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(persisted.periodicIdleWakeIntervalSeconds)
     }
 
@@ -259,10 +262,30 @@ enum AgentSessionHydrationRuntime {
         session.setItemsSilently(payload.canonicalLiveItems, reason: .persistedSessionHydration)
         // Replacement may sanitize raw tool payloads. There is no suspension or competing
         // writer between it and this application of the matching prepared transcript.
-        AgentSessionTranscriptRuntime.apply(payload.builtPresentation, to: session)
+        // The prepared presentation was built from the restored fields and the import policy,
+        // not from the session's pre-hydration fields. A later mutation invalidates this proof.
+        let preparedSyncState: AgentDerivedTranscriptSyncState? = if payload.canReusePreparedTranscript {
+            .init(
+                sourceItemsRevision: session.sourceItemsRevision,
+                nextSequenceIndex: payload.transcript.nextSequenceIndex,
+                runState: payload.normalizedRunState,
+                selectedAgent: payload.normalizedSelection.agent,
+                hidePendingQuestionToolCall: payload.preparedWithPendingQuestionUI,
+                projectionProtection: payload.builtPresentation.projectionProtection
+            )
+        } else {
+            nil
+        }
+        AgentSessionTranscriptRuntime.apply(
+            payload.builtPresentation,
+            preparedHydrationSyncState: preparedSyncState,
+            to: session
+        )
+        if !payload.canReusePreparedTranscript { session.derivedTranscriptSyncState = nil }
         session.hasSentFirstMessage = payload.transcript.turns.contains { $0.request != nil }
         session.parentSessionID = persisted.parentSessionID
         session.createdByOverseerSessionID = persisted.createdByOverseerSessionID
+        session.ownedSubagentOf = persisted.ownedSubagentOf
         // The index wins when placement changed while the payload was being read.
         session.organizationalParentID = indexedPlacement?.organizationalParentID ?? persisted.organizationalParentID
         session.delegationScopeID = indexedPlacement?.delegationScopeID ?? persisted.delegationScopeID

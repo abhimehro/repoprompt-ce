@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -600,7 +601,7 @@ final class OracleLaneCoverageTests: XCTestCase {
     @MainActor
     func testOversizedGroupSummariesKeepIncompleteCardOutcomeWithoutInventingCoverage() async throws {
         let composition = WindowStateCompositionFactory.make(
-            windowID: -9820, deferredInitialAgentSystemWorkspaceRefresh: true, sharedMCPService: MCPService()
+            windowID: -9820, sharedMCPService: MCPService()
         )
         await composition.workspaceManager.awaitInitialized()
         defer {
@@ -675,7 +676,7 @@ final class OracleLaneCoverageTests: XCTestCase {
         let workspace = WorkspaceModel(name: "Oracle disk fixture", repoPaths: [], customStoragePath: storage)
         defer { try? FileManager.default.removeItem(at: storage) }
         let composition = WindowStateCompositionFactory.make(
-            windowID: -9821, deferredInitialAgentSystemWorkspaceRefresh: true, sharedMCPService: MCPService()
+            windowID: -9821, sharedMCPService: MCPService()
         )
         await composition.workspaceManager.awaitInitialized()
         defer {

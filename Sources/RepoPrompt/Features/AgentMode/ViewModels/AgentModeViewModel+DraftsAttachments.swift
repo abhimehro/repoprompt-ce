@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
 @MainActor
@@ -32,6 +33,7 @@ extension AgentModeViewModel {
     /// newer typing here (with `.replaceAlways` delivery) so back-to-back
     /// rejections each restore exactly once even when restoration events
     /// coalesce in the UI.
+    @discardableResult
     func restoreRejectedManualSubmissionComposerState(
         repromptedText: String? = nil,
         tabID: UUID,
@@ -41,20 +43,24 @@ extension AgentModeViewModel {
         taggedFiles: [AgentTaggedFileAttachment],
         selectedWorkflow workflow: AgentWorkflowDefinition?,
         selectedWorkflowMutationGeneration: UInt64?,
-        message: String
-    ) {
+        message: String,
+        scope: AgentSessionRuntimeStore.Scope? = nil
+    ) -> Bool {
+        let scope = scope ?? runtimeSessionStore
         guard tabID == session.tabID,
-              draftRuntime.restoreRejectedSubmission(
+              scope.drafts.restoreRejectedSubmission(
                   session: session, draftText: draftText, attachments: attachments, taggedFiles: taggedFiles,
                   workflow: workflow, workflowMutationGeneration: selectedWorkflowMutationGeneration, message: message
-              ) else { return }
+              ) else { return false }
+        guard runtimeSessionStore === scope else { return true }
         if tabID == currentTabID { selectedWorkflow = session.selectedWorkflow }
         if let repromptedText {
             repromptUIStore.recoveries[tabID] = .init(
                 text: repromptedText, originalDraft: draftText, reason: message,
-                draftAtInvalidation: draftRuntime.text(for: tabID)
+                draftAtInvalidation: scope.drafts.text(for: tabID)
             )
         }
+        return true
     }
 
     /// Withdraws a run's initial user turn that a route-verification refusal kept from ever reaching
@@ -551,9 +557,14 @@ extension AgentModeViewModel {
               session.activeAgentSessionID == agentSessionID,
               let workspaceDirectory = attachmentWorkspaceDirectoryURL()
         else { return [] }
-        let storagePrefix = AgentAttachmentStore.managedStorageRootURL(for: workspaceDirectory).path + "/"
-        // Earlier turns' images now live in this session's own retained folder.
-        let retainedStore = sessionAttachmentsRootURL().map { AgentSessionAttachmentStore(rootURL: $0) }
+        return Self.oracleAuthorizedAttachmentPaths(session: session, agentSessionID: agentSessionID, location: .init(
+            workspaceDirectory: workspaceDirectory, retainedRoot: sessionAttachmentsRootURL()
+        ))
+    }
+
+    static func oracleAuthorizedAttachmentPaths(session: AgentTabSession, agentSessionID: UUID, location: AgentSessionAttachmentLocation) -> [String] {
+        let storagePrefix = AgentAttachmentStore.managedStorageRootURL(for: location.workspaceDirectory).path + "/"
+        let retainedStore = location.retainedRoot.map { AgentSessionAttachmentStore(rootURL: $0) }
 
         var candidates: [AgentFileAttachment] = []
         switch session.attachmentTurnState {

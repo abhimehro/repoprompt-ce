@@ -21,13 +21,20 @@ final class AppDeepLinkRouter {
 
     private let windowStatesManager: WindowStatesManager
     private var workspaceRoutesInFlight: Set<UUID> = []
+    private let oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)?
+    private lazy var oversightConfirmation = AppOversightConfirmation(manager: windowStatesManager)
 
     private init() {
         windowStatesManager = WindowStatesManager.shared
+        oversightPreview = nil
     }
 
-    init(windowStatesManager: WindowStatesManager) {
+    init(
+        windowStatesManager: WindowStatesManager,
+        oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)? = nil
+    ) {
         self.windowStatesManager = windowStatesManager
+        self.oversightPreview = oversightPreview
     }
 
     func route(url: URL) async {
@@ -40,11 +47,17 @@ final class AppDeepLinkRouter {
             await routeLegacyURL(legacyURL, preferredWindow: preferredLegacyWindow)
         case let .route(.agentSession(route)):
             await routeAgentSession(route, sourceURL: url)
+        case let .route(.agentOversight(operations)):
+            if let oversightPreview {
+                await oversightPreview(operations)
+            } else {
+                await oversightConfirmation.present(operations, showPanel: true)
+            }
         case .invalidScopedRoute:
             NSApp.activate(ignoringOtherApps: true)
         case let .route(.workspace(route)):
             await routeWorkspace(route, sourceURL: url)
-        case .invalidWorkspaceRoute, .unsupported:
+        case .invalidOversightRoute, .invalidWorkspaceRoute, .unsupported:
             return
         }
     }
@@ -58,7 +71,7 @@ final class AppDeepLinkRouter {
         switch route {
         case let .agentSession(agentRoute):
             await self.route(notificationRoute: agentRoute)
-        case .workspace:
+        case .workspace, .agentOversight:
             return
         case .legacyURL:
             NSApp.activate(ignoringOtherApps: true)
@@ -85,8 +98,10 @@ final class AppDeepLinkRouter {
         _ = await self.route(agentSession: route)
     }
 
-    func route(agentSession route: AgentSessionDeepLinkRoute) async -> AgentSessionRouteResult {
-        await routeAgentSession(route, sourceURL: nil)
+    func route(
+        agentSession route: AgentSessionDeepLinkRoute, canReadRunningTranscript: Bool = false
+    ) async -> AgentSessionRouteResult {
+        await routeAgentSession(route, sourceURL: nil, canReadRunningTranscript: canReadRunningTranscript)
     }
 
     func routeLoadedAgentSession(sessionID: UUID) async {
@@ -346,6 +361,8 @@ final class AppDeepLinkRouter {
         }
         guard workspaceRoutesInFlight.insert(id).inserted else { return }
         defer { workspaceRoutesInFlight.remove(id) }
+        await windowStatesManager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: id)
+        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
 
         func isShowing(_ window: WindowState) -> Bool {
             !window.isClosing && window.workspaceManager.isInitialized && !window.workspaceManager.isSwitchingWorkspace
@@ -383,16 +400,15 @@ final class AppDeepLinkRouter {
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
         }, open: { (workspace: WorkspaceModel) -> WindowState? in
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
-                deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: id
+                matchingRestoreWorkspaceID: id
             ) else { return nil }
-            defer { opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
-            await opened.workspaceManager.awaitInitialized()
+            await opened.awaitWorkspaceRoutingReadiness()
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             guard !windowStatesManager.isTerminating, !Task.isCancelled, !opened.isClosing,
                   windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
             if let existing = matchingWindow() { return existing }
             if !isShowing(opened) {
-                if let current = opened.workspaceManager.activeWorkspace, !current.isSystemWorkspace || !current.repoPaths.isEmpty {
+                if opened.workspaceManager.activeWorkspace != nil {
                     return nil
                 }
                 guard await (opened.workspaceManager.requestWorkspaceSwitch(
@@ -446,7 +462,9 @@ final class AppDeepLinkRouter {
     }
 
     @discardableResult
-    private func routeAgentSession(_ route: AgentSessionDeepLinkRoute, sourceURL: URL?) async -> AgentSessionRouteResult {
+    private func routeAgentSession(
+        _ route: AgentSessionDeepLinkRoute, sourceURL: URL?, canReadRunningTranscript: Bool = false
+    ) async -> AgentSessionRouteResult {
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
         guard !liveWindows.isEmpty else {
             if let sourceURL {
@@ -461,9 +479,29 @@ final class AppDeepLinkRouter {
             await window.workspaceManager.awaitInitialized()
         }
         await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: route.workspaceID)
+        await windowStatesManager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: route.workspaceID)
+        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return .workspaceUnavailable }
         return await Self.routeAgentSessionTarget(route, candidates: { () -> [AgentSessionCandidate<WindowState>] in
             guard !self.windowStatesManager.isTerminating else { return [] }
             let windows = self.windowStatesManager.allWindows.filter { !$0.isClosing }
+            // A notification's window is a hint. Resolve the exact live binding
+            // before focusing or switching anything, including after a catalog await.
+            if let sessionID = route.sessionID {
+                let evidence = AgentSessionCarrierResolver.capture(
+                    windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: true
+                )
+                guard evidence.agrees(sessionID: sessionID, workspaceID: route.workspaceID) else { return [] }
+                if let owner = evidence.presenter(
+                    sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID
+                ) {
+                    let window = owner.location.window
+                    let manager = window.workspaceManager
+                    guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
+                          !window.hasUnfinishedRestoreExecution, let workspace = manager.activeWorkspace
+                    else { return [.unready] }
+                    return [.showing(window, workspace)]
+                }
+            }
             let preferred = windows.first { $0.windowID == route.windowID }
             let ordered = preferred.map { [$0] } ?? []
             return (ordered + windows.filter { $0 !== preferred }).compactMap { window in
@@ -488,7 +526,7 @@ final class AppDeepLinkRouter {
                 preserveUnreadableDocument: false
             )
         }, navigate: { window, workspace in
-            await window.routeToAgentSession(route, validatedWorkspace: workspace)
+            await window.routeToAgentSession(route, validatedWorkspace: workspace, canReadRunningTranscript: canReadRunningTranscript)
         })
     }
 

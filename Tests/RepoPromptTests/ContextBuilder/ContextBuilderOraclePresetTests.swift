@@ -11,7 +11,7 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
     func testOraclePresetAcceptsGeneratingResponseTypesAndRejectsContextOnlyRuns() throws {
         for responseType in [ContextBuilderResponseType.plan, .question, .review] {
             XCTAssertEqual(
-                try MCPContextBuilderToolProvider.parseOraclePreset(
+                try MCPContextBuilderRequest.parseOraclePreset(
                     .string("  Deep Review  "),
                     responseType: responseType
                 ),
@@ -21,7 +21,7 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
 
         for responseType in [ContextBuilderResponseType?.none, .some(.clarify)] {
             XCTAssertThrowsError(
-                try MCPContextBuilderToolProvider.parseOraclePreset(
+                try MCPContextBuilderRequest.parseOraclePreset(
                     .string("Deep Review"),
                     responseType: responseType
                 )
@@ -33,7 +33,7 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
         let oversized = String(repeating: "x", count: OracleRosterContract.maximumModelIdentifierLength + 1)
         for value in [Value.int(1), .string("   "), .string(oversized)] {
             XCTAssertThrowsError(
-                try MCPContextBuilderToolProvider.parseOraclePreset(value, responseType: .plan)
+                try MCPContextBuilderRequest.parseOraclePreset(value, responseType: .plan)
             )
         }
     }
@@ -125,7 +125,6 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
     func testNonfocusedActiveWorkspaceSinglePersistsCapturedAuthorityForContinuation() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9330,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService()
         )
         await composition.workspaceManager.awaitInitialized()
@@ -266,7 +265,7 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
         let store = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json")))
         store.setMCPAutoStart(false, commit: false)
         let composition = WindowStateCompositionFactory.make(
-            windowID: -9331, deferredInitialAgentSystemWorkspaceRefresh: true,
+            windowID: -9331,
             sharedMCPService: MCPService(), settingsStore: store
         )
         await composition.workspaceManager.awaitInitialized()
@@ -344,12 +343,12 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(builtin.configuration.generatedResponseAuthority.execution).reconciliationGuidance)
     }
 
-    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleViewModel.OracleSendTabContext {
-        OracleViewModel.OracleSendTabContext(
+    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleSendTabContext {
+        OracleSendTabContext(
             tabID: tabID,
             workspaceID: workspaceID,
             activationPolicy: .background,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            packaging: OracleSendPackagingContext(
                 sourceTabID: tabID,
                 sourceWorkspaceID: workspaceID,
                 sourceSelectionRevision: 0,

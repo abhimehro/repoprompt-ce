@@ -1,10 +1,9 @@
 import Foundation
-import JSONSchema
 import MCP
-import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptRegexCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
@@ -250,83 +249,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
     }
 
     private func fileActionsTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.fileActions,
-            freshnessPolicy: .providerManaged,
-            description: """
-            Create, delete, or move files.
-
-            **Always use absolute paths** for every `path` / `new_path` argument.
-
-            **Actions**:
-            - `create`: Create file with `content`. New files are auto-selected.
-              - `if_exists`: "error" (default) | "overwrite"
-            - `delete`: Move file or folder to the macOS Trash. Recoverable from Finder Trash until emptied.
-            - `move`: Rename/move to `new_path`. Fails if destination exists. Selection state transfers with file.
-
-            **Path handling**:
-            - Absolute paths only for `path` and `new_path`.
-            - Missing parent directories are created automatically.
-
-            **Examples**:
-            - Create: `{"action":"create","path":"/Users/me/project/src/new.swift","content":"// code"}`
-            - Overwrite: `{"action":"create","path":"/Users/me/project/src/file.swift","content":"// new","if_exists":"overwrite"}`
-            - Delete: `{"action":"delete","path":"/Users/me/project/old.swift"}` moves the item to Trash.
-            - Move: `{"action":"move","path":"/Users/me/project/old.swift","new_path":"/Users/me/project/renamed.swift"}`
-            """,
-            annotations: .repoPromptLocalDestructive,
-            inputSchema: .object(
-                properties: [
-                    "action": .string(description: "Operation to perform", enum: ["create", "delete", "move"]),
-                    "operation_id": .string(description: "Optional caller-stable correlation ID echoed in the mutation acknowledgement; not a deduplication or status lookup key"),
-                    "path": .string(description: "File path"),
-                    "content": .string(description: "File content (for create)"),
-                    "new_path": .string(description: "New path (for move)"),
-                    "if_exists": .string(description: "Behavior if the file already exists (for create)", enum: ["error", "overwrite"])
-                ],
-                required: ["action", "path"]
-            )
-        ) { [self] _, args in
-            try Task.checkCancellation()
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsPreMutationChecks)
-            guard let action = args["action"]?.stringValue,
-                  let path = args["path"]?.stringValue
-            else { throw MCPError.invalidParams("missing required fields") }
-
-            let content = args["content"]?.stringValue
-            let newPath = args["new_path"]?.stringValue
-            let ifExists = args["if_exists"]?.stringValue?.lowercased() ?? "error"
-            let suppliedOperationID = args["operation_id"]?.stringValue?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let operationID = suppliedOperationID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsPreMutationChecks, transition: .completed)
-            try Task.checkCancellation()
-
-            let reply: ToolResultDTOs.FileActionReply
-            do {
-                let acknowledgement = try await dependencies.files.performFileAction(action, path, content, newPath, ifExists, operationID)
-                reply = ToolResultDTOs.FileActionReply(
-                    status: "ok",
-                    action: action,
-                    path: path,
-                    newPath: newPath,
-                    warning: acknowledgement.warning,
-                    operationID: acknowledgement.operationID,
-                    mutationState: acknowledgement.mutationState,
-                    freshness: acknowledgement.freshness
-                )
-            } catch let failure as MCPMutationRetryableFailure {
-                reply = ToolResultDTOs.FileActionReply.retryableFailure(
-                    action: action,
-                    path: path,
-                    newPath: newPath,
-                    failure: failure
-                )
-            }
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsReplyConstruction)
-            let value = try Value(reply)
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsReplyConstruction, transition: .completed)
-            return value
+        runtime.canonicalTool(name: MCPWindowToolName.fileActions, freshnessPolicy: .providerManaged) { [self] _, args in
+            try await MCPFileActionExecution.reply(args: args, perform: dependencies.files.performFileAction)
         }
     }
 
@@ -506,10 +430,13 @@ final class MCPFileToolProvider: MCPAppToolProviding {
     static func executeDomainRead(args: [String: Value], tree authority: FileTreeAuthority) async throws -> Value {
         do {
             try await authority.validate()
-            return try await executeGetFileTree(args: args, authority: authority)
+            let result = try await executeGetFileTree(args: args, authority: authority)
+            try Task.checkCancellation()
+            return result
         } catch is CancellationError {
             throw CancellationError()
         } catch let failure as MCPFileToolAuthorityFailure {
+            try Task.checkCancellation()
             return try authorityFailureValue(toolName: MCPWindowToolName.getFileTree, args: args, failure: failure)
         }
     }

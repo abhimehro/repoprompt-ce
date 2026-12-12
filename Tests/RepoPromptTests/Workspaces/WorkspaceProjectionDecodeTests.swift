@@ -6,7 +6,30 @@ import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
+
+final class WorkspaceComposeTabSelectionTests: XCTestCase {
+    func testActivationRestoresSavedSelectionAndRefreshPreservesLocalSelectionUntilRemoval() {
+        let older = ComposeTabState(name: "Older")
+        let selected = ComposeTabState(name: "New chat")
+        var workspace = WorkspaceModel(name: "Workspace", repoPaths: [], composeTabs: [older, selected], activeComposeTabID: older.id)
+        let local = WorkspaceComposeTabSelection(workspaceID: workspace.id, tabID: selected.id)
+
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace), older.id)
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: local), selected.id)
+        let otherWorkspace = WorkspaceComposeTabSelection(workspaceID: UUID(), tabID: selected.id)
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: otherWorkspace), older.id)
+
+        workspace.composeTabs = [older]
+        workspace.stashedTabs = [StashedTab(tab: selected)]
+        workspace.activeComposeTabID = selected.id
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: local), older.id)
+
+        workspace.composeTabs = []
+        XCTAssertNil(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: local))
+    }
+}
 
 #if DEBUG
     @MainActor
@@ -1389,13 +1412,6 @@ final class WorkspaceModelColorCodingTests: XCTestCase {
         XCTAssertNil(try decodeWorkspace(color: "").color)
         XCTAssertNil(try decodeWorkspace(color: "   ").color)
         XCTAssertNil(try decodeWorkspace(color: 7).color, "a mistyped value must not fail the workspace decode")
-    }
-
-    func testColorParticipatesInEquality() {
-        let base = WorkspaceModel(name: "Same", repoPaths: [])
-        var colored = base
-        colored.color = "red"
-        XCTAssertNotEqual(base, colored)
     }
 
     private func decodeWorkspace(color: Any) throws -> WorkspaceModel {

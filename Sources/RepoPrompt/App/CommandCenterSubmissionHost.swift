@@ -35,11 +35,10 @@ enum CommandCenterSubmissionHost {
 
     static func owner(_ id: CommandCenterSessionRow.ID) -> AgentSessionCarrierResolver.RuntimeOwner? {
         let census = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.sessionRuntimeWindows, sessionIDs: [id.sessionID], includeRuntimeOwners: true
+            windows: WindowStatesManager.shared.allWindows, sessionIDs: [id.sessionID], includeRuntimeOwners: true
         )
-        guard !census.ambiguousSessionIDs.contains(id.sessionID), !census.replicatedSessionIDs.contains(id.sessionID),
-              census.isCurrent(), let owner = census.uniqueRuntimeOwners[id.sessionID],
-              owner.location.workspaceID == id.workspaceID, SessionAdminWindows.isCurrent(owner) else { return nil }
+        guard let owner = census.presenter(sessionID: id.sessionID, workspaceID: id.workspaceID),
+              SessionAdminWindows.isCurrent(owner) else { return nil }
         return owner
     }
 
@@ -53,14 +52,19 @@ enum CommandCenterSubmissionHost {
               !window.isClosing, window.workspaceManager.activeWorkspaceID == row.workspaceID,
               window.agentModeViewModel.canPerformDirectSidebarCommand(workspaceID: row.workspaceID)
         else { return false }
-        return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+        let actual = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID)
+        return matchesPresentedEndpoint(actual, expected: endpoint, in: window)
     }
 
     @discardableResult
     static func edit(_ row: CommandCenterSessionRow, _ edit: SidebarEdit) -> Bool {
         guard canEdit(row), case let .live(endpoint, _, _) = row.provenance,
               let owner = owner(row.id), owner.location.window.windowID == endpoint.windowID,
-              owner.location.window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              matchesPresentedEndpoint(
+                  owner.location.window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID),
+                  expected: endpoint,
+                  in: owner.location.window
+              ),
               CommandCenterConversationHost.source(for: owner).isCurrent()
         else { return false }
         let prompt = owner.location.window.promptManager
@@ -69,6 +73,22 @@ enum CommandCenterSubmissionHost {
         case let .rename(name): prompt.renameComposeTab(endpoint.tabID, to: name)
         }
         return true
+    }
+
+    private static func matchesPresentedEndpoint(
+        _ actual: DomainAgentSessionLinkEndpointIdentity?,
+        expected: DomainAgentSessionLinkEndpointIdentity,
+        in window: WindowState
+    ) -> Bool {
+        guard let actual else { return false }
+        let validWindowID = actual.windowID == expected.windowID
+            || (expected.windowID == window.windowID && actual.windowID == window.agentModeViewModel.runtimeHost.routeID)
+        return validWindowID
+            && actual.workspaceID == expected.workspaceID
+            && actual.tabID == expected.tabID
+            && actual.sessionID == expected.sessionID
+            && actual.persistentBindingGeneration == expected.persistentBindingGeneration
+            && actual.bindingTransitionGeneration == expected.bindingTransitionGeneration
     }
 
     static func endpoint(_ owner: AgentSessionCarrierResolver.RuntimeOwner) -> CommandCenterSendCoordinator.Endpoint {

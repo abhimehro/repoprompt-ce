@@ -1,3 +1,5 @@
+import RepoPromptDesignSystem
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 /// Compact, font‑scale aware workspace picker.
@@ -96,8 +98,7 @@ struct WorkspacePickerMenu<Label: View>: View {
             }
 
             if includeSaveActions,
-               let current = workspaceManager.activeWorkspace,
-               !current.isSystemWorkspace
+               workspaceManager.activeWorkspace != nil
             {
                 divider
                 menuRow(title: "Save Workspace (⌘S)", isSelected: false, isDisabled: false) {
@@ -109,8 +110,7 @@ struct WorkspacePickerMenu<Label: View>: View {
                     Task { await workspaceManager.saveAndExitToFallback() }
                 }
             } else if includeExitAction,
-                      let current = workspaceManager.activeWorkspace,
-                      !current.isSystemWorkspace
+                      workspaceManager.activeWorkspace != nil
             {
                 divider
                 menuRow(title: "Exit Workspace", isSelected: false, isDisabled: false) {

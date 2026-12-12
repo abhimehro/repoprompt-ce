@@ -1,9 +1,10 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-extension AgentRunHostChildCreation {
+extension AgentHostSessionCreation {
     /// Drive the shared external-start sequence from the exact provisional writer. The
     /// requesting connection stays on the parent route; the child installs its own MCP policy.
     func start(
@@ -23,6 +24,11 @@ extension AgentRunHostChildCreation {
 
 @MainActor
 enum AgentRunHostStartTransaction {
+    static func requireWorkflow(_ workflow: AgentWorkflowDefinition?, on support: MCPRouteToolSupport, sessionPolicy: AgentWorkflowAvailability.SessionPolicy) throws {
+        do { try AgentWorkflowAvailability.require(workflow, routeToolSupport: support, sessionPolicy: sessionPolicy) }
+        catch let reason as AgentWorkflowAvailability.Reason { throw MCPError.invalidRequest(reason.message) }
+    }
+
     /// Creation and existing targets use the same pending-start owner. The carrier predicate
     /// retains a stricter raw-tab fence for explicitly selected already-bound sessions.
     static func start(
@@ -52,6 +58,11 @@ enum AgentRunHostStartTransaction {
                   stopFence.permitsStart(of: session), session.parentSessionID == expectedParent(),
                   session.operationAdmissionFailureMessage == nil || configured == nil
             else { throw MCPFileToolAuthorityFailure.superseded }
+            try requireWorkflow(
+                workflow,
+                on: host.effectiveWorkflowRouteToolSupport,
+                sessionPolicy: .init(taskLabelKind: selection.resolved.taskLabelKind, isParented: true, isMCPControlled: true)
+            )
         }
         func requireCarrier() async throws {
             let snapshot = try await source.canonicalSnapshot()
@@ -118,7 +129,7 @@ enum AgentRunHostStartTransaction {
                                   id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
                               )) else { throw MCPFileToolAuthorityFailure.superseded }
                         let providerText = workflow?.wrapUserText(
-                            message, includeBuiltInSessionCleanupGuidance: host.modelRouterSettingsStore.showBuiltInWorkflowCleanupGuidance()
+                            message, housekeeping: host.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: host.modelRouterSettingsStore.showBuiltInWorkflowCleanupGuidance())
                         ) ?? message
                         let outcome = await executor.persistAndStartNoncomposerTurn(
                             session: session, tabID: session.tabID, workspaceID: configured.identity.workspaceID,

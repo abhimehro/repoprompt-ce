@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
@@ -76,6 +77,10 @@ struct AgentRunHostAdmission {
             == rootLease.snapshot.document.metadata.canonicalLoadableRepoPathSet
     }
 
+    #if DEBUG
+        static var test_didRequestStartRouting: (() -> Void)?
+    #endif
+
     func resolveStartSelection(
         arguments: [String: Value], resolvedTabID: UUID?, message: String
     ) async throws -> AgentRunMCPToolService.StartSelection {
@@ -90,7 +95,10 @@ struct AgentRunHostAdmission {
             availability: { activation.modelAvailability ?? initialAvailability },
             usageBalancingEnabled: { host.modelRouterSettingsStore.modelRouterConfiguration().usageBalancing.enabled }
         ) { task, baseline, allowUsageBalance in
-            try await routeSubagentTargetIfEnabled(task: task, baseline: baseline, allowUsageBalance: allowUsageBalance)
+            #if DEBUG
+                Self.test_didRequestStartRouting?()
+            #endif
+            return try await routeSubagentTargetIfEnabled(task: task, baseline: baseline, allowUsageBalance: allowUsageBalance)
         }
         try await requireCurrent()
         return selection
@@ -125,22 +133,7 @@ struct AgentRunHostAdmission {
             guard origin.command.identity == source.identity else { throw MCPFileToolAuthorityFailure.superseded }
             let snapshot = origin.lease.snapshot
             let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
-            let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: host.route.workspaceStorageDirectory)
-            let bindings = connection.lookupSource.worktreeBindings
-            let reviewGitContext = await FrozenPromptGitReviewContext.make(
-                workspaceID: workspaceID, workspaceDirectoryPath: directory.path,
-                workspaceRootPaths: snapshot.document.metadata.repoPaths, tabID: tabID, sessionID: sessionID,
-                bindings: bindings, base: "HEAD", store: origin.lease.resources.files
-            )
-            try await origin.requireCurrent()
-            return .captured(.init(
-                sourceTabID: tabID, workspaceID: workspaceID,
-                sourceSelectionRevision: snapshot.contexts.first(where: { $0.metadata.identity.contextID == tabID })?.revisions.workingRevision
-                    ?? snapshot.revisions.workingRevision,
-                promptText: origin.tab.promptText, selection: origin.tab.selection,
-                lookupContext: origin.lookup, reviewGitContext: reviewGitContext,
-                sourceAgentSessionID: sessionID, sourceAgentRunID: runID, sourceWorktreeBindings: bindings
-            ))
+            return try await .captured(origin.freezeOracleReviewSource(workspace: workspace, storageDirectory: host.route.workspaceStorageDirectory))
         } catch {
             return .unavailable(.init(
                 delegationID: UUID(), sourceTabID: tabID, workspaceID: workspaceID,

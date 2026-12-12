@@ -1,8 +1,13 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptMCPToolOutput
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptTestSupport
+import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest
@@ -10,6 +15,158 @@ import XCTest
 #if DEBUG
     @MainActor
     final class ContextBuilderMultiRootDiscoveryTests: XCTestCase {
+        func testCapturedAccountingMatchesPhysicalSelectionAcrossCopyPresets() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(readmeContent: "prefix\nselected line of text\nsuffix") { driver in
+                let store = driver.files.workspaceFileContextStore
+                let context = try await driver.resolve()
+                let roots = await store.rootRefs(scope: context.lookupContext.rootScope)
+                let root = try XCTUnwrap(roots.first)
+                let content = root.standardizedFullPath + "/README.md"
+                let selection = StoredSelection(selectedPaths: [content], slices: [content: [.init(start: 2, end: 2)]], codemapAutoEnabled: false)
+                var snapshot = context.frozenTabContext
+                snapshot.selection = selection
+                let vm = driver.window.promptManager
+                let includes: Set = ["selection", "tokens", "files"]
+                var withoutMaps = BuiltInCopyPresets.standard
+                withoutMaps.codeMapUsage = CodeMapUsage.none
+                for preset in [BuiltInCopyPresets.standard, BuiltInCopyPresets.diffFollowUp, withoutMaps] {
+                    let config = vm.resolvePromptContext(preset, custom: .init())
+                    let capture = CapturedSelectionContext(codeMapsGloballyDisabled: vm.codeMapsGloballyDisabled, config: config, metaText: "", missingMeta: false, duplicatePrompt: vm.duplicateUserInstructionsAtTop, onlyIncludeSelectedRoots: true)
+                    let host = try await capture.render(selection: selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext, reviewGitContext: context.reviewGitContext, include: includes, display: .relative)
+                    func physical() async throws -> ToolResultDTOs.PromptContextDTO {
+                        try await driver.window.mcpServer.buildTabWorkspaceContext(context: snapshot, include: includes, display: .relative, copyPresetOverride: preset)
+                    }
+                    _ = try await physical()
+                    for task in driver.window.mcpServer.mcpVirtualTokenRefreshTasksByTabID[driver.tabID]?.values.map(\.self) ?? [] {
+                        await task.value
+                    }
+                    let window = try await physical()
+                    let rows = try XCTUnwrap(host.selection?.files)
+                    XCTAssertEqual(rows.map(\.tokens), window.selection?.files.map(\.tokens))
+                    XCTAssertEqual(rows.map(\.renderMode), ["slice"])
+                    XCTAssertEqual(host.selection?.totalTokens, window.selection?.totalTokens)
+                    XCTAssertEqual(host.tokenStats?.files, window.tokenStats?.files)
+                    XCTAssertEqual(host.userTokenStats?.files, window.userTokenStats?.files)
+                    XCTAssertEqual(host.selection?.copyPresetProjection, window.selection?.copyPresetProjection)
+                }
+            }
+        }
+
+        func testCapturedCompleteDiffAccountsForTheSelectedRepository() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
+                let store = driver.files.workspaceFileContextStore
+                let unselected = try await driver.resolve()
+                let roots = await store.rootRefs(scope: unselected.lookupContext.rootScope)
+                XCTAssertEqual(roots.count, 2)
+                XCTAssertNil(unselected.reviewGitContext.completeDiffRootPath)
+                let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
+                for root in roots {
+                    let url = URL(fileURLWithPath: root.standardizedFullPath, isDirectory: true)
+                    try git.initializeRepository(at: url)
+                    try git.stage("README.md", at: url)
+                    try git.commit("Initial capture fixture", at: url)
+                }
+                let selectedRoot = try XCTUnwrap(roots.last)
+                let selectedRootURL = URL(fileURLWithPath: selectedRoot.standardizedFullPath, isDirectory: true)
+                try git.write("selected checkout changes\n", to: "README.md", at: selectedRootURL)
+                var snapshot = unselected.frozenTabContext
+                snapshot.selection = StoredSelection(selectedPaths: [selectedRootURL.appendingPathComponent("README.md").path])
+                let context = try await ContextBuilderWorkspaceContext.resolved(
+                    snapshot: snapshot, workspaceID: driver.fixture.workspace.id, parentAgentSessionID: unselected.parentAgentSessionID,
+                    bindings: [], workspaceRepoPaths: driver.fixture.workspace.repoPaths, workspaceDirectoryPath: driver.fixture.base.path,
+                    lookupContext: unselected.lookupContext, store: store
+                )
+                XCTAssertNotNil(context.reviewTargetResolution.availableTarget)
+                let vm = driver.window.promptManager
+                var config = vm.resolvePromptContext(BuiltInCopyPresets.standard, custom: .init())
+                config.gitInclusion = .complete
+                let capture = CapturedSelectionContext(codeMapsGloballyDisabled: true, config: config, metaText: "", missingMeta: false, duplicatePrompt: false, onlyIncludeSelectedRoots: true)
+                let result = try await capture.render(
+                    selection: snapshot.selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext,
+                    reviewGitContext: context.reviewGitContext, include: ["tokens"], display: .relative
+                )
+                let diff = await OraclePromptPackaging.resolveCompleteGitDiff(rootPath: selectedRootURL.path, compareIntent: .uncommittedHEAD)
+                let expected = try XCTUnwrap(diff)
+                XCTAssertTrue(expected.contains("+selected checkout changes"))
+                XCTAssertEqual(result.tokenStats?.git, TokenCalculationService.estimateTokens(for: expected))
+
+                let alias = driver.fixture.base.appendingPathComponent("checkout-alias", isDirectory: true)
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: selectedRootURL)
+                let soleRootScope = WorkspaceLookupContext(rootScope: .validatedSessionBoundWorkspace(canonicalRoots: [selectedRoot], physicalRoots: []), bindingProjection: nil)
+                let deferred = try await ContextBuilderWorkspaceContext.resolved(
+                    snapshot: unselected.frozenTabContext, workspaceID: driver.fixture.workspace.id, parentAgentSessionID: unselected.parentAgentSessionID,
+                    bindings: [], workspaceRepoPaths: [alias.path], workspaceDirectoryPath: driver.fixture.base.path,
+                    lookupContext: soleRootScope, store: store
+                )
+                guard case let .deferred(authority) = deferred.reviewTargetResolution else { return XCTFail("Empty selection should defer review checkout election") }
+                XCTAssertEqual(authority.reviewGitContext, deferred.reviewGitContext)
+                XCTAssertEqual(deferred.reviewGitContext.completeDiffRootPath, selectedRootURL.resolvingSymlinksInPath().standardizedFileURL.path)
+
+                let subfolder = selectedRootURL.appendingPathComponent("docs", isDirectory: true)
+                try git.initializeRepository(at: subfolder)
+                try git.write("nested checkout\n", to: "README.md", at: subfolder)
+                try git.stage("README.md", at: subfolder)
+                try git.commit("Initial nested checkout", at: subfolder)
+                let frozenSubfolder = subfolder.resolvingSymlinksInPath().standardizedFileURL
+                let cachedRepository = await VCSService.shared.resolveRepo(from: frozenSubfolder)
+                XCTAssertEqual(cachedRepository?.rootURL.resolvingSymlinksInPath().standardizedFileURL.path, frozenSubfolder.path)
+                try FileManager.default.moveItem(at: subfolder.appendingPathComponent(".git"), to: git.sandbox.appendingPathComponent("retired-metadata"))
+                let completeParentDiff = await OraclePromptPackaging.resolveCompleteGitDiff(
+                    rootPath: frozenSubfolder.path, compareIntent: .uncommittedHEAD, requiresExactRoot: true
+                )
+                XCTAssertEqual(completeParentDiff, PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage)
+            }
+        }
+
+        func testCodemapViewFiltersRowsSlicesAndTotalsOnMixedSelection() {
+            let rows = ["slice", "full", "codemap"].enumerated().map { index, mode in
+                ToolResultDTOs.SelectedFileInfo(path: mode, tokens: index + 1, renderMode: mode, ranges: nil, isAuto: false, codemapOrigin: nil, copyPreset: nil)
+            }
+            let reply = ToolResultDTOs.SelectionReply(files: rows, totalTokens: 6, status: "ok", blocks: ["body"], fileSlices: [.init(path: "slice", ranges: [])], tokenStats: .init(total: 16, files: 6))
+            let filtered = reply.filtered(view: "codemaps")
+            XCTAssertEqual(filtered.files, [rows[2]])
+            XCTAssertEqual(filtered.totalTokens, 3)
+            XCTAssertEqual(filtered.summary?.codemapCount, 1)
+            XCTAssertEqual(filtered.fileSlices, [])
+            XCTAssertNil(filtered.blocks)
+            XCTAssertEqual(filtered.tokenStats, reply.tokenStats)
+        }
+
+        func testContextOnlyDiscoveryWaitsForInitialDevinAvailability() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
+                let workspaceID = driver.fixture.workspace.id
+                GlobalSettingsStore.shared.setWorkspaceAgentModelsProfile(
+                    workspaceID: workspaceID,
+                    profile: .init(contextBuilderAgentRaw: AgentProviderKind.devin.rawValue)
+                )
+                let context = try await driver.resolve()
+                let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+                var devinInstalled = false
+                let apiSettings = APISettingsViewModel(
+                    aiQueriesService: AIQueriesService(keyManager: keyManager),
+                    keyManager: keyManager,
+                    loadStoredDataOnInit: false,
+                    antigravityRuntimeInstalledProvider: { false },
+                    devinRuntimeInstalledProvider: { devinInstalled }
+                )
+                let promptManager = driver.window.promptManager
+                let previousAPISettings = try XCTUnwrap(promptManager.apiSettingsViewModel)
+                promptManager.setAPISettingsViewModel(apiSettings)
+                defer {
+                    promptManager.setAPISettingsViewModel(previousAPISettings)
+                    apiSettings.prepareForWindowClose()
+                }
+                driver.vm.installRunTestHooks(nil)
+                apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [])
+                XCTAssertFalse(apiSettings.isCLIAvailabilityInitialized)
+                devinInstalled = true
+
+                let authority = try await driver.authority(context)
+                XCTAssertEqual(authority.agentKind, .devin)
+                XCTAssertNil(authority.configuration.generatedResponseAuthority.execution)
+            }
+        }
+
         func testMissingOracleRejectsPlanBeforeDiscoveryAndOffersContextOnlyFallback() async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver(routedRuntime: true) { driver in
                 let settings = GlobalSettingsStore.shared
@@ -227,7 +384,7 @@ import XCTest
                     try await driver.discover(using: connection, loadUnrelatedRoot: false)
                     let before = try driver.promotedSnapshot(for: connection)
                     XCTAssertEqual(before.frozenLookupContext?.rootScope, context.lookupContext.rootScope)
-                    await driver.files.unloadRootFolderPath(driver.fixture.rootPaths[1])
+                    try await driver.removePrimaryRootForReplacement(at: driver.fixture.rootPaths[1])
                     try "REPLACEMENT_SENTINEL_MUST_NOT_LEAK".write(
                         toFile: driver.fixture.rootPaths[1] + "/README.md", atomically: true, encoding: .utf8
                     )
@@ -511,7 +668,7 @@ import XCTest
                     case "accessDenied": driver.manager.rootProbeFailureForTesting = .accessDenied
                     case "loadFailed": driver.manager.rootProbeFailureForTesting = .loadFailed
                     case "wrongKind":
-                        await driver.files.unloadRootFolderPath(rootB)
+                        try await driver.removePrimaryRootForReplacement(at: rootB)
                         try await driver.files.loadFolder(at: URL(fileURLWithPath: rootB), for: driver.fixture.workspace, rootKind: .supplementalSystem)
                     case "partialCoverage":
                         driver.manager.rootReconciliationGateForTesting = { event in
@@ -1417,7 +1574,7 @@ import XCTest
                     completed.fulfill()
                 }
                 try await driver.fixture.awaitGateEvent(entered)
-                await driver.files.unloadRootFolderPath(driver.fixture.rootPaths[1])
+                try await driver.removePrimaryRootForReplacement(at: driver.fixture.rootPaths[1])
                 try await driver.files.loadFolder(at: URL(fileURLWithPath: driver.fixture.rootPaths[1]), for: driver.fixture.workspace)
                 let current = await driver.files.workspaceFileContextStore.primaryRootReadinessObservation(orderedPaths: driver.fixture.rootPaths)
                 XCTAssertNotEqual(current.requestedRoots[1].id, original[1].id)
@@ -1705,7 +1862,7 @@ import XCTest
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
                 let context = try await driver.resolve()
                 let authority = try await driver.authority(context)
-                await driver.files.unloadRootFolderPath(driver.fixture.rootPaths[1])
+                try await driver.removePrimaryRootForReplacement(at: driver.fixture.rootPaths[1])
                 try await driver.files.loadFolder(at: URL(fileURLWithPath: driver.fixture.rootPaths[1]), for: driver.fixture.workspace, freshStart: false)
                 do {
                     _ = try await driver.fixture.perform("stale invocation before registration") {

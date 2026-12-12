@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 #if DEBUG
     import Darwin
     import Foundation
@@ -10,6 +11,50 @@
         private typealias Handover = AgentProviderHandover
         private let date = Date(timeIntervalSince1970: 1_700_000_000)
         private let sessionID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+
+        @MainActor
+        func testProviderSwitchGeometryClearsPillsAndComposerWithoutMovingPills() {
+            let single = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 48, rawOverflow: 45, composerOnlyInset: 45, composerOnlyClearance: 65, statusPillHeight: 28
+            )
+            let multi = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 48, rawOverflow: 69, composerOnlyInset: 61, composerOnlyClearance: 81, statusPillHeight: 42
+            )
+            let expanded = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 48, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129, statusPillHeight: 28
+            )
+            XCTAssertEqual(single.bannerGap, 65)
+            XCTAssertEqual(single.effectiveComposerInset, 113)
+            XCTAssertEqual(single.effectiveTranscriptClearance, 133)
+            XCTAssertEqual(multi.bannerGap, 95)
+            XCTAssertEqual(multi.effectiveComposerInset, 143)
+            XCTAssertEqual(multi.effectiveTranscriptClearance, 163)
+            XCTAssertEqual(expanded.bannerGap, 141)
+            XCTAssertEqual(single.statusPillBottomPadding, 125)
+            XCTAssertEqual(multi.statusPillBottomPadding, 141)
+            for geometry in [single, multi, expanded] {
+                let barAndFooterHeight: CGFloat = 88
+                XCTAssertGreaterThanOrEqual(barAndFooterHeight + geometry.bannerGap, geometry.statusPillBottomPadding + geometry.statusPillHeight)
+                XCTAssertGreaterThanOrEqual(geometry.bannerGap, geometry.rawOverflow)
+            }
+        }
+
+        @MainActor
+        func testProviderSwitchGeometryHiddenBannerResetsToComposerOnlyValues() {
+            let hidden = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 0, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129, statusPillHeight: 42
+            )
+            XCTAssertFalse(hidden.hasBanner)
+            XCTAssertEqual(hidden.bannerGap, 0)
+            XCTAssertEqual(hidden.effectiveComposerInset, 109)
+            XCTAssertEqual(hidden.effectiveTranscriptClearance, 129)
+            let invalid = AgentProviderSwitchComposerGeometry(
+                bannerHeight: .infinity, rawOverflow: -.infinity, composerOnlyInset: .nan, composerOnlyClearance: 10, statusPillHeight: .nan
+            )
+            XCTAssertFalse(invalid.hasBanner)
+            XCTAssertEqual(invalid.effectiveComposerInset, 0)
+            XCTAssertEqual(invalid.effectiveTranscriptClearance, 10)
+        }
 
         @MainActor
         func testTokenEstimateOmitsWindowForCatalogAndAssumedBudgets() {
@@ -943,89 +988,6 @@
                 XCTAssertEqual(fixture.manager.counts.roots, 8)
             }
         }
-
-        func testStartupCatalogFanoutBenchmark() async throws {
-            guard ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1" else {
-                throw XCTSkip("Opt-in component benchmark")
-            }
-            let fixture = try SkillScanFixture()
-            defer { fixture.remove() }
-            for sample in 0 ... 5 {
-                let control = (0 ..< 37).map { _ in fixture.catalog() }
-                let beforeA = fixture.manager.counts
-                let startA = SkillScanInstant()
-                await refreshAll(control, paths: [])
-                let timingA = startA.elapsed()
-                let countsA = fixture.manager.counts - beforeA
-                for catalog in control {
-                    XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fixture.expected(globalOnly: true))
-                }
-                let beforeB = fixture.manager.counts
-                let startB = SkillScanInstant()
-                await refreshAll(control, paths: [fixture.workspace.path])
-                let timingB = startB.elapsed()
-                let countsB = fixture.manager.counts - beforeB
-                assertContents(control, fixture: fixture)
-                XCTAssertEqual(countsA.roots, 148)
-                XCTAssertEqual(countsB.roots, 296)
-                XCTAssertEqual((countsA + countsB).directories, 2368)
-
-                let superseded = (0 ..< 37).map { _ in fixture.catalog() }
-                var replacements: [Task<Void, Never>] = []
-                for catalog in superseded {
-                    catalog.test_beforeSecondRoot = { @MainActor in
-                        catalog.test_beforeSecondRoot = nil
-                        catalog.scheduleRefresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode)
-                        if let replacement = catalog.test_scheduledRefreshTask {
-                            replacements.append(replacement)
-                        }
-                    }
-                }
-                let beforeS = fixture.manager.counts
-                let startS = SkillScanInstant()
-                let originals = superseded.compactMap { catalog in
-                    catalog.scheduleRefresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode)
-                    return catalog.test_scheduledRefreshTask
-                }
-                for task in originals {
-                    await task.value
-                }
-                for task in replacements {
-                    await task.value
-                }
-                let timingS = startS.elapsed()
-                let countsS = fixture.manager.counts - beforeS
-                XCTAssertEqual(originals.count, 37)
-                XCTAssertEqual(replacements.count, 37)
-                assertContents(superseded, fixture: fixture)
-                if sample > 0 {
-                    emit(sample, workload: "control", phase: "A", counts: countsA, timing: timingA, definitions: 32)
-                    emit(sample, workload: "control", phase: "B", counts: countsB, timing: timingB, definitions: 70)
-                    emit(sample, workload: "control", phase: "total", counts: countsA + countsB, timing: timingA + timingB, definitions: 70)
-                    emit(sample, workload: "supersession", phase: "total", counts: countsS, timing: timingS, definitions: 70)
-                }
-            }
-        }
-
-        private func refreshAll(_ catalogs: [AgentSkillCatalog], paths: [String]) async {
-            let tasks = catalogs.map { catalog in
-                Task { await catalog.refresh(workspacePaths: paths, agentKind: .claudeCode) }
-            }
-            for task in tasks {
-                await task.value
-            }
-        }
-
-        private func assertContents(_ catalogs: [AgentSkillCatalog], fixture: SkillScanFixture) {
-            let expected = fixture.expected()
-            for catalog in catalogs {
-                XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), expected)
-            }
-        }
-
-        private func emit(_ sample: Int, workload: String, phase: String, counts: SkillScanCounts, timing: SkillScanTiming, definitions: Int) {
-            print("SKILL_CATALOG_BENCH sample=\(sample) workload=\(workload) phase=\(phase) catalogs=37 root_enum=\(counts.roots) directory_enum=\(counts.directories) exists=\(counts.exists) wall_ms=\(String(format: "%.3f", timing.wall)) cpu_ms=\(String(format: "%.3f", timing.cpu)) definitions_each=\(definitions)")
-        }
     }
 
     private struct SkillScanCounts {
@@ -1127,30 +1089,6 @@
 
         func remove() {
             try? FileManager.default.removeItem(at: root)
-        }
-    }
-
-    private struct SkillScanTiming {
-        let wall: Double
-        let cpu: Double
-
-        static func + (lhs: Self, rhs: Self) -> Self {
-            Self(wall: lhs.wall + rhs.wall, cpu: lhs.cpu + rhs.cpu)
-        }
-    }
-
-    private struct SkillScanInstant {
-        private let wall = ProcessInfo.processInfo.systemUptime
-        private let cpu = Self.cpuMilliseconds()
-
-        func elapsed() -> SkillScanTiming {
-            SkillScanTiming(wall: (ProcessInfo.processInfo.systemUptime - wall) * 1000, cpu: Self.cpuMilliseconds() - cpu)
-        }
-
-        private static func cpuMilliseconds() -> Double {
-            var time = timespec()
-            precondition(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time) == 0)
-            return Double(time.tv_sec) * 1000 + Double(time.tv_nsec) / 1e6
         }
     }
 #endif

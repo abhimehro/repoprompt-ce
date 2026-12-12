@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 import RepoPromptFileSystem
 @testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
@@ -759,7 +760,7 @@ import RepoPromptSettingsCore
             window.workspaceManager.applyDomainWorkspaceProjection(
                 [fallback], fileURLsByWorkspaceID: [:], revisionsByWorkspaceID: [:],
                 digestsByWorkspaceID: [:], healthByWorkspaceID: [:], catalogRevision: 2,
-                preferredActiveWorkspaceID: nil, publicationSequence: UInt64.max
+                preferredActiveWorkspaceID: fallback.id, publicationSequence: UInt64.max
             )
             XCTAssertEqual(window.workspaceManager.activeWorkspaceID, fallback.id)
             XCTAssertFalse(window.workspaceManager.isSwitchingWorkspace)
@@ -947,7 +948,7 @@ import RepoPromptSettingsCore
             let livePreferred = await network.debugPreferredWindowIDForTesting(clientName: clientName, sessionKey: token)
             XCTAssertEqual(livePreferred, w2.windowID)
             // Same order as applicationShouldTerminate: fence first, then the final immediate write.
-            windows.signalTermination()
+            windows.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
             await windows.persistWindowSessionImmediately(reason: "appShouldTerminate")
             let encoded = try Data(contentsOf: sessionURL)
             let final = try JSONDecoder().decode(WindowSessionSnapshot.self, from: encoded)

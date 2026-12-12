@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
@@ -123,7 +124,7 @@ extension AgentRunHostAdmission {
         }
         guard absent(),
               let lookup = try? await AppSavedAgentSessionExecution.resolve(
-                  sessionID, store: activation.authority.store, isStillAuthorized: absent
+                  sessionID, store: activation.authority.store, workspaceID: workspaceID, isStillAuthorized: absent
               ), lookup.target.workspace.id == workspaceID else { throw denial }
         let target = lookup.target
         let workspace = try await canonicalWorkspace()
@@ -275,6 +276,7 @@ extension AgentRunHostAdmission {
         guard let targetHost = scope.executableHost, let executor = scope.linkExecution,
               let endpoint = executor.agentSessionLinkObserverEndpoint(tabID: session.tabID), endpoint.sessionID == target.sessionID
         else { throw MCPError.invalidParams("The requested agent run cannot receive active input.") }
+        try AgentRunHostStartTransaction.requireWorkflow(workflow, on: targetHost.effectiveWorkflowRouteToolSupport, sessionPolicy: session.workflowSessionPolicy)
         let currentInteraction = target.runtime.mcpPendingInteraction(for: session)
         if let currentInteraction, currentInteraction.kind != .instruction {
             throw MCPError.invalidParams("The run is waiting on \(currentInteraction.kind.rawValue). Use agent_run.respond instead.")
@@ -367,7 +369,7 @@ extension AgentRunHostAdmission {
             holdingPreparation = true
             let environment = try captureContinuationProviderEnvironment()
             let prepared = await manager.prepareSavedOversightTarget(
-                sessionID, providerEnvironment: environment, isStillAuthorized: { sourceIsCurrent }
+                sessionID, providerEnvironment: environment, workspaceID: workspaceID, isStillAuthorized: { sourceIsCurrent }
             )
             let restored: AgentSessionRuntimeStore.Writer
             switch prepared {
@@ -388,11 +390,16 @@ extension AgentRunHostAdmission {
 
         let session = initial.command.writer.session
         try AgentSessionMCPRuntime.requireSubscriptionAccountAdmission(session)
+        try AgentRunHostStartTransaction.requireWorkflow(
+            workflow,
+            on: initial.command.writer.scope.executableHost?.effectiveWorkflowRouteToolSupport ?? .none,
+            sessionPolicy: session.workflowSessionPolicy
+        )
         let resident = AgentModeViewModel.isMCPResidentAppOwned(session)
         if resident {
             let shouldWait = AgentMCPToolHelpers.parseBool(args["wait"]) ?? (args["timeout_seconds"] != nil)
             guard !shouldWait else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentWaitError) }
-            let frame = AgentModeViewModel.mcpResidentTaskFrame(text)
+            let frame = AgentMCPResidentTaskEnvelope.frame(text)
             let delivery = try await dispatchControlSteer(initial, text: frame, workflow: workflow, resident: true)
             try await requireReadTargets([initial], operation: .runSteer)
             let snap = residentStatusSnapshot(initial)
@@ -501,7 +508,7 @@ extension AgentRunHostAdmission {
         guard AgentModeViewModel.isMCPResidentAppOwned(session), executor.agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
         else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError) }
         let counts = try executor.mcpResidentLaneStateCounts(
-            for: endpoint, hasOutboundLinks: hasLinks, props: target.command.writer.scope.presentation.monitorPropsByEndpoint[endpoint]
+            for: endpoint, hasOutboundLinks: hasLinks, props: target.command.writer.scope.presentation.monitorProps(for: endpoint)
         )
         return (residentStatusSnapshot(target), AgentModeViewModel.mcpResidentOverseerValue(session: session, endpoint: endpoint, counts: counts))
     }
@@ -533,6 +540,7 @@ extension AgentRunHostAdmission {
         func requireAdmission() async throws {
             try await requireReadTargets([target], operation: .runSteer)
             try AgentSessionMCPRuntime.requireSubscriptionAccountAdmission(session)
+            try AgentRunHostStartTransaction.requireWorkflow(workflow, on: command.writer.scope.executableHost?.effectiveWorkflowRouteToolSupport ?? .none, sessionPolicy: session.workflowSessionPolicy)
         }
         try await requireAdmission()
         let scope = command.writer.scope
@@ -568,7 +576,7 @@ extension AgentRunHostAdmission {
                       id: UUID(), target: programmatic, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
                   )) else { throw MCPFileToolAuthorityFailure.superseded }
             let providerText = workflow?.wrapUserText(
-                text, includeBuiltInSessionCleanupGuidance: targetHost.modelRouterSettingsStore.showBuiltInWorkflowCleanupGuidance()
+                text, housekeeping: targetHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: targetHost.modelRouterSettingsStore.showBuiltInWorkflowCleanupGuidance())
             ) ?? text
             let outcome = await executor.persistAndStartNoncomposerTurn(
                 session: session, tabID: session.tabID, workspaceID: command.identity.workspaceID,

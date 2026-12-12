@@ -1,7 +1,7 @@
 import Foundation
-import JSONSchema
 import MCP
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
@@ -46,49 +46,7 @@ final class AppSettingsMCPService: Service {
     private func makeTools() -> [Tool] {
         [
             Tool(
-                name: Self.toolName,
-                description: """
-                Read/update allowlisted RepoPrompt app-wide preferences. Settings outside the allowlist are not exposed.
-
-                **Operations**: `list` (catalog), `get` (read), `set` (write one key), `options` (candidate values for keys with `options_available: true`).
-
-                **Selectors**: `get` accepts exactly one of `key`, `keys`, or `group`. `set` and `options` take one `key`.
-
-                **Groups**: `ui` · `prompt_packaging` · `models` · `context_builder` · `mcp` · `code_maps` · `file_system` · `agent_mode` · `notifications`
-
-                **Examples**:
-                - `{"op":"list","group":"ui"}`
-                - `{"op":"get","keys":["ui.appearance_mode","ui.show_tooltips"]}`
-                - `{"op":"get","group":"file_system"}`
-                - `{"op":"set","key":"models.planning_model","value":null}`
-                - `{"op":"set","key":"models.additional_oracle_models","value":["openai/gpt-5.2","anthropic/claude-opus-4-6"]}`
-                - `{"op":"set","key":"file_system.global_ignore_defaults","value":"**/node_modules/\\n"}`
-                - `{"op":"options","key":"models.planning_model","agent":"codexExec"}`
-
-                Invalid or out-of-range values are rejected with no partial apply. Model-raw settings accept custom identifiers beyond what `options` returns.
-                """,
-                inputSchema: .object(
-                    properties: [
-                        "op": .string(description: "Operation.", enum: ["list", "get", "set", "options"]),
-                        "group": .string(description: "Settings group.", enum: ["ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode", "notifications"]),
-                        "key": .string(description: "Allowlisted setting key (required for set/options)."),
-                        "keys": .array(description: "Multiple keys (get only).", items: .string()),
-                        "value": .anyOf([
-                            .boolean(), .integer(), .number(), .string(),
-                            .array(
-                                description: "Ordered Oracle roster additions (maximum four model identifiers).",
-                                items: .string(maxLength: OracleRosterContract.maximumModelIdentifierLength),
-                                maxItems: OracleRosterContract.maximumAdditionalCount
-                            ),
-                            .null
-                        ]),
-                        "agent": .string(description: "Filter options by CLI backend."),
-                        "limit": .integer(description: "Maximum options returned (1–200)."),
-                        "detailed": .boolean(description: "Include descriptions and model metadata.")
-                    ],
-                    required: ["op"]
-                ),
-                annotations: .repoPromptLocalPersistentSettings,
+                canonicalName: Self.toolName,
                 returnsValue: { [weak self] args in
                     guard let self else {
                         throw MCPError.internalError("App settings service unavailable")
@@ -604,7 +562,7 @@ private struct AppSettingDefinition: @unchecked Sendable {
 }
 
 private enum AppSettingsMCPRegistry {
-    static let groups = ["ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode", "notifications"]
+    static let groups = MCPDomainCanonicalToolDefinitions.appSettingsGroupNames
 
     private static let appearanceModes = ["System", "Light", "Dark"]
     private static let filePathDisplayOptions = ["Full", "Relative"]
@@ -791,7 +749,7 @@ private enum AppSettingsMCPRegistry {
             group: "context_builder",
             description: "CLI agent used by the Context Builder MCP tool. Reads may return a saved ID outside allowed_values, which lists accepted writes.",
             allowedValues: AgentProviderKind.allCases
-                .filter { AgentModelCatalog.AgentSelectionSurface.headless.allows($0) }
+                .filter { AgentModelCatalog.AgentSelectionSurface.contextBuilder.allows($0) }
                 .map(\.rawValue),
             read: { store in
                 let profile = store.globalAgentModelsProfile()
@@ -807,7 +765,7 @@ private enum AppSettingsMCPRegistry {
                 profile.contextBuilderAgentRaw = kind.rawValue
                 if profile.contextBuilderModelsByAgent?[kind.rawValue] == nil {
                     profile = profile.replacingContextBuilderModel(
-                        AgentModelCatalog.defaultModelRaw(for: kind),
+                        AgentModelCatalog.defaultModelRaw(for: kind, surface: .contextBuilder),
                         for: kind.rawValue
                     )
                 }
@@ -828,7 +786,9 @@ private enum AppSettingsMCPRegistry {
             write: { store, value in
                 var profile = store.globalAgentModelsProfile()
                 let agent = contextBuilderAgent(in: profile)
-                let modelRaw = try optionalString(from: value)
+                let modelRaw = try optionalString(from: value).map {
+                    AgentModelCatalog.AgentSelectionSurface.contextBuilder.canonicalStandaloneModelRaw($0, for: agent)
+                }
                 if modelRaw != nil, profile.contextBuilderAgentRaw != agent.rawValue {
                     // Runtime resolution needs a usable agent as well as the model.
                     profile.contextBuilderAgentRaw = agent.rawValue
@@ -1712,7 +1672,7 @@ private enum AppSettingsMCPRegistry {
     private static func contextBuilderAgent(in profile: AgentModelsSettingsProfile) -> AgentProviderKind {
         guard let raw = profile.contextBuilderAgentRaw,
               let agent = AgentProviderKind(rawValue: raw),
-              AgentModelCatalog.AgentSelectionSurface.headless.allows(agent)
+              AgentModelCatalog.AgentSelectionSurface.contextBuilder.allows(agent)
         else { return .claudeCode }
         return agent
     }
@@ -1733,7 +1693,7 @@ private enum AppSettingsMCPRegistry {
         } else {
             request.availability
         }
-        let discoveryAgents = AgentModelCatalog.discoveryAgents(availability: catalogAvailability, surface: .headless)
+        let discoveryAgents = AgentModelCatalog.discoveryAgents(availability: catalogAvailability, surface: .contextBuilder)
         let filteredAgents: [AgentModelCatalog.DiscoveryAgent] = if let agentFilter = request.agentFilter {
             discoveryAgents.filter { $0.agent == agentFilter && $0.available }
         } else {

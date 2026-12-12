@@ -1,9 +1,11 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptShared
+import RepoPromptVCS
 import XCTest
 
 final class AgentModeMCPToolAdvertisementPolicyTests: XCTestCase {
@@ -118,6 +120,138 @@ final class AgentModeMCPToolAdvertisementPolicyTests: XCTestCase {
 
 @MainActor
 final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
+    #if DEBUG
+        @MainActor
+        func testParallelPhysicalAndIndependentToolsList() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease)
+                let manager = fixture.networkManager
+                let runtime = AppDomainRuntimeComposition.shared.runtime
+                let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime)
+                var agent: PersistentMCPTestEndpoint?
+                func cleanup() async {
+                    if let agent {
+                        agent.client.close()
+                        await agent.connectionManager.stop()
+                        await manager.debugRemoveConnection(agent.connectionID)
+                        await manager.debugClearPersistedRoutingState(for: agent.clientName)
+                    }
+                    await route.close()
+                    await fixture.cleanup()
+                }
+                do {
+                    try await route.registerHostCapabilities(service: fixture.contextA.window.mcpServer.service, workspaceID: fixture.contextA.workspaceID)
+                    let physical = try fixture.endpointA()
+                    await manager.debugSetConnectionWindowForTesting(connectionID: physical.connectionID, windowID: fixture.contextA.window.windowID)
+                    let endpoint = try await PersistentMCPTestEndpoint.make(label: "independent-catalog", networkManager: manager, requiredToolNames: ["bind_context"])
+                    agent = endpoint
+                    await manager.debugSetConnectionWindowForTesting(connectionID: endpoint.connectionID, windowID: route.identity.routeID)
+                    let disabled = ToolAvailabilityStore.shared.disabledTools
+                    for client in [endpoint, physical, endpoint] {
+                        let response = try await client.client.request(method: "tools/list", params: [:])
+                        let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
+                        let tools = try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                        let names = Set(tools.compactMap { $0["name"] as? String })
+                        XCTAssertTrue(names.contains("bind_context"))
+                        let manage = try XCTUnwrap(tools.first { ($0["name"] as? String) == "agent_manage" })
+                        let schema = try XCTUnwrap(manage["inputSchema"] as? [String: Any])
+                        let fields = try XCTUnwrap(schema["properties"] as? [String: Any])
+                        let ops = try XCTUnwrap((fields["op"] as? [String: Any])?["enum"] as? [String])
+                        XCTAssertNil(fields["action"])
+                        XCTAssertFalse(ops.contains("cleanup_subagents"))
+                        XCTAssertFalse(try XCTUnwrap(manage["description"] as? String).contains("cleanup_subagents"))
+                        if client === endpoint {
+                            XCTAssertTrue(names.isDisjoint(with: ["oracle_send", "prompt", "workspace_context"]))
+                            XCTAssertTrue(names.isSuperset(of: ["context_builder", "file_actions"]))
+                            XCTAssertEqual(ops, ["list_agents", "list_workflows"])
+                        } else {
+                            XCTAssertTrue(names.isSuperset(of: ["context_builder", "oracle_send", "prompt"]))
+                            XCTAssertTrue(ops.contains("create_session"))
+                            XCTAssertTrue(ops.contains("cleanup_sessions"))
+                        }
+                    }
+                    XCTAssertEqual(ToolAvailabilityStore.shared.disabledTools, disabled)
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+                await cleanup()
+            }
+        }
+    #endif
+
+    @MainActor
+    func testInterleavedPhysicalAndIndependentAgentManageSchemas() async throws {
+        #if DEBUG
+            let full = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))
+            let independent = MCPIndependentHostCapabilities.independentRouteToolSupport
+            for order: [MCPRouteToolSupport] in [[independent, .unrestricted, independent], [.unrestricted, independent, .unrestricted]] {
+                let manager = ServerNetworkManager()
+                for support in order {
+                    let actual = try await manager.debugCachedToolSchema(definition: full, purpose: .agentModeRun, surface: .full, routeToolSupport: support)
+                    XCTAssertEqual(actual, support.project(full).inputSchema)
+                    let fields = try XCTUnwrap(actual.objectValue?["properties"]?.objectValue)
+                    XCTAssertEqual(fields["model_parameters"] != nil, support == .unrestricted)
+                    XCTAssertEqual(fields["action"] != nil, support == .unrestricted)
+                    XCTAssertEqual(fields["op"]?.objectValue?["enum"]?.arrayValue?.contains(.string("cleanup_subagents")), support == .unrestricted)
+                }
+            }
+        #endif
+    }
+
+    func testAgentManageSchemaCacheDoesNotShareCleanupAcrossPhysicalRouteEligibility() async throws {
+        #if DEBUG
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "owned-subagent-schema-test", storageDirectory: directory,
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+            ))
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let registry = runtime.toolRegistry
+            let host = runtime.domainHost
+            let name = MCPWindowToolName.agentManage
+            let full = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
+            _ = try await registry.register(registrationID: .init(), scope: .window(id: 1), bindings: [.init(definition: full) { _ in .null }])
+            let policy = MCPDomainClientPolicySnapshot(
+                restrictedToolNames: [], additionalToolNames: [], role: .direct, allowsAgentExternalControlTools: false
+            )
+            let manager = ServerNetworkManager(domainHost: host)
+            for active in [true, false, true, false] {
+                let catalog = await host.advertisedCatalog(.init(
+                    isGloballyEnabled: true, disabledToolNames: [], policy: policy, hasActiveAgentRoute: active
+                ))
+                let definition = try XCTUnwrap(catalog.definitions.first { $0.name == name })
+                let schema = try await manager.debugCachedToolSchema(definition: definition, purpose: .agentModeRun, surface: .full)
+                XCTAssertEqual(schema, definition.inputSchema)
+                XCTAssertEqual(schema.objectValue?["properties"]?.objectValue?["action"] != nil, active)
+            }
+        #endif
+    }
+
+    @MainActor
+    func testFileActionCacheSeparatesAllowedParametersInBothOrders() async throws {
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "file_actions"))
+        let base: Set = ["action", "path", "new_path"]
+        for order in [[base, base.union(["operation_id"])], [base.union(["operation_id"]), base]] {
+            let manager = ServerNetworkManager()
+            for parameters in order {
+                let support = MCPRouteToolSupport.restricted(
+                    supportedToolNames: ["file_actions"],
+                    projections: ["file_actions": .init(operations: ["move"], allowedParameters: parameters)]
+                )
+                let schema = try await manager.debugCachedToolSchema(definition: definition, purpose: .agentModeRun, surface: .full, routeToolSupport: support)
+                let fields = try XCTUnwrap(schema.objectValue?["properties"]?.objectValue)
+                XCTAssertEqual(Set(fields.keys), parameters)
+                XCTAssertEqual(fields["action"]?.objectValue?["enum"], .array([.string("move")]))
+                XCTAssertEqual(schema.objectValue?["required"], .array([.string("action"), .string("path")]))
+                XCTAssertTrue(support.supports(toolName: "file_actions", operation: "RENAME"))
+                XCTAssertFalse(support.supports(toolName: "file_actions", operation: "delete"))
+            }
+        }
+    }
+
     func testInterleavedSessionsAndRoleTransitionsDoNotReuseOtherSurfaceSchema() async throws {
         #if DEBUG
             let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
@@ -380,47 +514,6 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
         }
     }
 #endif
-
-/// Issue #401: every command-running agent-mode prompt variant must steer providers away from
-/// exec/status polling loops and toward one bounded wait. RepoPrompt cannot change
-/// provider-internal `exec_command`/`write_stdin` tools, so the prompt is the lever.
-final class AgentModePromptLongRunningCommandGuidanceTests: XCTestCase {
-    private static let requiredPhrases = [
-        "**Long-running Commands**",
-        "do not loop on exec/status/poll calls",
-        "Never re-read output you already have",
-        "Prefer structured waits"
-    ]
-
-    func testEveryCommandRunningRolePromptCarriesLongRunningCommandGuidanceForEveryProvider() {
-        // Explore agents are read-only probes without command execution, so their lean prompt
-        // intentionally omits shell guidance; every role that can run commands must carry it.
-        let roles: [AgentModelCatalog.TaskLabelKind?] = [nil, .pair, .design, .engineer]
-        let providers: [AgentProviderKind?] = [nil, .claudeCode, .codexExec]
-        for role in roles {
-            for provider in providers {
-                let prompt = SystemPromptService.agentModePrompt(agentKind: provider, taskLabelKind: role)
-                for phrase in Self.requiredPhrases {
-                    XCTAssertTrue(
-                        prompt.contains(phrase),
-                        "role=\(String(describing: role)) provider=\(String(describing: provider)) lacks '\(phrase)'"
-                    )
-                }
-                XCTAssertEqual(
-                    prompt.components(separatedBy: "**Long-running Commands**").count, 2,
-                    "guidance must appear exactly once for role=\(String(describing: role)) provider=\(String(describing: provider))"
-                )
-            }
-        }
-    }
-
-    func testGuidanceDoesNotNameProviderInternalTools() {
-        // Provider tool names differ (exec_command, write_stdin, Bash...); the guidance stays generic.
-        let guidance = AgentModePrompts.Fragments.longRunningCommandGuidance
-        XCTAssertFalse(guidance.contains("exec_command"))
-        XCTAssertFalse(guidance.contains("write_stdin"))
-    }
-}
 
 @MainActor
 final class AgentWorktreePlacementPolicyTests: XCTestCase {

@@ -1,4 +1,7 @@
+import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -10,7 +13,7 @@ import RepoPromptShared
 /// consumes these same objects; it cannot create a second writer or provider lifecycle.
 @MainActor
 final class AgentSessionRuntimeHost {
-    enum RunRoutingCleanup {
+    enum RunRoutingCleanup: ClaudeControllerRoutingCleanupToken {
         case registered([MCPRunRoutingCleanupReceipt])
         /// Compatibility adapter only; an independent host may never construct this fallback.
         case legacyWindow(runID: UUID)
@@ -35,6 +38,7 @@ final class AgentSessionRuntimeHost {
     let codexCoordinator: CodexAgentModeCoordinator
     let claudeCoordinator: ClaudeAgentModeCoordinator
     let providerBindingService: AgentModeProviderBindingService
+    private var providerPermissionObservation: AnyCancellable?
     let providerResources: AgentRunProviderComposition
     let modelRouterSettingsStore: GlobalSettingsStore
     let claudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory?
@@ -281,6 +285,7 @@ final class AgentSessionRuntimeHost {
         )
         scope.installExecutableHost(self)
         codexCoordinator.setActiveAgentRunWaitDrain(makeChildAgentRunWaitDrain())
+        observeProviderPermissionPreferences()
     }
 
     /// Retain the execution owner, not its presenter. A missing presentation is neither a
@@ -353,6 +358,9 @@ final class AgentSessionRuntimeHost {
             },
             acceptAgentSessionLinkPromptClaim: { session, context, claim in
                 links.acceptAgentSessionLinkDispatch(session: session, context: context, claim: claim)
+            },
+            observationContextLoad: { session in
+                session.observationContextLoad
             }
         )
         capabilities.sessionRuntime = scope
@@ -577,7 +585,8 @@ final class AgentSessionRuntimeHost {
             codexCoordinator: CodexAgentModeCoordinator, claudeCoordinator: ClaudeAgentModeCoordinator,
             providerResources: AgentRunProviderComposition,
             runRoutingCleaner: @escaping RunRoutingCleaner, runToolCanceller: @escaping RunToolCanceller,
-            activeAgentRunWaitDrain: CodexAgentRunWaitDrain? = nil
+            activeAgentRunWaitDrain: CodexAgentRunWaitDrain? = nil,
+            providerBindingService: AgentModeProviderBindingService? = nil
         ) {
             precondition(!route.isLeaseManaged, "Inject leased hosts through the production initializer")
             self.route = route
@@ -589,9 +598,74 @@ final class AgentSessionRuntimeHost {
             self.providerResources = providerResources
             modelRouterSettingsStore = .shared
             claudeControllerFactory = nil
-            providerBindingService = AgentModeProviderBindingService()
+            self.providerBindingService = providerBindingService ?? AgentModeProviderBindingService()
             scope.installExecutableHost(self)
             codexCoordinator.setActiveAgentRunWaitDrain(activeAgentRunWaitDrain ?? makeChildAgentRunWaitDrain())
+            observeProviderPermissionPreferences()
         }
     #endif
+}
+
+extension AgentSessionRuntimeHost {
+    private func observeProviderPermissionPreferences() {
+        guard let secureStore = providerBindingService.preferences.securePermissions else { return }
+        providerPermissionObservation = NotificationCenter.default
+            .publisher(for: .agentPermissionSecureStoreDidChange, object: secureStore)
+            .compactMap { @Sendable notification -> AgentProviderBindingID? in
+                let domain = notification.userInfo?[AgentPermissionSecureStoreNotificationKey.domain] as? String
+                switch domain.flatMap(AgentPermissionSecureDomain.init(rawValue:)) {
+                case .claude: return .claude
+                case .antigravity: return .antigravity
+                default: return nil
+                }
+            }
+            .sink { @Sendable [weak self] providerID in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self?.handleSecureProviderPermissionChange(providerID) }
+                } else {
+                    Task { @MainActor [weak self] in self?.handleSecureProviderPermissionChange(providerID) }
+                }
+            }
+    }
+
+    private func handleSecureProviderPermissionChange(_ providerID: AgentProviderBindingID) {
+        providerBindingService.bumpRevision(for: providerID)
+        applyProviderPermissionPreferenceChange(providerID)
+    }
+
+    func applyProviderPermissionPreferenceChange(_ providerID: AgentProviderBindingID) {
+        for session in scope.sessions.values where session.selectedAgent.providerBindingID == providerID && session.permissionProfile == .userConfigured {
+            applyProviderPermissionChange(to: session, allowPrivilegeIncrease: true)
+        }
+    }
+
+    func applyPermissionProfileChange(to session: AgentTabSession) {
+        applyProviderPermissionChange(to: session, allowPrivilegeIncrease: false)
+    }
+
+    private func applyProviderPermissionChange(to session: AgentTabSession, allowPrivilegeIncrease: Bool) {
+        guard let membership = scope.membership(of: session), membership.isCurrent else { return }
+        switch session.selectedAgent.providerBindingID {
+        case .claude:
+            claudeCoordinator.handlePermissionPreferencesChanged(for: session, allowPrivilegeIncrease: allowPrivilegeIncrease)
+        case .antigravity:
+            providerBindingService.applyAntigravityPermissionPreferences(
+                to: session, scope: scope, membership: membership.identity, allowPrivilegeIncrease: allowPrivilegeIncrease
+            )
+        default:
+            break
+        }
+    }
+
+    var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport {
+        if route.identity.kind != .independent, workspaceActivation == nil {
+            #if DEBUG
+                return .unrestricted
+            #else
+                return .none
+            #endif
+        }
+        guard !route.isClosing else { return .none }
+        return route.catalogRouteToolSupport ?? MCPIndependentHostCapabilities.independentRouteToolSupport
+    }
 }

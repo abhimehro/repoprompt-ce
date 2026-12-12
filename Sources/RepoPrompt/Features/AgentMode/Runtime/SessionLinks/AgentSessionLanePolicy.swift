@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
 
@@ -16,6 +17,27 @@ enum AgentSessionLanePolicy {
         let modelRaw: String
         let reasoningEffortRaw: String?
         let modelParameterSelections: [ACPModelParameterSelection]
+    }
+
+    @MainActor
+    static func matches(
+        _ selection: AgentSessionLanePolicy.RoleSelection,
+        session: AgentTabSession
+    ) -> Bool {
+        guard session.selectedAgent.rawValue == selection.agentRaw,
+              selection.reasoningEffortRaw.map({ session.selectedReasoningEffortRaw == $0 }) ?? true
+        else { return false }
+        if session.selectedAgent == .codexExec {
+            let requested = CodexModelSpecifier(raw: selection.modelRaw)
+            let installed = CodexModelSpecifier(raw: session.selectedModelRaw)
+            return requested.baseModel == installed.baseModel
+                && requested.serviceTier == installed.serviceTier
+        }
+        if session.selectedAgent.usesClaudeNativeRuntime {
+            return ClaudeModelSpecifier(raw: selection.modelRaw).baseModel
+                == ClaudeModelSpecifier(raw: session.selectedModelRaw).baseModel
+        }
+        return session.selectedModelRaw == selection.modelRaw
     }
 
     static func resolveModel(

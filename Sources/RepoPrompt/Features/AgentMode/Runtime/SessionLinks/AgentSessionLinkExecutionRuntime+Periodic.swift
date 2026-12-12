@@ -1,39 +1,34 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentSessionLinkExecutionRuntime {
     static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]"
 
     static func agentSessionLinkPeriodicWakeSessionIsIdle(_ session: TabSession) -> Bool {
-        AgentSessionLinkDeliveryReadiness.evaluate(snapshot: agentSessionLinkDeliveryReadinessSnapshot(
-            session: session, endpointMatchesGrant: true, isClosing: false
-        )).isReady
-            && session.runState != .waitingForUser
-            && session.instructionContinuation == nil
-            && !session.hasActiveCodexHookGateOperation
-            && session.codexFallbackQueue.isEmpty
-            && session.codexFallbackDispatchInFlight == nil
-            && session.codexFallbackHookGateOwnerBlocker == nil
+        AgentSessionLinkDeliveryReadiness.periodicWakeSessionIsIdle(session)
     }
 
     func agentSessionLinkPeriodicWakeIsEligible(
-        _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity, requiresReadyCatalog: Bool = true
+        _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
         guard !session.claudeContextBlocksAutoWake,
-              sessions[endpoint.tabID] === session,
-              agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
               session.oversight.periodicIdleWakeEnabled,
               session.permitsBoundOperationAndSave,
-              agentSessionLinkPeriodicObserverIsLive(endpoint),
-              let published = agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID],
-              published.endpoint == endpoint, !published.inventory.isEmpty
+              admit(endpoint: endpoint)?.writer.session === session,
+              agentSessionLinkPeriodicObserverIsLive(endpoint)
         else { return false }
-        guard requiresReadyCatalog else { return true }
+        guard session.oversight.periodicIdleWakeRequiresOversight else { return true }
         guard let context = agentSessionLinkPromptContext(for: session),
-              context.epoch.endpoint == endpoint, context.epoch.allowsSupplement,
-              !context.inventory.isEmpty else { return false }
-        return true
+              context.epoch.endpoint == endpoint, context.epoch.allowsSupplement
+        else { return false }
+        return !context.inventory.isEmpty
+    }
+
+    func agentSessionLinkPeriodicInventoryDidChange(for endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        guard sessions[endpoint.tabID]?.oversight.periodicIdleWakeRequiresOversight == true else { return }
+        agentSessionLinkReconcilePeriodicWake(for: endpoint)
     }
 
     /// Excludes this producer's own active run and composer claim.
@@ -85,9 +80,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
             return
         }
-        let preparing = session.oversight.pendingAutoWake?.isPeriodic == true
-            && session.oversight.pendingAutoWake?.phase.ownsTransportBoundary == true
-        guard agentSessionLinkPeriodicWakeIsEligible(session, endpoint: endpoint, requiresReadyCatalog: !preparing) else {
+        guard agentSessionLinkPeriodicWakeIsEligible(session, endpoint: endpoint) else {
             session.oversight.invalidatePeriodicIdleSpan()
             if let attempt = session.oversight.pendingAutoWake,
                attempt.isPeriodic, attempt.phase != .cancelledBeforeDispatch
@@ -133,7 +126,8 @@ extension AgentSessionLinkExecutionRuntime {
         }
         session.oversight.invalidatePeriodicIdleSpan()
         guard agentSessionLinkPeriodicWakeIsEligible(session, endpoint: endpoint),
-              Self.agentSessionLinkPeriodicWakeSessionIsIdle(session) else { return }
+              Self.agentSessionLinkPeriodicWakeSessionIsIdle(session),
+              session.oversight.pendingAutoWake == nil else { return }
         let attempt = AgentSessionLinkAutoWakeAttempt(
             wakeID: UUID(), observerEndpoint: endpoint,
             queueEpoch: nil, queueRevision: 0, wakeFingerprint: nil,

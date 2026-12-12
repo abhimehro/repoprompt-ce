@@ -4,62 +4,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
-
-struct WorkspaceDuplicateGroupSummary: Identifiable, Equatable {
-    struct DuplicateWorkspaceRow: Identifiable, Equatable {
-        let id: Int
-        let workspaceID: UUID
-        let name: String
-        let windowIDs: [Int]
-    }
-
-    let id: String
-    let normalizedRepoPaths: [String]
-    let canonicalWorkspaceID: UUID
-    let canonicalWorkspaceName: String
-    let duplicateWorkspaceIDs: [UUID]
-    let duplicateWorkspaceNames: [String]
-    let windowIDsByWorkspaceID: [UUID: [Int]]
-
-    /// A value snapshot for display. Ordinal IDs keep repeated recovered workspace IDs distinct.
-    var duplicateWorkspaceRows: [DuplicateWorkspaceRow] {
-        zip(duplicateWorkspaceIDs, duplicateWorkspaceNames).enumerated().map { entry in
-            let (workspaceID, name) = entry.element
-            return DuplicateWorkspaceRow(
-                id: entry.offset,
-                workspaceID: workspaceID,
-                name: name,
-                windowIDs: windowIDsByWorkspaceID[workspaceID] ?? []
-            )
-        }
-    }
-}
-
-struct WorkspaceDuplicateCleanupSkippedItem: Equatable {
-    let workspaceID: UUID
-    let workspaceName: String
-    let windowID: Int?
-    let reason: String
-}
-
-struct WorkspaceDuplicateCleanupResult: Equatable {
-    let groupsDetected: Int
-    let groupsConsolidated: Int
-    let reassignedWindowIDs: [Int]
-    let retiredWorkspaceIDs: [UUID]
-    let skipped: [WorkspaceDuplicateCleanupSkippedItem]
-    let backupURL: URL?
-}
-
-struct WorkspaceDuplicateCleanupBackup: Codable {
-    struct BackupGroup: Codable {
-        let canonicalBeforeMerge: WorkspaceModel
-        let duplicatesBeforeDelete: [WorkspaceModel]
-    }
-
-    let createdAt: Date
-    let groups: [BackupGroup]
-}
+import RepoPromptWorkspaceCore
 
 /// A single preset capturing which files/folders/prompts are included.
 struct WorkspacePreset: Codable, Identifiable, Equatable {
@@ -153,42 +98,6 @@ enum WorkspaceDecodeSynthesis {
     }
 }
 
-/// Per-tab overrides for Context Builder (prompt overrides only for now)
-struct ContextBuilderOverrides: Codable, Equatable {
-    var useOverridePrompt: Bool
-    var overridePromptText: String
-
-    init(useOverridePrompt: Bool = false, overridePromptText: String = "") {
-        self.useOverridePrompt = useOverridePrompt
-        self.overridePromptText = overridePromptText
-    }
-}
-
-struct ContextBuilderTabConfig: Codable, Equatable {
-    var instructions: String = ""
-
-    /// Selected follow-up type for analysis (plan/review/question)
-    var followUpTypeRaw: String? = nil
-    /// Selected Context Builder prompt IDs for this tab
-    var selectedContextBuilderPromptIDs: [UUID] = []
-
-    private enum CodingKeys: String, CodingKey {
-        case instructions
-        case followUpTypeRaw
-        case selectedContextBuilderPromptIDs
-    }
-
-    init(
-        instructions: String = "",
-        followUpTypeRaw: String? = nil,
-        selectedContextBuilderPromptIDs: [UUID] = []
-    ) {
-        self.instructions = instructions
-        self.followUpTypeRaw = followUpTypeRaw
-        self.selectedContextBuilderPromptIDs = selectedContextBuilderPromptIDs
-    }
-}
-
 /// A stashed compose tab (stored for later retrieval)
 struct StashedTab: Codable, Identifiable, Equatable {
     var id: UUID
@@ -237,6 +146,16 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard trimmed.count >= 2, trimmed.first == "T" || trimmed.first == "t" else { return nil }
         return Int(trimmed.dropFirst())
+    }
+
+    static func taskTitle(from prompt: String) -> String? {
+        let pattern = #"^[ \t]*<taskname=(?:"([^"]*)"|'([^']*)'|([^/>]+?))\s*/?>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .anchorsMatchLines]),
+              let match = regex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
+              let range = (1 ..< match.numberOfRanges).compactMap({ Range(match.range(at: $0), in: prompt) }).first else { return nil }
+        let title = prompt[range].components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+            .filter { !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }
+        return title.isEmpty ? nil : String(title.prefix(80))
     }
 
     /// Matches empty, chat-placeholder and T-number titles eligible for automatic naming.
@@ -671,10 +590,19 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
 }
 
 extension WorkspaceModel {
+    /// Canonical collapsed lifecycle kind (`.saved` vs `.scratch`).
+    var lifecycleKind: WorkspaceLifecycleKind {
+        WorkspaceLifecycleKind.classify(
+            isEphemeral: isEphemeral,
+            isSavedWorkspace: isSavedWorkspace,
+            repoPaths: repoPaths
+        )
+    }
+
     /// Legacy managed scratch roots are grouped for presentation only. No document is migrated
     /// or deleted from this heuristic, and an explicit library choice always takes precedence.
     var isTemporaryWorkspace: Bool {
-        WorkspaceLibraryClassification.isTemporary(isEphemeral: isEphemeral, isSavedWorkspace: isSavedWorkspace, repoPaths: repoPaths)
+        lifecycleKind == .scratch
     }
 
     /// Indicates whether this workspace should not be persisted to disk

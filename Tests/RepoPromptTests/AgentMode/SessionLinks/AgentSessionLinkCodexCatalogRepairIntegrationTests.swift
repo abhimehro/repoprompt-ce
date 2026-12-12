@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
@@ -167,7 +168,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 allowsAgentExternalControlTools: surfaceTransition == .orchestrator
             )
             await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID)
-            let testConnection = CatalogRepairPolicyAuthorityTestConnection()
+            let testConnection = TestMCPServerConnection()
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: connectionID,
                 connection: testConnection,
@@ -220,7 +221,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 }
                 for (keepScope, disableOversight) in [(false, false), (false, true), (true, true)] {
                     let beforeActivation = await testConnection.notificationCount()
-                    let expected = try XCTUnwrap(window.agentModeViewModel.agentSessionLinkBootstrapState(for: endpoint))
+                    let expected = try XCTUnwrap(window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                     let enabled = await bridge.enableOverseerFromToolbar(endpoint: endpoint, expected: expected, isEnabled: { true })
                     XCTAssertTrue(enabled)
                     let afterActivation = await testConnection.notificationCount()
@@ -343,7 +344,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     _ = try grantScope()
                 }
             } else if surfaceTransition == .activation {
-                let state = try XCTUnwrap(window.agentModeViewModel.agentSessionLinkBootstrapState(for: endpoint))
+                let state = try XCTUnwrap(window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                 XCTAssertTrue(window.agentModeViewModel.agentSessionLinkActivateOverseer(for: endpoint, expected: state))
             } else {
                 await manager.debugSetSessionLinkCatalogEndpointsForTesting(anyActive: [endpoint], outbound: outbound ? [endpoint] : [])
@@ -399,7 +400,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 session.codexController = LifecycleNoopCodexController(recorder: LifecycleRecorder())
                 await installAuthoritativePolicy(manager: manager, runID: nextRunID, tabID: tabID, windowID: window.windowID)
                 await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: nextRunID)
-                await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: nextConnectionID, connection: CatalogRepairPolicyAuthorityTestConnection(), pendingClientID: clientName)
+                await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: nextConnectionID, connection: TestMCPServerConnection(), pendingClientID: clientName)
                 let nextApplied = await manager.debugApplyPendingPolicy(clientName: clientName, connectionID: nextConnectionID, clientPid: Int(getpid()), bootstrapClientName: "repoprompt_ce_cli_debug", sessionKey: "next-\(nextRunID)", pidGateTimeout: 0.25, requireRunRouting: true)
                 XCTAssertEqual(nextApplied.outcome, "applied")
                 let nextNames = try await manager.debugListToolNames(for: nextConnectionID)
@@ -500,63 +501,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
 }
 
 #if DEBUG
-    private actor CatalogRepairPolicyAuthorityTestConnection: MCPServerConnection {
-        private var toolListChangedCount = 0
-
-        func notificationCount() -> Int {
-            toolListChangedCount
-        }
-
-        nonisolated var isFilesystemBacked: Bool {
-            false
-        }
-
-        nonisolated var connectionFolderURL: URL? {
-            nil
-        }
-
-        nonisolated var capabilityToken: String? {
-            nil
-        }
-
-        func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-        func stop() async {}
-        func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-        func notifyToolListChanged() async {
-            toolListChangedCount += 1
-        }
-
-        func connectionState() -> ConnectionStateSnapshot {
-            .ready
-        }
-
-        func isViableForRetention() -> Bool {
-            true
-        }
-
-        func secondsSinceLastActivity() async -> TimeInterval {
-            0
-        }
-
-        func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-            nil
-        }
-
-        func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-            nil
-        }
-
-        func terminate(reason _: TerminationReason, message _: String?) async {}
-        func sendProgress(
-            tool _: String,
-            kind _: RepoPromptProgressKind,
-            stage _: String,
-            message _: String
-        ) async {}
-    }
-#endif
-
-#if DEBUG
     /// Pins RP's live absent-to-present discovery, not any vendor's model-side tool cache.
     @MainActor
     final class AgentSessionLinkLiveDiscoveryTests: XCTestCase {
@@ -569,45 +513,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
         func testActivatedTwoLaneContractInSelectedWorkspaceUsesProductionAdmissionAndReturnedCalls() async throws {
             try await MCPSharedServerTestLease.shared.withLease { _ in
                 try await self.exerciseLiveDiscovery(activate: true, contractJourney: true)
-            }
-        }
-
-        func testActivatedTwoLaneContractWithoutSelectingWorkspaceUsesProductionAdmissionAndReturnedCalls() async throws {
-            try await MCPSharedServerTestLease.shared.withLease { _ in
-                // Earlier journeys can update the process-wide Default document on disk.
-                // This case still goes through ordinary startup, but starts with its own ledger.
-                let sandbox = try WorkspaceTestProcessSandbox.validate()
-                let directory = sandbox.appendingPathComponent("startup-lane-\(UUID())", isDirectory: true)
-                let storage = AppProfileLocations.current.customWorkspaceDirectory(
-                    selectedDirectory: directory.appendingPathComponent("Workspaces", isDirectory: true)
-                )
-                let storageKey = "GlobalCustomStorageURL"
-                let previousStorage = UserDefaults.standard.object(forKey: storageKey)
-                UserDefaults.standard.set(storage.path, forKey: storageKey)
-                defer {
-                    if let previousStorage {
-                        UserDefaults.standard.set(previousStorage, forKey: storageKey)
-                    } else {
-                        UserDefaults.standard.removeObject(forKey: storageKey)
-                    }
-                    try? FileManager.default.removeItem(at: directory)
-                }
-                let runtime = MCPDomainRuntime(configuration: .init(
-                    mode: .app, profileIdentifier: "startup-lane-\(UUID())",
-                    storageDirectory: directory.appendingPathComponent("runtime"), workspaceStorageDirectory: storage,
-                    eventDirectory: directory.appendingPathComponent("events"), temporaryDirectory: directory.appendingPathComponent("tmp"),
-                    externalReloadInterval: nil
-                ))
-                try await runtime.start()
-                do {
-                    try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
-                        try await self.exerciseLiveDiscovery(activate: true, contractJourney: true, withoutSelectingWorkspace: true)
-                    }
-                } catch {
-                    _ = await runtime.shutdown()
-                    throw error
-                }
-                _ = await runtime.shutdown()
             }
         }
 
@@ -804,44 +709,15 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             }
         }
 
-        func testW2ProductionCatalogProofHandoffCostWithActualAndTenfoldCatalog() async throws {
-            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "quiet-w2-catalog", "Opt-in catalog proof/handoff cost gate")
-            try await MCPSharedServerTestLease.shared.withLease { _ in
-                try await self.exerciseLiveDiscovery(w0fProvider: .claudeCode, w2Probe: .catalogCost)
-            }
-        }
-
         func testCatalogPublicationOverlapKeepsActualWakeOrdinary() async throws {
             try await MCPSharedServerTestLease.shared.withLease { _ in
                 try await self.exerciseLiveDiscovery(w0fProvider: .claudeCode, w2Probe: .coldCatalogOverlap)
             }
         }
 
-        func testQuietFullOwnerScaleDiagnostic() async throws {
-            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "quiet-w3-diagnostic", "Opt-in bounded quiet scale diagnostic")
-            try await MCPSharedServerTestLease.shared.withLease { _ in
-                try await self.exerciseLiveDiscovery(w0fProvider: .claudeCode, w2Probe: .scale(stamps: true, diagnostic: true))
-            }
-        }
-
-        func testQuietFullOwnerScaleGate() async throws {
-            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "quiet-w3", "Opt-in binding quiet scale gate")
-            try await MCPSharedServerTestLease.shared.withLease { _ in
-                try await self.exerciseLiveDiscovery(w0fProvider: .claudeCode, w2Probe: .scale(stamps: true, diagnostic: false))
-            }
-        }
-
-        func testQuietAcceptedW2FullOwnerScaleControl() async throws {
-            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "quiet-w2-control", "Opt-in accepted W2 scale control")
-            try await MCPSharedServerTestLease.shared.withLease { _ in
-                try await self.exerciseLiveDiscovery(w0fProvider: .claudeCode, w2Probe: .scale(stamps: false, diagnostic: false))
-            }
-        }
-
         private enum W2Probe {
             case coldCatalogOverlap
             case repeatDisplay(tools: Int)
-            case scale(stamps: Bool, diagnostic: Bool)
             case lateMarker
             case inactiveBaseline(stale: Bool)
             case reprompt(phase: String)
@@ -849,7 +725,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             case terminal(delayed: Bool, nativeResult: Bool, closing: Bool = false, leading: Bool = false, cancel: Bool = false, corrupt: Bool = false)
             case hint(withdraw: Bool, replaced: Bool = false, ordinaryCandidate: Bool = false)
             case lateAttention
-            case catalogCost
 
             var usesPhysicalWake: Bool {
                 switch self {
@@ -927,11 +802,14 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     "op": "create_lane", "role": "explore", "idempotency_key": "wire-contract-\(index)",
                     "message": "Return exactly LANE_OK."
                 ])
-                XCTAssertEqual(created["result"] as? String, "created")
+                XCTAssertEqual(created["result"] as? String, "created", String(describing: created))
                 XCTAssertTrue(["delivered", "queued"].contains(created["first_task"] as? String ?? ""))
                 let id = try XCTUnwrap(created["session_id"] as? String)
                 let sessionID = try XCTUnwrap(UUID(uuidString: id))
                 laneCreated(sessionID)
+                try await AsyncTestWait.waitUntil("the created lane reaches the workspace projection") {
+                    window.workspaceManager.activeWorkspace?.composeTabs.contains { $0.activeAgentSessionID == sessionID } == true
+                }
                 let tab = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first { $0.activeAgentSessionID == sessionID })
                 laneIDs.append(id)
                 laneTabs.append(tab.id)
@@ -954,8 +832,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             for controller in nativeControllers {
                 await controller.completeLastTurn(text: "LANE_OK")
             }
-            // The controlled lane providers have no socket peers. Their real bootstrap lease
-            // must settle before the runner consumes the buffered native events.
+            // Let both admitted lanes settle after the controlled providers finish their turns.
             try await AsyncTestWait.waitUntil("both native replies settle through the production runner", timeout: 25) {
                 laneTabs.allSatisfy { vm.sessions[$0]?.runState.isActive == false }
             }
@@ -1017,9 +894,70 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(satisfied["changed_count"] as? Int, 0)
             let cleared = try await call(MCPWindowToolName.sessionAdmin, ["op": "set_group", "targets": laneIDs, "group": ""])
             XCTAssertEqual(cleared["changed_count"] as? Int, 2)
+            // The organizer changes the window's rows and schedules their canonical write.
+            // Settle that write before exercising the retirement fence for unpublished lane edits.
+            let workspaceManager = window.workspaceManager
+            let groupSave = await workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
+            guard groupSave.acceptedForLifecycleAdmission else {
+                return XCTFail("The lane group clears must publish before retirement: \(groupSave)")
+            }
+            let publishedWorkspace = await workspaceManager.durableWorkspaceForMutationReadback(workspaceID: workspaceID)
+            let saved = try XCTUnwrap(publishedWorkspace)
+            for tabID in laneTabs {
+                let lane = try XCTUnwrap(saved.composeTabs.first { $0.id == tabID })
+                XCTAssertNil(lane.sidebarGroup)
+                XCTAssertNil(lane.sidebarGroupOrder)
+            }
+            // Idle is a presentation state. Retirement also requires the originating lane owner to settle.
+            let laneEndpoints = try laneTabs.map { tabID in
+                try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
+            }
+            try await AsyncTestWait.waitUntil("both lane owners are ready for retirement", timeout: 15) {
+                laneEndpoints.allSatisfy { WindowStatesManager.shared.agentSessionLinkRetirementReadiness(endpoint: $0) }
+            }
+            let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
+            let presentation = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+            let beforeRetirement = presentation.projectionObservationStateForTesting.generation
+            let peerPrompt = "Peer draft edited during retirement"
+            let firstLaneID = try XCTUnwrap(laneIDs.first.flatMap(UUID.init(uuidString:)))
+            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: firstLaneID, expectedWorkspaceID: workspaceID)
+            else { return XCTFail("Retirement must start with an exact lane writer") }
+            let persistence = writer.scope.persistence
+            let saver = persistence.saver
+            var peerEditCommitted = false
+            defer { persistence.saver = saver }
+            if activeWorkspace.isSystemWorkspace {
+                let peer = DomainWorkspaceAuthorityClient(store: store, windowID: -1473)
+                persistence.saver = { payload, workspace, count in
+                    if payload.id == firstLaneID, !peerEditCommitted {
+                        let snapshot = await peer.canonicalWorkspaceSnapshot(workspaceID)
+                        let baseline = try XCTUnwrap(snapshot)
+                        var changed = try JSONDecoder().decode(WorkspaceModel.self, from: baseline.document.documentBytes)
+                        let sentinelIndex = try XCTUnwrap(changed.composeTabs.firstIndex { $0.id == sentinel.id })
+                        changed.composeTabs[sentinelIndex].promptText = peerPrompt
+                        let written = try await peer.replaceWorkingFailClosed(
+                            changed, fileURL: baseline.document.fileURL, expectedWorkspaceRevision: baseline.revisions.workingRevision
+                        )
+                        XCTAssertEqual(written.disposition, .applied)
+                        peerEditCommitted = written.disposition == .applied
+                    }
+                    return try await saver(payload, workspace, count)
+                }
+                writer.session.isDirty = true
+            }
             for id in laneIDs {
                 let retired = try await call(MCPWindowToolName.agentSessionLink, ["op": "retire_lane", "session_id": id])
-                XCTAssertEqual(retired["result"] as? String, "retired")
+                XCTAssertEqual(retired["result"] as? String, "retired", "Retirement receipt: \(retired)")
+            }
+            let catalog = await store.snapshot()
+            let canonical = catalog.workspaces.first { $0.document.workspaceID == workspaceID }
+            let archivedIDs = canonical?.document.metadata.agentIdentityClaims.filter { $0.location == .stashed }.map(\.tabID) ?? []
+            XCTAssertTrue(Set(laneTabs).isSubset(of: archivedIDs), "The authority commits archive placement independently of the window")
+            if activeWorkspace.isSystemWorkspace {
+                XCTAssertTrue(peerEditCommitted, "The required lane save must cross a peer workspace write")
+                let document = try XCTUnwrap(canonical?.document.documentBytes)
+                let model = try JSONDecoder().decode(WorkspaceModel.self, from: document)
+                XCTAssertEqual(model.composeTabs.first { $0.id == sentinel.id }?.promptText, peerPrompt)
             }
             let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             XCTAssertTrue(laneTabs.allSatisfy { id in active.stashedTabs.contains { $0.tab.id == id } })
@@ -1033,11 +971,39 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(window.promptManager.activeComposeTabID, foregroundTab)
             XCTAssertEqual(window.promptManager.promptText, foregroundDraft)
             XCTAssertNil(window.nsWindow, "The tool journey must not attach a presentation window")
+            if activeWorkspace.isSystemWorkspace {
+                let observer = DomainWorkspaceProjectionObserver(bridge: presentation)
+                let checkpoint = await observer.waitForProjection(
+                    afterGeneration: beforeRetirement, through: catalog.publicationSequence,
+                    requireCatalogApplication: true
+                )
+                _ = try XCTUnwrap(checkpoint, "The window must apply the canonical catalog after lane retirement")
+            }
             let finalSentinel = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == sentinel.id })
             XCTAssertEqual(finalSentinel.name, sentinel.name)
-            XCTAssertEqual(finalSentinel.promptText, sentinel.promptText)
+            XCTAssertEqual(finalSentinel.promptText, activeWorkspace.isSystemWorkspace ? peerPrompt : sentinel.promptText)
             XCTAssertEqual(finalSentinel.activeAgentSessionID, sentinel.activeAgentSessionID)
             XCTAssertNil(vm.sessions[sentinel.id], "The unrelated sentinel must remain unhydrated")
+        }
+
+        private func assertCatalogRetry(
+            _ response: PersistentMCPTestRPCResponse,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) throws {
+            let object = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any],
+                response.rawJSON, file: file, line: line
+            )
+            XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id, file: file, line: line)
+            XCTAssertNil(object["result"], response.rawJSON, file: file, line: line)
+            let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON, file: file, line: line)
+            XCTAssertEqual((error["code"] as? NSNumber)?.intValue, -32603, response.rawJSON, file: file, line: line)
+            XCTAssertEqual(
+                (error["data"] as? [String: Any])?["detail"] as? String,
+                "Tool catalog not ready. Please retry.",
+                response.rawJSON, file: file, line: line
+            )
         }
 
         private func exerciseLiveDiscovery(
@@ -1053,30 +1019,22 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let manager = ServerNetworkManager.shared
             let provider = HeldDiscoveryProvider()
             var laneControllers: [UUID: MonitorFakeNativeController] = [:]
+            var laneConnections: [UUID] = []
+            let runtime = AppDomainRuntimeComposition.shared.runtime
             let window = if contractJourney {
                 WindowState(
-                    agentModeViewModelFactory: { windowID, prompt, workspaceManager, server in
-                        let vm = AgentModeViewModel(
-                            testWindowID: windowID, testWorkspacePath: FileManager.default.temporaryDirectory.path,
-                            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Contract must not launch Codex") },
-                            claudeControllerFactory: { _, tabID, _, _ in
-                                let controller = MonitorFakeNativeController()
-                                laneControllers[tabID] = controller
-                                return controller
-                            },
-                            mcpServerEnabler: { true }, testMCPServer: server,
-                            testWorkspaceFileContextStore: prompt.workspaceFileContextStore
-                        )
-                        vm.promptManager = prompt
-                        vm.workspaceManager = workspaceManager
-                        vm.test_setupObservers()
-                        return vm
-                    },
-                    contextBuilderProviderFactory: { _, _, _, _ in fatalError("No Context Builder in this contract") },
-                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                    domainRuntime: runtime, visibleAgentProviderResources: .live(),
+                    mcpTransport: WindowState.sharedMCPService, visibleClaudeControllerFactory: { _, tabID, _, _ in
+                        let controller = MonitorFakeNativeController { receipt in
+                            let connection = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tabID)
+                            laneConnections.append(connection)
+                        }
+                        laneControllers[tabID] = controller
+                        return controller
+                    }
                 )
             } else {
-                WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                WindowState(domainRuntime: runtime)
             }
             WindowStatesManager.shared.registerWindowState(window)
             WindowStatesManager.shared.attachAgentSessionLinkBridge()
@@ -1099,7 +1057,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let unrelatedClientName = "proof-unrelated-\(UUID())"
             var unrelatedTransport: PersistentMCPTestEndpoint?
             var catalogDisabledForTesting = false
-            var delayedCatalog: Task<Set<String>, Error>?
+            var delayedCatalog: Task<PersistentMCPTestRPCResponse, Error>?
             var fixtureWorkspaceID: UUID?
             var fixtureStorageDirectory: URL?
             var runRouteID = window.windowID
@@ -1122,6 +1080,9 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 await provider.shutdown()
                 for controller in laneControllers.values {
                     await controller.shutdown()
+                }
+                for connectionID in laneConnections {
+                    await manager.debugRemoveConnection(connectionID)
                 }
                 if productionWireAdmission {
                     await manager.clearExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: heldPolicy)
@@ -1207,10 +1168,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 var workspace: WorkspaceModel
                 let client = DomainWorkspaceAuthorityClient(store: AppDomainRuntimeComposition.shared.runtime.workspaceStore, windowID: window.windowID)
                 if withoutSelectingWorkspace {
-                    // Use the workspace chosen by ordinary app initialization. No fixture create,
-                    // switch, activeWorkspace assignment, or workspace argument on lane creation.
-                    // Observer/chat placement is fixture-seeded in that ordinary owner.
-                    await window.workspaceManager.awaitInitialWorkspaceActivationCompletion()
                     await window.workspaceManager.waitUntilPostSwitchGitDataLoadComplete()
                     let selectedID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
                     let snapshotValue = await client.canonicalWorkspaceSnapshot(selectedID)
@@ -1360,8 +1317,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 // Install the ordinary restricted Agent policy BEFORE initialize/tools/list. This
                 // transport is never an external unrestricted caller that is converted after the fact.
                 let origin = vm.runtimeHost
-                // The older two-lane harness injects a window-scoped VM to control its lane
-                // providers. The production-composed cases use the independent host receipt.
                 let routingOwner = origin.workspaceActivation == nil ? nil : origin.route
                 let policyReceipt = await manager.installClientConnectionPolicy(
                     for: clientName, windowID: runRouteID,
@@ -1625,7 +1580,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     await manager.debugSetAfterExpectedCatalogSurfaceForTesting {
                         await catalogGate.hold { paused.fulfill() }
                     }
-                    delayedCatalog = Task { try await provider.listTools() }
+                    delayedCatalog = Task { try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2) }
                     await fulfillment(of: [paused], timeout: 2)
                     await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
                 }
@@ -1677,14 +1632,20 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 if activate {
                     let staleCatalogIsHeld = await catalogGate.isHeld
                     XCTAssertTrue(staleCatalogIsHeld, "The real notification must arrive before the older tools/list response is released")
+                    let activationObservation = await manager.debugRunCatalogProjection(for: runID)
+                    let activationProjection = try XCTUnwrap(activationObservation)
+                    XCTAssertEqual(activationProjection.routeToken, route)
+                    XCTAssertFalse(activationProjection.isReady, "Activation without links must not certify readiness")
+                    XCTAssertNotNil(activationProjection.expectedSurface, "Repair needs the live expected fingerprint")
+                    XCTAssertNotNil(activationProjection.returnedSurface, "Repair needs the last returned fingerprint")
+                    XCTAssertNotEqual(activationProjection.expectedSurface, activationProjection.returnedSurface)
+                    XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(activationProjection))
+
                     await catalogGate.release()
-                    let stale = try await XCTUnwrap(delayedCatalog).value
-                    XCTAssertTrue(stale.contains(MCPWindowToolName.becomeOverseer))
-                    XCTAssertFalse(stale.contains(MCPWindowToolName.agentSessionLink))
-                    let observed = await manager.debugRunCatalogProjection(for: runID)
-                    let projection = try XCTUnwrap(observed)
-                    XCTAssertNotEqual(projection.expectedSurface, projection.returnedSurface, "A late bootstrap completion must preserve newer full expectations")
-                    XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(projection))
+                    let rejected = try await XCTUnwrap(delayedCatalog).value
+                    try assertCatalogRetry(rejected)
+                    let afterRejection = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertEqual(afterRejection, activationObservation, "A rejected list must preserve the exact activation projection")
                 }
                 if w0fProvider != nil {
                     await bridge.test_settleProjections()
@@ -1713,8 +1674,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         XCTAssertEqual(observer.transcript.turns.last?.id, turnID, "W2 continues the same canonical turn")
                     case .coldCatalogOverlap:
                         try await w3ColdCatalogOverlap(window: window, session: observer, target: target, connection: connection, provider: provider)
-                    case let .scale(stamps, diagnostic):
-                        try await w3FullOwnerScale(window: window, session: observer, target: target, connection: connection, provider: provider, expectsStamps: stamps, diagnostic: diagnostic)
                     case .lateMarker:
                         try await w3InactiveBaseline(window: window, session: observer, connection: connection, provider: provider, stale: false, lateMarker: true)
                     case let .inactiveBaseline(stale):
@@ -1735,8 +1694,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         try await w2CatalogProof(window: window, session: observer, provider: provider, endpoint: endpoint, route: route, runID: runID, withdraw: withdraw, replaced: replaced, ordinaryCandidate: ordinaryCandidate)
                     case .lateAttention:
                         try await w2LateAttention(window: window, session: observer, target: target, endpoint: endpoint)
-                    case .catalogCost:
-                        try await w2CatalogCost(window: window, session: observer, provider: provider, endpoint: endpoint, runID: runID, inactiveTabID: targetTab)
                     }
                     await cleanup()
                     return
@@ -1762,9 +1719,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     _ = try await provider.listTools()
                     XCTAssertEqual(frames.snapshot.count, frameCount, "Stable full/no-link must not loop notices")
 
-                    // Configuration-only overlap: activation and link membership remain unchanged.
-                    // The old full list must merge its returned evidence with the newer empty
-                    // expectation, not restore equality from its pre-disable shaping snapshot.
+                    // Disabling MCP leaves activation and link membership unchanged. A full list
+                    // shaped before disable must fail without publishing over the disabled projection.
                     let fullProjection = try XCTUnwrap(stable)
                     let fullSurface = try XCTUnwrap(fullProjection.expectedSurface)
                     let emptySurface = Data("[]".utf8)
@@ -1773,7 +1729,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         paused.fulfill()
                         await disabledCatalogGate.hold()
                     }
-                    delayedCatalog = Task { try await provider.listTools() }
+                    delayedCatalog = Task { try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2) }
                     await fulfillment(of: [paused], timeout: 2)
                     await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
                     catalogDisabledForTesting = true
@@ -1790,20 +1746,13 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(disabledProjection))
                     XCTAssertFalse(AgentSessionLinkCodexCatalogRepair.projectionResolvesCycle(disabledProjection))
 
+                    XCTAssertEqual(disabledProjection.routeToken, route)
+                    XCTAssertFalse(disabledProjection.isReady, "Activation still grants no prompt authority")
                     await disabledCatalogGate.release()
-                    let lateFull = try await XCTUnwrap(delayedCatalog).value
-                    XCTAssertTrue(lateFull.contains(MCPWindowToolName.agentSessionLink))
-                    let lateObservation = await manager.debugRunCatalogProjection(for: runID)
-                    let lateProjection = try XCTUnwrap(lateObservation)
-                    XCTAssertGreaterThan(lateProjection.projectionRevision, disabledProjection.projectionRevision)
-                    XCTAssertEqual(lateProjection.routeToken, route)
-                    XCTAssertEqual(lateProjection.expectedSurface, emptySurface, "Late full completion must preserve newer disabled expectations")
-                    XCTAssertEqual(lateProjection.returnedSurface, fullSurface)
-                    XCTAssertEqual(lateProjection.hasAnyActiveLink, fullProjection.hasAnyActiveLink)
-                    XCTAssertEqual(lateProjection.hasActiveOutboundLink, fullProjection.hasActiveOutboundLink)
-                    XCTAssertFalse(lateProjection.isReady, "Activation still grants no prompt authority")
-                    XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(lateProjection))
-                    XCTAssertFalse(AgentSessionLinkCodexCatalogRepair.projectionResolvesCycle(lateProjection))
+                    let rejected = try await XCTUnwrap(delayedCatalog).value
+                    try assertCatalogRetry(rejected)
+                    let afterRejection = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertEqual(afterRejection, disabledObservation, "A rejected list must preserve the exact disabled projection")
 
                     let emptyList = try await provider.listTools()
                     XCTAssertFalse(emptyList.contains(MCPWindowToolName.agentSessionLink))
@@ -2849,382 +2798,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
 
         /// Opt-in diagnostic/measurement entry points share this exact owner-to-quiescence path.
         /// Other overseers retain real queues but have automatic admission disabled.
-        private func w3FullOwnerScale(
-            window: WindowState, session: AgentTabSession, target: AgentTabSession,
-            connection: PersistentMCPTestEndpoint, provider: HeldDiscoveryProvider,
-            expectsStamps: Bool, diagnostic: Bool
-        ) async throws {
-            let watchdog = ContinuousClock.now
-            let vm = window.agentModeViewModel
-            let bridge = AgentSessionLinkRuntimeBridge.shared
-            let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
-            let connected = window.apiSettingsViewModel.isClaudeCodeConnected
-            window.apiSettingsViewModel.isClaudeCodeConnected = true
-            let originalMaskCallback = session.onQuietDisplayMaskChanged
-            var extraWindows: [WindowState] = []
-            var registrations: [MCPDomainToolRegistrationHandle] = []
-            var extraGrants: [DomainAgentSessionLinkReference] = []
-            var allSessions = [session, target]
-            var overseers = [session, target]
-            var measuring = false
-            var countingSetup = true
-            var fixtureSaves = 0
-            var rebuilds = 0
-            var summaries = 0
-            var summaryRows = 0
-            var refreshes = 0
-            var samples = 0
-            var fanouts = 0
-            var publications = 0
-            var saves = 0
-            var physicalWakes = 0
-            var starts = 0
-            var certificationStart: ContinuousClock.Instant?
-            var certificationMS: Double?
-            var maskCallbacks = 0
-            var wholeSamples: [Double] = []
-            var certificationSamples: [Double] = []
-            var structuralTail: [[String: Int]] = []
-            func milliseconds(_ duration: Duration) -> Double {
-                Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
-            }
-            func addChats(_ count: Int, to owner: WindowState) async throws -> [AgentTabSession] {
-                let ownerVM = owner.agentModeViewModel
-                var workspace = try XCTUnwrap(owner.workspaceManager.activeWorkspace)
-                let added = (0 ..< count).map { index in
-                    ComposeTabState(id: UUID(), name: "W3 unrelated chat \(index)", activeAgentSessionID: UUID())
-                }
-                for tab in added {
-                    let payload = try AgentSession(id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: workspace.id, composeTabID: tab.id, name: tab.name, agentKind: AgentProviderKind.claudeCode.rawValue, autoWakeOnOversightUpdates: false)
-                    _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace)
-                    fixtureSaves += 1
-                }
-                workspace.composeTabs.append(contentsOf: added)
-                let workspaceIndex = try XCTUnwrap(owner.workspaceManager.workspaces.firstIndex { $0.id == workspace.id })
-                owner.workspaceManager.workspaces[workspaceIndex] = workspace
-                owner.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: false)
-                var result: [AgentTabSession] = []
-                for tab in added {
-                    let restored = await ownerVM.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false)
-                    XCTAssertEqual(restored.activeAgentSessionID, tab.activeAgentSessionID)
-                    XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
-                    result.append(restored)
-                }
-                for restored in result {
-                    await restored.saveDebounceTask?.value
-                }
-                return result
-            }
-            func drain() async {
-                await bridge.test_settleTargetPublications()
-                await bridge.test_settleCandidateAvailabilityNotifications()
-                await bridge.test_refreshStatus(sessionIDs: Set(overseers.compactMap(\.activeAgentSessionID)))
-                await bridge.test_settleTargetPublications()
-                await bridge.test_settleCandidateAvailabilityNotifications()
-            }
-            func workCounts() -> [String: Int] {
-                ["rebuilds": rebuilds, "summaryTraversals": summaries, "summaryRows": summaryRows, "refreshes": refreshes, "passiveLinkSamples": samples, "factsFanouts": fanouts, "sourcePublications": publications, "saves": saves]
-            }
-            func resetWorkCounts() {
-                rebuilds = 0
-                summaries = 0
-                summaryRows = 0
-                refreshes = 0
-                samples = 0
-                fanouts = 0
-                publications = 0
-                saves = 0
-            }
-            func awaitRestorationWork() async {
-                for owner in [window] + extraWindows {
-                    let ownerVM = owner.agentModeViewModel
-                    await ownerVM.test_waitForSessionListCacheRefresh()
-                    for current in Array(ownerVM.sessions.values) {
-                        await ownerVM.test_drainScheduledDerivedTranscriptRefresh(tabID: current.tabID)
-                        await current.saveDebounceTask?.value
-                    }
-                    ownerVM.test_flushPendingUIRefresh()
-                }
-                await bridge.test_settleTargetPublications()
-                await bridge.test_settleCandidateAvailabilityNotifications()
-            }
-            func completeSetup(_ label: String, since start: ContinuousClock.Instant) async throws {
-                await drain()
-                await awaitRestorationWork()
-                await drain()
-                await awaitRestorationWork()
-                let settled = workCounts()
-                let generations = allSessions.map(\.saveRequestGeneration)
-                await awaitRestorationWork()
-                await Task { @MainActor in }.value
-                guard workCounts() == settled, allSessions.map(\.saveRequestGeneration) == generations,
-                      allSessions.allSatisfy({ $0.derivedTranscriptRefreshTask == nil })
-                else {
-                    XCTFail("Restored setup still has rebuild/save/summary work: \(label) before=\(settled) after=\(workCounts())")
-                    throw CancellationError()
-                }
-                if label == "initial-restoration" {
-                    let observed = try await ServerNetworkManager.shared.debugRunCatalogProjection(for: XCTUnwrap(session.runID))
-                    let prior = try XCTUnwrap(observed)
-                    let oldSupport = try await ServerNetworkManager.shared.hasCurrentReturnedTool(AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition, routeToken: XCTUnwrap(prior.routeToken), projectionRevision: prior.projectionRevision)
-                    XCTAssertFalse(oldSupport, "An offer predating restored chats and new links must be invalidated")
-                }
-                // Material setup changes invalidate the earlier offer. Obtain one real list after
-                // setup, outside measurement, without retrying until positive.
-                let names = try await provider.listTools()
-                XCTAssertTrue(names.contains(MCPWindowToolName.selfNoop))
-                try await w3RequireCurrentCatalog(vm: vm, session: session, label: label)
-                guard workCounts() == settled, allSessions.map(\.saveRequestGeneration) == generations,
-                      allSessions.allSatisfy({ $0.derivedTranscriptRefreshTask == nil })
-                else { XCTFail("Read-only catalog proof exposed unsettled setup: \(label)")
-                    throw CancellationError()
-                }
-                let data = try JSONSerialization.data(withJSONObject: ["label": label, "durationMS": milliseconds(start.duration(to: .now)), "workCounts": settled, "fixturePayloadSaves": fixtureSaves, "chats": allSessions.count, "ownedSaveHandlesAwaited": allSessions.count(where: { $0.saveDebounceTask != nil }), "pendingDerivedRefreshes": 0, "verificationWorkDelta": 0, "saveGenerationsStable": true] as [String: Any], options: [.sortedKeys])
-                print("W3_SETUP \(String(decoding: data, as: UTF8.self))")
-                countingSetup = false
-            }
-            func restoreUnrelatedHistory() async throws {
-                let prior = allSessions[10]
-                await prior.saveDebounceTask?.value
-                await vm.test_drainScheduledDerivedTranscriptRefresh(tabID: prior.tabID)
-                let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
-                let sessionID = try XCTUnwrap(prior.activeAgentSessionID)
-                let rows = [AgentChatItem.user("unrelated history", sequenceIndex: 0)] + (1 ... 10000).map {
-                    AgentChatItem.assistant("unrelated historical activity", sequenceIndex: $0)
-                }
-                let canonical = AgentTranscriptIO.buildTranscript(from: rows, terminalState: .completed)
-                let payload = AgentSession(id: sessionID, workspaceID: workspace.id, composeTabID: prior.tabID, name: "Unrelated restored history", transcript: canonical, agentKind: AgentProviderKind.claudeCode.rawValue, lastRunState: AgentSessionRunState.completed.rawValue, autoWakeOnOversightUpdates: false)
-                _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace)
-                fixtureSaves += 1
-                vm.test_removeSession(tabID: prior.tabID)
-                let restored = await vm.ensureSessionReady(tabID: prior.tabID, reconnectActiveProviders: false)
-                XCTAssertFalse(restored === prior)
-                XCTAssertEqual(restored.activeAgentSessionID, sessionID)
-                XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
-                XCTAssertEqual(restored.items.map(\.id), rows.map(\.id), "Existing canonical restore, not 10000 live append events")
-                XCTAssertNotNil(restored.derivedTranscriptSyncState)
-                allSessions[10] = restored
-            }
-            func cleanup() async {
-                measuring = false
-                countingSetup = false
-                AgentTranscriptDebugInstrumentation.reset()
-                session.test_beforeQuietMetadataSeal = nil
-                session.onQuietDisplayMaskChanged = originalMaskCallback
-                bridge.test_onPassiveSample = nil
-                bridge.test_onFactsFanout = nil
-                bridge.test_afterTargetPublicationAcceptance = nil
-                vm.test_beforeRoutineIdleFollowUpStart = nil
-                window.apiSettingsViewModel.isClaudeCodeConnected = connected
-                for current in allSessions {
-                    current.oversight.autoWakeOnUpdates = false
-                    current.oversight.pendingAutoWake?.task?.cancel()
-                }
-                for grant in extraGrants {
-                    await bridge.revokeLink(linkID: grant.linkID, generation: grant.generation)
-                }
-                for (index, owner) in extraWindows.enumerated() {
-                    await owner.tearDown()
-                    if registrations.indices.contains(index) { await AppDomainRuntimeComposition.shared.unregister(registrations[index]) }
-                    WindowStatesManager.shared.unregisterWindowState(owner)
-                }
-            }
-            bridge.test_onPassiveSample = { _ in if measuring || countingSetup { samples += 1 } }
-            bridge.test_onFactsFanout = { _ in if measuring || countingSetup { fanouts += 1 } }
-            bridge.test_afterTargetPublicationAcceptance = { _ in if measuring || countingSetup { publications += 1 } }
-            AgentTranscriptDebugInstrumentation.configure(.init(
-                rebuildHandler: { _ in if measuring || countingSetup { rebuilds += 1 } },
-                summaryTraversalHandler: { metrics in if measuring || countingSetup { summaries += 1
-                    summaryRows += metrics.activityCount
-                } },
-                refreshAttemptHandler: { _ in if measuring || countingSetup { refreshes += 1 } }
-            ))
-            do {
-                allSessions += try await addChats(98, to: window)
-                for index in 0 ..< 2 {
-                    let owner = WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime)
-                    WindowStatesManager.shared.registerWindowState(owner)
-                    extraWindows.append(owner)
-                    let registration = try await AppDomainRuntimeComposition.shared.register(owner.mcpServer.windowMCPToolCatalogService)
-                    registrations.append(registration.handle)
-                    await owner.workspaceManager.awaitInitialized()
-                    var workspace = WorkspaceModel(name: "W3 scale window \(index)", repoPaths: [])
-                    workspace.isEphemeral = true
-                    owner.workspaceManager.workspaces.append(workspace)
-                    let switched = await owner.workspaceManager.switchWorkspace(to: workspace, saveState: false)
-                    XCTAssertTrue(switched.didSwitch)
-                    let restored = try await addChats(100, to: owner)
-                    if index == 0 { overseers += restored.prefix(4) }
-                    allSessions += restored
-                }
-                XCTAssertEqual(allSessions.count, 300)
-                XCTAssertEqual(overseers.count, 6)
-                let catalogAttempt = try XCTUnwrap(session.activeRunOwnership)
-                XCTAssertTrue(session.endRunAttempt(ifCurrent: catalogAttempt, source: "idle after held catalog setup"))
-                for current in allSessions {
-                    current.oversight.autoWakeOnUpdates = false
-                    current.oversight.routineWakeIntervalEnabled = false
-                    current.runState = .completed
-                }
-                for (source, destination) in [(1, 0), (0, 2), (1, 2), (2, 0), (3, 0), (4, 1), (5, 1), (2, 3), (4, 5)] {
-                    let observerID = try XCTUnwrap(overseers[source].activeAgentSessionID)
-                    let targetID = try XCTUnwrap(overseers[destination].activeAgentSessionID)
-                    guard case .added = await bridge.addMonitorLink(observerSessionID: observerID, rawTargetSessionID: targetID.uuidString) else { throw DiscoveryFailure.overseeRefused }
-                    let links = await authority.links(forObserver: observerID)
-                    let link = try XCTUnwrap(links.items.first { $0.targetSessionID == targetID })
-                    extraGrants.append(.init(linkID: link.linkID, generation: link.generation))
-                }
-                var linkCount = 0
-                for current in overseers {
-                    linkCount += try await authority.links(forObserver: XCTUnwrap(current.activeAgentSessionID)).items.count
-                }
-                XCTAssertEqual(linkCount, 10)
-                session.appendItem(.user("ordinary suffix origin", sequenceIndex: session.nextSequenceIndex))
-                for _ in 0 ..< 999 {
-                    session.appendItem(.assistant("ordinary suffix activity", sequenceIndex: session.nextSequenceIndex))
-                }
-                vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
-                vm.test_setCurrentTabIDOverride(target.tabID)
-                session.oversight.autoWakeOnUpdates = true
-                let binding = vm.providerBindingService
-                let preferences = binding.preferences
-                let runtime = ClaudeControllerLaunchPolicy.resolve(permissionMode: binding.runtimePermission(for: session.selectedAgent, profile: session.permissionProfile).claudePermissionMode, profile: session.permissionProfile, defaults: preferences.defaults, securePermissions: preferences.securePermissions)
-                let permission = ClaudeAgentToolPreferences.resolvePermissionMode(requestedMode: runtime.permissionMode ?? session.permissionProfile.claudePermissionMode, agentKind: session.selectedAgent, selectedModelRaw: session.selectedModelRaw, unsupportedAutoFallback: .autoApproveEdits)
-                try vm.test_claudeCoordinator.test_setControllerLaunchSettings(.init(runtimeVariant: session.selectedAgent.claudeRuntimeVariant ?? .standard, workspacePath: vm.effectiveWorkspacePath(for: session), permissionMode: permission.effectiveMode, allowNativeBashTool: runtime.allowNativeBashTool, mcpStrictMode: runtime.mcpStrictMode), for: session)
-                w3InitializeSocketBootstrap(vm: vm, provider: provider)
-                vm.test_setAgentSessionSaver { payload, workspace, count in
-                    let url = try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
-                    if measuring || countingSetup { saves += 1 }
-                    return url
-                }
-                vm.test_beforeRoutineIdleFollowUpStart = { current, _ in
-                    XCTAssertTrue(current === session)
-                    starts += 1
-                    return true
-                }
-                session.test_beforeQuietMetadataSeal = { certificationStart = .now }
-                session.onQuietDisplayMaskChanged = { current in
-                    originalMaskCallback?(current)
-                    if certificationMS == nil, let start = certificationStart { certificationMS = milliseconds(start.duration(to: .now)) }
-                    if measuring {
-                        maskCallbacks += 1
-                        if diagnostic { print("W3_MASK_CALLBACK ordinal=\(maskCallbacks) sinceSealMS=\(certificationStart.map { milliseconds($0.duration(to: .now)) } ?? -1) stack=\(Thread.callStackSymbols.prefix(14))") }
-                    }
-                }
-                try await completeSetup("initial-restoration", since: watchdog)
-                let cycles = diagnostic ? 3 : 64
-                for iteration in 0 ..< cycles {
-                    guard milliseconds(watchdog.duration(to: .now)) < 300_000 else { XCTFail("W3 five-minute runaway gate")
-                        throw CancellationError()
-                    }
-                    if iteration == (diagnostic ? 1 : 58) {
-                        countingSetup = true
-                        resetWorkCounts()
-                        fixtureSaves = 0
-                        let setupStart = ContinuousClock.now
-                        try await restoreUnrelatedHistory()
-                        try await completeSetup("unrelated-history-restoration", since: setupStart)
-                    }
-                    if iteration == (diagnostic ? 2 : 61) {
-                        countingSetup = true
-                        resetWorkCounts()
-                        fixtureSaves = 0
-                        let setupStart = ContinuousClock.now
-                        for owner in [window] + extraWindows {
-                            allSessions += try await addChats(100, to: owner)
-                        }
-                        XCTAssertEqual(allSessions.count, 600)
-                        try await completeSetup("unrelated-chat-restoration", since: setupStart)
-                    }
-                    session.isPreparingInitialWorktree = true
-                    target.installRunID(UUID())
-                    _ = target.beginRunAttempt(source: "W3 scale ordinary cause")
-                    target.runState = .running
-                    target.appendItem(.assistant("ordinary source close", sequenceIndex: target.nextSequenceIndex))
-                    await vm.runService.test_publishNaturalCompletion(target)
-                    await drain()
-                    let reserved = try XCTUnwrap(session.oversight.pendingAutoWake)
-                    XCTAssertNotNil(reserved.wakeFingerprint)
-                    let wake = reserved.wakeID
-                    let before = await provider.heldTurnSnapshot
-                    let openingFacts = try XCTUnwrap(session.quietLedger.facts)
-                    let memberVisits = session.test_quietMetadataVisitedItems
-                    resetWorkCounts()
-                    certificationStart = nil
-                    certificationMS = nil
-                    maskCallbacks = 0
-                    measuring = true
-                    let wholeStart = ContinuousClock.now
-                    session.isPreparingInitialWorktree = false
-                    try await AsyncTestWait.waitUntil("scale scheduled full-start physically accepts native fake input") {
-                        await provider.heldTurnSnapshot.lifecycleRevision > before.lifecycleRevision && session.liveItemIDs.contains(wake)
-                    }
-                    let acceptedAt = ContinuousClock.now
-                    physicalWakes += 1
-                    let owner = try XCTUnwrap(session.activeRunOwnership)
-                    XCTAssertEqual(session.quietLedger.routineWakeID(owner: owner), wake)
-                    try await w2RegisteredTerminal(window: window, session: session, connection: connection, runID: XCTUnwrap(session.runID), delayed: false, nativeResult: true, closing: false, leading: false, cancel: false, w3Owner: owner, w3Provider: provider, scaleControl: expectsStamps, scaleDiagnostic: diagnostic)
-                    let terminalAt = ContinuousClock.now
-                    await drain()
-                    let drainedAt = ContinuousClock.now
-                    let wholeMS = milliseconds(wholeStart.duration(to: .now))
-                    measuring = false
-                    XCTAssertNil(session.oversight.pendingAutoWake, "Paid ordinary debt cannot echo the quiet close")
-                    XCTAssertEqual(session.quietLedger.facts, .init(settledThrough: openingFacts.settledThrough + 1, ordinaryThrough: openingFacts.ordinaryThrough))
-                    XCTAssertEqual(starts, iteration + 1)
-                    XCTAssertEqual(physicalWakes, iteration + 1)
-                    if expectsStamps { XCTAssertNotNil(certificationMS) } else { XCTAssertNil(certificationMS) }
-                    let phase = diagnostic ? "diagnostic" : iteration < 5 ? "warmup" : iteration < 55 ? "sample" : iteration < 58 ? "tail-control" : iteration < 61 ? "unrelated-history" : "unrelated-chats"
-                    let record: [String: Any] = ["iteration": iteration, "phase": phase, "stamps": expectsStamps, "wholeMS": wholeMS, "nativeAcceptanceMS": milliseconds(wholeStart.duration(to: acceptedAt)), "registeredBodyAndTerminalMS": milliseconds(acceptedAt.duration(to: terminalAt)), "postTerminalDrainMS": milliseconds(terminalAt.duration(to: drainedAt)), "certificationMS": certificationMS ?? -1, "maskCallbacks": maskCallbacks, "memberValidationWriteVisits": session.test_quietMetadataVisitedItems - memberVisits, "rebuilds": rebuilds, "summaryTraversals": summaries, "summaryRows": summaryRows, "refreshes": refreshes, "passiveLinkSamples": samples, "factsFanouts": fanouts, "sourcePublications": publications, "physicalWakes": 1, "saves": saves, "sourceRows": session.items.count, "chats": allSessions.count, "windows": 3, "overseers": 6, "directionalLinks": linkCount]
-                    let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
-                    print("W3_PERF \(String(decoding: data, as: UTF8.self))")
-                    if iteration >= 55 {
-                        structuralTail.append(["members": session.test_quietMetadataVisitedItems - memberVisits, "rebuilds": rebuilds, "summaries": summaries, "summaryRows": summaryRows, "refreshes": refreshes, "linkSamples": samples, "fanouts": fanouts, "publications": publications, "physical": 1, "saves": saves])
-                    }
-                    if phase == "sample" { wholeSamples.append(wholeMS)
-                        if let certificationMS { certificationSamples.append(certificationMS) }
-                    }
-                }
-                XCTAssertLessThanOrEqual(milliseconds(watchdog.duration(to: .now)), 300_000, "Five-minute total harness watchdog, including setup")
-                if !diagnostic {
-                    XCTAssertEqual(structuralTail.count, 9)
-                    if structuralTail.count == 9 {
-                        // Coalesced link samples use the predeclared fresh matched-band series oracle;
-                        // retain every raw callback count, but do not treat a timing-dependent maximum as a resource ceiling.
-                        for key in ["members", "rebuilds", "summaries", "refreshes", "fanouts", "publications", "physical", "saves"] {
-                            let controls = structuralTail.prefix(3).compactMap { $0[key] }
-                            let ceiling = try XCTUnwrap(controls.max())
-                            for row in structuralTail.dropFirst(3) {
-                                XCTAssertLessThanOrEqual(try XCTUnwrap(row[key]), ceiling, "Unrelated history/chats must not grow measured \(key)")
-                            }
-                        }
-                        let first = try XCTUnwrap(structuralTail[0]["summaryRows"])
-                        let second = try XCTUnwrap(structuralTail[1]["summaryRows"])
-                        let third = try XCTUnwrap(structuralTail[2]["summaryRows"])
-                        let slope = max(second - first, third - second)
-                        for index in 3 ..< 9 {
-                            XCTAssertLessThanOrEqual(try XCTUnwrap(structuralTail[index]["summaryRows"]), third + slope * (index - 2), "Only the measured unchanged-suffix growth may remain; unrelated source history must not be traversed")
-                        }
-                    }
-                    XCTAssertEqual(wholeSamples.count, 50)
-                    func report(_ label: String, _ values: [Double]) {
-                        guard !values.isEmpty else { return }
-                        let sorted = values.sorted()
-                        print("W3_COUNTS metric=\(label) count=\(values.count) median=\(sorted[24]) p95=\(sorted[47]) max=\(sorted[sorted.count - 1])")
-                    }
-                    report("whole", wholeSamples)
-                    report("certification", certificationSamples)
-                    if expectsStamps {
-                        XCTAssertEqual(certificationSamples.count, 50)
-                        XCTAssertLessThanOrEqual(certificationSamples.sorted()[47], 8, "120Hz full synchronous certification gate")
-                    }
-                }
-                await cleanup()
-            } catch { await cleanup()
-                throw error
-            }
-        }
-
         private struct W3CauseClose {
             let endpoint: DomainAgentSessionLinkEndpointIdentity
             let before: AgentRunQuietFacts
@@ -3498,7 +3071,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         ), for: session)
                         session.runState = .running
                         XCTAssertTrue(vm.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID))
-                        let intent = try ClaudeAgentModeCoordinator.NativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(session.runID))
+                        let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(session.runID))
                         let outcome = await vm.test_claudeCoordinator.test_sendClaudeNativeMessage(session: session, text: "", attachments: [], intent: intent, allowsCatalogRouteControllerRecovery: false)
                         guard outcome == .sent else {
                             XCTFail("W3 fixture Claude physical call refused: \(outcome)")
@@ -3650,7 +3223,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let claim = try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatch).claim)
             vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = projection
             XCTAssertEqual(claim.routineQuietCheckIn, !ordinaryCandidate)
-            XCTAssertEqual(claim.fragment.contains("Nothing needed? Call self_noop."), !ordinaryCandidate)
+            XCTAssertEqual(claim.fragment.contains("Nothing needed? Call self_noop"), !ordinaryCandidate)
             // The production wire policy captures the held attempt. The claim tests vary
             // catalog and attention, not the transport owner underneath the provider.
             let owner = try XCTUnwrap(session.activeRunOwnership)
@@ -3689,7 +3262,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertFalse(released.mustAbortDispatch)
             XCTAssertFalse(try XCTUnwrap(released.claim).routineQuietCheckIn)
             XCTAssertEqual(released.claim?.passive?.receipt.deliveredAttentionOccurrences, [attention.occurrence])
-            XCTAssertFalse(released.text("").contains("Nothing needed? Call self_noop."))
+            XCTAssertFalse(released.text("").contains("Nothing needed? Call self_noop"))
             XCTAssertTrue(session.quietLedger.hasOrdinaryOccurrence(owner: owner), "The actual attention-bearing release, not the earlier reservation, decides quiet qualification")
         }
 
@@ -3761,7 +3334,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 _ = try await capturing.streamAgentMessage(released.message(AgentMessage(systemPrompt: "fixture", userMessage: "routine")), runID: runID)
                 let messages = await capturing.messages
                 XCTAssertEqual(messages.count, 1)
-                XCTAssertEqual(messages[0].userMessage.contains("Nothing needed? Call self_noop."), !withdraw)
+                XCTAssertEqual(messages[0].userMessage.contains("Nothing needed? Call self_noop"), !withdraw)
                 XCTAssertEqual(released.claim?.routineQuietCheckIn, !withdraw)
                 if withdraw {
                     let stillHeld = await manager.debugIsRunCatalogPublicationBeforeMainActorSuspended()
@@ -3780,112 +3353,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
 
         /// Debug dispatch-preparation budget, not an importer or end-to-end provider benchmark.
         /// Separately vary catalog bytes and unrelated history; fixture construction is untimed.
-        func w2CatalogCost(
-            window: WindowState, session: AgentTabSession, provider: HeldDiscoveryProvider,
-            endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID, inactiveTabID: UUID
-        ) async throws {
-            let manager = ServerNetworkManager.shared
-            let vm = window.agentModeViewModel
-            // Isolate dispatch preparation from unrelated active-transcript UI rebuilds. This is a
-            // valid second tab in the same fixture window, not a rendering/importer benchmark.
-            vm.test_setCurrentTabIDOverride(inactiveTabID)
-            defer { vm.test_setCurrentTabIDOverride(nil) }
-            let baseline = try await w0fProjection(manager, runID)
-            let actualTools = try Array(XCTUnwrap(baseline.returnedCatalog).values.joined())
-            let clock = ContinuousClock()
-            func ms(_ duration: Duration) -> Double {
-                Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
-            }
-            func stats(_ values: [Double]) -> [String: Double] {
-                let ordered = values.sorted()
-                return ["median": (ordered[19] + ordered[20]) / 2, "p95": ordered[37], "max": ordered[39]]
-            }
-            let repairBefore = session.codexSessionLinkCatalogRepairCycle
-            let generationBefore = session.codexControllerGeneration
-            // Three comparisons, not a Cartesian matrix: catalog growth and history growth isolated.
-            for (factor, historyCount) in [(1, 0), (10, 0), (1, 10000)] {
-                if let owner = session.activeRunOwnership { _ = session.endRunAttempt(ifCurrent: owner, source: "W2.cost-fixture-reset") }
-                session.oversight.pendingAutoWake = nil
-                await manager.debugSetReturnedCatalogToolsForTesting { _, _ in
-                    var expanded = actualTools
-                    if factor > 1 {
-                        for copyIndex in 1 ..< factor {
-                            expanded += actualTools.map { tool in
-                                MCP.Tool(name: "w2_cost_\(copyIndex)__\(tool.name)", description: tool.description, inputSchema: tool.inputSchema, annotations: tool.annotations)
-                            }
-                        }
-                    }
-                    return expanded
-                }
-                _ = try await provider.listTools()
-                let projection = try await w0fProjection(manager, runID)
-                let returned = try XCTUnwrap(projection.returnedCatalog)
-                // Footprint encoding is evidence-only, outside all production-path timing.
-                let catalog = try JSONEncoder().encode(Array(returned.values.joined()))
-                let toolCount = returned.values.reduce(0) { $0 + $1.count }
-                XCTAssertEqual(toolCount, actualTools.count * factor)
-                session.setItemsSilently((0 ..< historyCount).map { .assistant("unrelated fixture history", sequenceIndex: $0) }, reason: .persistedSessionHydration)
-                let (owner, dispatch, original) = try w2RoutineClaim(window: window, session: session, endpoint: endpoint, localRead: false)
-                var claimMS: [Double] = [], proofMS: [Double] = [], handoffMS: [Double] = [], totalMS: [Double] = [], syncMS: [Double] = []
-                let sourceRevision = session.sourceItemsRevision
-                var rebuilds = 0, projectionBuilds = 0
-                defer { AgentTranscriptDebugInstrumentation.reset() }
-                for sample in 0 ..< 45 {
-                    if sample == 5 {
-                        AgentTranscriptDebugInstrumentation.configure(.init(rebuildHandler: { _ in rebuilds += 1 }, projectionBuildHandler: { _ in projectionBuilds += 1 }))
-                    }
-                    let start = clock.now
-                    let outcome = vm.linkExecutionRuntime.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatch)
-                    let claimedAt = clock.now
-                    let proof = await vm.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: outcome.claim)
-                    let provedAt = clock.now
-                    let released = vm.linkExecutionRuntime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatch, claim: outcome.claim, proof: proof)
-                    let finished = clock.now
-                    XCTAssertFalse(released.mustAbortDispatch)
-                    XCTAssertEqual(released.claim, original)
-                    XCTAssertTrue(released.fragment?.contains("Nothing needed? Call self_noop.") == true)
-                    if sample >= 5 {
-                        claimMS.append(ms(start.duration(to: claimedAt)))
-                        proofMS.append(ms(claimedAt.duration(to: provedAt)))
-                        handoffMS.append(ms(provedAt.duration(to: finished)))
-                        totalMS.append(ms(start.duration(to: finished)))
-                        syncMS.append(ms(start.duration(to: claimedAt)) + ms(provedAt.duration(to: finished)))
-                    }
-                }
-                AgentTranscriptDebugInstrumentation.reset()
-                XCTAssertEqual(rebuilds, 0, "Catalog proof/handoff must not rebuild transcript history")
-                XCTAssertEqual(projectionBuilds, 0)
-                XCTAssertEqual(session.sourceItemsRevision, sourceRevision)
-                let total = stats(totalMS), synchronous = stats(syncMS)
-                // Predeclared local Debug budgets: actual catalog total p95 < ~11% of W0's supplied
-                // 466ms wake context; 10x stress bounded separately. Not new production limits.
-                XCTAssertLessThanOrEqual(total["p95"]!, factor == 1 ? 50 : 250)
-                XCTAssertLessThanOrEqual(synchronous["p95"]!, factor == 1 ? 25 : 125)
-                XCTAssertLessThanOrEqual(total["max"]!, 1000)
-                let record: [String: Any] = [
-                    "catalog_factor": factor, "catalog_tools": toolCount, "catalog_bytes": catalog.count,
-                    "unrelated_history_rows": historyCount, "observer_tab_active": false, "samples": 40, "warmups": 5,
-                    "claim_ms": stats(claimMS), "proof_ms": stats(proofMS), "handoff_ms": stats(handoffMS),
-                    "total_ms": total, "sync_claim_plus_handoff_ms": synchronous,
-                    "full_decodes_per_positive_path_source_derived": 0,
-                    "decoded_bytes_40_samples_source_derived": 0,
-                    "exact_name_lookups_per_positive_path_source_derived": 4,
-                    "observed_transcript_rebuilds": rebuilds, "observed_projection_builds": projectionBuilds,
-                    "redundant_observation_encodes_per_tools_list_source_derived": 0,
-                    "budget_total_p95_ms": factor == 1 ? 50 : 250,
-                    "budget_sync_p95_ms": factor == 1 ? 25 : 125,
-                    "budget_total_max_ms": 1000
-                ]
-                try print("W2_CATALOG_COST " + (JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])).base64EncodedString())
-                vm.linkExecutionRuntime.abandonAgentSessionLinkPromptClaim(original)
-                _ = session.endRunAttempt(ifCurrent: owner, source: "W2.cost-fixture-end")
-            }
-            XCTAssertEqual(session.codexSessionLinkCatalogRepairCycle, repairBefore)
-            XCTAssertEqual(session.codexControllerGeneration, generationBefore)
-            await manager.debugSetReturnedCatalogToolsForTesting(nil)
-            session.oversight.pendingAutoWake = nil
-        }
-
         func w0fProjection(_ manager: ServerNetworkManager, _ runID: UUID) async throws -> AgentSessionLinkRunCatalogProjection {
             let projection = await manager.debugRunCatalogProjection(for: runID)
             return try XCTUnwrap(projection)

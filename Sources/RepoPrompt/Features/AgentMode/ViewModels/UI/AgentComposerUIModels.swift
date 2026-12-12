@@ -1,95 +1,9 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
-
-struct AgentComposerDraftRestorationOperation: Equatable {
-    struct Fragment: Equatable {
-        let sequence: UInt64
-        let text: String
-    }
-
-    let rejectedDraftText: String
-    let draftTextBeforeRestoration: String
-    let composedDraftText: String
-    let fragments: [Fragment]
-}
-
-struct AgentComposerDraftSnapshot {
-    let text: String
-    let restorationSequence: UInt64
-}
-
-/// The producer retains only fragments not yet acknowledged by this tab's composer.
-/// A stored snapshot carries the highest sequence already included in its text.
-struct AgentComposerDraftRestorationLedger {
-    struct TabState {
-        var nextSequence: UInt64 = 0
-        var acknowledgedSequence: UInt64 = 0
-        var storedDraftSequence: UInt64 = 0
-        var pendingFragments: [AgentComposerDraftRestorationOperation.Fragment] = []
-    }
-
-    private(set) var tabs: [UUID: TabState] = [:]
-
-    mutating func append(tabID: UUID, text: String) -> [AgentComposerDraftRestorationOperation.Fragment] {
-        var state = tabs[tabID] ?? TabState()
-        state.nextSequence += 1
-        state.pendingFragments.append(.init(sequence: state.nextSequence, text: text))
-        state.storedDraftSequence = state.nextSequence
-        tabs[tabID] = state
-        return state.pendingFragments
-    }
-
-    mutating func acknowledge(tabID: UUID, through sequence: UInt64) {
-        guard var state = tabs[tabID] else { return }
-        state.acknowledgedSequence = max(state.acknowledgedSequence, min(sequence, state.nextSequence))
-        state.pendingFragments.removeAll { $0.sequence <= state.acknowledgedSequence }
-        tabs[tabID] = state
-    }
-
-    mutating func markStoredDraft(tabID: UUID, through sequence: UInt64) {
-        guard var state = tabs[tabID] else { return }
-        state.storedDraftSequence = min(sequence, state.nextSequence)
-        tabs[tabID] = state
-    }
-
-    mutating func remove(tabID: UUID) {
-        tabs.removeValue(forKey: tabID)
-    }
-
-    mutating func removeAll() {
-        tabs.removeAll()
-    }
-}
-
-enum AgentComposerDraftRestorationReducer {
-    static func compose(restoredText: String, above existingText: String) -> String {
-        let restoredIsEmpty = restoredText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard !restoredIsEmpty else { return existingText }
-        let existingIsEmpty = existingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard !existingIsEmpty else { return restoredText }
-        return restoredText + "\n" + existingText
-    }
-
-    static func apply(
-        _ operation: AgentComposerDraftRestorationOperation,
-        to currentLocalText: String,
-        acknowledgedSequence: UInt64
-    ) -> String {
-        let missingFragments = operation.fragments.filter { $0.sequence > acknowledgedSequence }
-        guard !missingFragments.isEmpty else { return currentLocalText }
-        if currentLocalText == operation.composedDraftText
-            || currentLocalText == operation.draftTextBeforeRestoration
-        {
-            return operation.composedDraftText
-        }
-        return missingFragments.reduce(currentLocalText) { text, fragment in
-            compose(restoredText: fragment.text, above: text)
-        }
-    }
-}
 
 struct AgentDraftRestorationProps: Equatable {
     let id: UUID
@@ -149,51 +63,6 @@ struct AgentRunCancelTarget: Equatable {
     let expectedPendingUserInputReceipt: CodexServerRequestReceipt?
     var expectedPendingComposerAttemptID: UUID?
     var expectedPendingComposerSession: ObjectIdentifier?
-}
-
-struct AgentComposerSubmitTarget: Equatable {
-    enum Route: String, Equatable {
-        case existingAgentSession
-        case createAgentSessionFromSourceTab
-    }
-
-    let tabID: UUID
-    let route: Route
-    let expectedSourceTabSessionIdentity: ObjectIdentifier
-    let expectedSourceAgentSessionID: UUID?
-    let expectedPersistentBindingIdentity: AgentPersistentSessionBindingIdentity?
-    let expectedBindingTransitionGeneration: UInt64
-    // Exact freshness guards for unlinked first-send targets. For an existing
-    // persistent session, these remain render-time diagnostics while live routing
-    // selects the current run and attempt at send time.
-    let expectedRunState: AgentSessionRunState
-    let expectedRunID: UUID?
-    let expectedRunAttemptID: UUID?
-    /// One-shot render identity claimed before submission performs any async work.
-    let expectedSubmissionToken: UUID
-    let expectedInitialStartLocation: AgentModeViewModel.InitialStartLocation?
-    /// Persistent targets capture the writer incarnation as well as the binding generation.
-    var expectedWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
-}
-
-struct AgentComposerSubmitAttempt: Equatable {
-    let id: UUID
-    let target: AgentComposerSubmitTarget
-    let inputRevision: UInt64
-    let noticeRevision: UInt64
-    let rawDraftSnapshot: String
-
-    var sourceTabID: UUID {
-        target.tabID
-    }
-
-    var sourceTabSessionIdentity: ObjectIdentifier {
-        target.expectedSourceTabSessionIdentity
-    }
-
-    var capturedSubmissionToken: UUID {
-        target.expectedSubmissionToken
-    }
 }
 
 /// A locally admitted message waiting for routing/session preparation, not yet provider-dispatched.

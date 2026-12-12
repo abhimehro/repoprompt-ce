@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptHTTPProviders
@@ -1143,14 +1144,12 @@ extension AIModel {
         }
     }
 
-    /// Keep mode-bearing selections distinguishable when their execution profile
-    /// uses the shared API model ID. A different runtime model remains authoritative.
-    static func readableModelID(selectedID: String, executionID: String?) -> String {
-        guard let selected = fromModelName(selectedID),
-              selected.openAIReasoningMode != nil,
-              executionID == nil || executionID == selected.modelName
-        else { return executionID ?? selectedID }
-        return selectedID
+    static func readableOracleModelID(selectedID: String, executionID: String?) -> String {
+        readableModelID(
+            selectedID: selectedID,
+            executionID: executionID,
+            preservesServiceTierVariants: UserDefaults.standard.bool(forKey: "openAIShowServiceTierVariants")
+        )
     }
 
     /// Mode and effort are independent. Legacy Pro model IDs retain their own API behavior.

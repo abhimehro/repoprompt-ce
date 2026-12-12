@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -382,13 +383,6 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
             modelDisplayName: { $0.selectedModelRaw },
             start: { _, _, _, _, _, _ in XCTFail("A refused terminal must not start a provider")
                 return nil
-            },
-            settleSelfCompact: { _ in XCTFail("Runtime settlement must not call the legacy adapter") },
-            selfCompactBlocksWake: { _ in XCTFail("Runtime wake state must not call the legacy adapter")
-                return true
-            },
-            selfCompactHoldsWakeAcquisition: { _ in XCTFail("Runtime wake state must not call the legacy adapter")
-                return true
             }
         ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
@@ -1669,6 +1663,39 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         XCTAssertEqual(fixture.session.items.last?.text, AgentChatItem.overseerCompactionRequestText)
     }
 
+    func testManagedCodexOverseerCompactionCompletionMarksReconnectForNextTurn() async throws {
+        for shouldManage in [true, false] {
+            let fixture = try makeFixture(agent: .codexExec, shouldManageCodexTooling: shouldManage)
+            fixture.session.codexConversationID = "lifecycle"
+
+            let outcome = await compact(fixture)
+            guard case let .delivered(delivery) = outcome else {
+                return XCTFail("shouldManage=\(shouldManage): expected delivered compact, got \(outcome)")
+            }
+            XCTAssertEqual(delivery.deliveryState, .runStarted)
+            let controller = try XCTUnwrap(fixture.session.codexController)
+
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "overseer-compact-1"),
+                session: fixture.session,
+                sourceController: controller
+            )
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "overseer-compact-1", status: .completed),
+                session: fixture.session,
+                sourceController: controller
+            )
+
+            XCTAssertNotNil(fixture.session.contextCompactedAt, "shouldManage=\(shouldManage)")
+            XCTAssertEqual(
+                fixture.session.codexTurnState.compactionReconnect?.threadID,
+                shouldManage ? "lifecycle" : nil,
+                "Managed Codex sessions must reconnect after overseer compaction to re-apply MCP overrides"
+            )
+            await fixture.viewModel.test_codexCoordinator.shutdownCodexSession(fixture.session)
+        }
+    }
+
     /// Regression: a dispatched compaction whose provider lifecycle events never arrive must
     /// still settle — the stall watchdog reconciles through `thread/read` instead of leaving
     /// the lane `running` forever (cold Codex compact hang, 2026-10-01).
@@ -1779,7 +1806,7 @@ final class AgentSessionLinkCompactClaudeDispatchTests: XCTestCase {
         return (viewModel, session, inventory, tabID)
     }
 
-    private func intent(for session: AgentModeViewModel.TabSession) throws -> ClaudeAgentModeCoordinator.NativeSessionIntent {
+    private func intent(for session: AgentModeViewModel.TabSession) throws -> ClaudeNativeSessionIntent {
         if session.runID == nil { session.installRunID(UUID()) }
         let runID = try XCTUnwrap(session.runID)
         session.runState = .running

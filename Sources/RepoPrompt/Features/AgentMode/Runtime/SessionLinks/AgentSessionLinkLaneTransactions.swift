@@ -72,6 +72,37 @@ struct AgentSessionLaneAdmissionFailure: Error, Equatable {
         self.retainedAdmission = retainedAdmission
     }
 
+    @MainActor
+    init?(result: WorkspaceAgentFreshAdmission.Result) {
+        let receipt: AgentAdmissionPersistenceReceipt
+        let reason: AgentSessionLifecycleAuthority.RejectionReason
+        let retained: RetainedAdmission?
+        switch result {
+        case .created: return nil
+        case let .rejected(failed, rejection):
+            (receipt, reason, retained) = (failed, rejection, nil)
+        case let .recoveryRequired(identity, failed, rejection, recovery):
+            receipt = failed
+            reason = rejection
+            let disposition: RetainedAdmission.Recovery = switch recovery {
+            case .recovered: .recovered
+            case .alreadyRecovered: .alreadyRecovered
+            case .localOnly: .localOnly
+            case .ownershipChanged: .ownershipChanged
+            case .retryablePartial: .retryablePartial
+            case let .failed(category): .failed(category.rawValue)
+            case let .blockedManual(category): .blockedManual(category.rawValue)
+            }
+            retained = .init(identity: identity, recovery: disposition)
+        }
+        self.init(
+            reason: reason.rawValue, saveResult: receipt.outcome.diagnosticCategory,
+            category: receipt.outcome.normalizedFailureCategory?.rawValue ?? "none",
+            domainDiagnostic: receipt.outcome.domainDiagnostic, domainErrorCode: receipt.outcome.domainErrorCode?.rawValue,
+            workingCommitted: receipt.outcome.workingCommitted || receipt.commitEvidence != .none, retainedAdmission: retained
+        )
+    }
+
     var detail: String {
         "Lane admission did not complete (reason=\(reason), save=\(saveResult), category=\(category)). No provider was started."
     }
@@ -140,6 +171,7 @@ struct AgentSessionLaneCreateReceipt: Equatable {
         case hostUnavailable = "host_unavailable"
         case laneLimitReached = "lane_limit_reached"
         case admissionUnstable = "admission_unstable"
+        case workflowUnavailable = "workflow_unavailable"
         case roleUnavailable = "role_unavailable"
         case modelUnavailable = "model_unavailable"
         case idempotencyConflict = "idempotency_conflict"
@@ -178,113 +210,6 @@ struct AgentSessionLaneCreateReceipt: Equatable {
             firstTask: .none,
             laneCount: laneCount
         )
-    }
-}
-
-/// Retirement may stash a settled subtree, but must preserve every descendant that still owns work.
-struct AgentSessionLaneChildRetirementRecord {
-    /// Which evidence produced the record. Only a hydrated session is newer than its unflushed disk
-    /// header, so only it may shadow persisted or index blocking state; the rest can add edges and
-    /// blocking evidence but never erase them.
-    enum Source {
-        case persisted
-        case sessionIndex
-        case unhydratedSession
-        case hydratedSession
-        /// Merge output: the verdict's provenance, not fresh evidence of its own.
-        case merged
-
-        var isSessionDerived: Bool {
-            self == .unhydratedSession || self == .hydratedSession
-        }
-    }
-
-    let sessionID: UUID
-    let parentSessionID: UUID?
-    let blocksRetirement: Bool
-    let source: Source
-
-    init(sessionID: UUID, parentSessionID: UUID?, blocksRetirement: Bool, source: Source = .persisted) {
-        self.sessionID = sessionID
-        self.parentSessionID = parentSessionID
-        self.blocksRetirement = blocksRetirement
-        self.source = source
-    }
-
-    /// Merge all evidence for one session ID. Parent claims are tiered — session-derived, then
-    /// index, then persisted. A nil parent is a real "no parent" vote only where the source is
-    /// authoritative: a hydrated session knows its own lineage, and a decoded disk header is the
-    /// complete persisted lineage. Index and unhydrated nils stay "unknown" and never vote. When
-    /// the non-nil claims disagree across tiers, or an authoritative nil conflicts with a claimed
-    /// edge, the lineage is ambiguous: the merge keeps every claimed edge and forces the block
-    /// rather than guessing which subtree owns the session. Only coherent lineage lets a hydrated
-    /// session's quiescence shadow a stale disk or index block.
-    static func merging(sessionID: UUID, live: [Self], persisted: [Self]) -> [Self] {
-        var sessionParents = Set<UUID>()
-        var indexParents = Set<UUID>()
-        var persistedParents = Set<UUID>()
-        var hydratedNilVote = false
-        var persistedNilVote = false
-        for record in live {
-            switch record.source {
-            case .hydratedSession:
-                if let parent = record.parentSessionID { sessionParents.insert(parent) } else { hydratedNilVote = true }
-            case .unhydratedSession:
-                if let parent = record.parentSessionID { sessionParents.insert(parent) }
-            case .sessionIndex:
-                if let parent = record.parentSessionID { indexParents.insert(parent) }
-            case .persisted, .merged:
-                if record.source == .merged {
-                    assertionFailure("merged records must never re-enter merging")
-                }
-                if let parent = record.parentSessionID {
-                    persistedParents.insert(parent)
-                } else { persistedNilVote = true }
-            }
-        }
-        for record in persisted {
-            if record.source == .merged {
-                assertionFailure("merged records must never re-enter merging")
-            }
-            if let parent = record.parentSessionID { persistedParents.insert(parent) } else { persistedNilVote = true }
-        }
-        let edges = sessionParents.union(indexParents).union(persistedParents)
-        let authoritativeNilVote = hydratedNilVote || persistedNilVote
-        let ambiguous = edges.count > 1 || (authoritativeNilVote && !edges.isEmpty)
-        let hydrated = live.contains { $0.source == .hydratedSession }
-        let sessionBlocks = live.contains { $0.source.isSessionDerived && $0.blocksRetirement }
-        let blocks = ambiguous || (
-            hydrated
-                ? sessionBlocks
-                : live.contains { $0.blocksRetirement } || persisted.contains { $0.blocksRetirement }
-        )
-        guard !edges.isEmpty else {
-            return [Self(sessionID: sessionID, parentSessionID: nil, blocksRetirement: blocks, source: .merged)]
-        }
-        return edges.sorted { $0.uuidString < $1.uuidString }.map {
-            Self(sessionID: sessionID, parentSessionID: $0, blocksRetirement: blocks, source: .merged)
-        }
-    }
-
-    static func hasBlockingDescendant(of parentSessionID: UUID, in records: [Self]) -> Bool {
-        let descendants = descendantIDs(of: parentSessionID, in: records)
-        return records.contains { descendants.contains($0.sessionID) && $0.blocksRetirement }
-    }
-
-    static func descendantIDs(of parentSessionID: UUID, in records: [Self]) -> Set<UUID> {
-        let childrenByParent = Dictionary(grouping: records.compactMap { record in
-            record.parentSessionID.map { ($0, record) }
-        }, by: { $0.0 })
-        var visited: Set<UUID> = [parentSessionID]
-        var pending = [parentSessionID]
-        while let parent = pending.popLast() {
-            for (_, child) in childrenByParent[parent] ?? [] {
-                guard visited.insert(child.sessionID).inserted else { continue }
-                pending.append(child.sessionID)
-            }
-        }
-        visited.remove(parentSessionID)
-        return visited
     }
 }
 

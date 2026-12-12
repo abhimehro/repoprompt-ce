@@ -1,29 +1,8 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptShared
-
-/// Provenance follows the admitted deletion attempt, including dependency-injected callers.
-struct AgentSessionDeletionOrigin: Equatable {
-    let kind: OverseerScopeEnding.DeletionOrigin
-    let actorSessionID: UUID?
-    static let unknown = Self(kind: .unknown, actorSessionID: nil)
-    static func mcpClient(_ caller: UUID? = nil) -> Self {
-        .init(kind: .mcpClient, actorSessionID: caller)
-    }
-
-    static let userUI = Self(kind: .userUI, actorSessionID: nil)
-    static let automaticDiscard = Self(kind: .automaticDiscard, actorSessionID: nil)
-    static let composeTabBatch = Self(kind: .composeTabBatch, actorSessionID: nil)
-    static func agentCleanup(_ caller: UUID) -> Self {
-        .init(kind: .agentCleanup, actorSessionID: caller)
-    }
-
-    static let currentTaskLocal = BoxedTaskLocal<Self>(.unknown)
-    static var current: Self {
-        currentTaskLocal.get()
-    }
-}
 
 /// Process-owned record of which agent sessions are being, or have been, durably deleted.
 ///
@@ -38,9 +17,20 @@ struct AgentSessionDeletionOrigin: Equatable {
 /// intent reauthorize against a resurrected binding that reused the identifier.
 @MainActor
 final class AgentSessionDeletionRegistry {
-    static let shared = AgentSessionDeletionRegistry(
-        scopePersistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore
-    )
+    static let shared: AgentSessionDeletionRegistry = {
+        let registry = AgentSessionDeletionRegistry(
+            scopePersistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore
+        )
+        OracleBackgroundInvocationRegistry.defaultDeletionFence = .init(
+            isDeletionInProgress: { [weak registry] sessionID in
+                registry?.isDeletionInProgress(sessionID: sessionID) ?? false
+            },
+            isPermanentlyDeleted: { [weak registry] sessionID in
+                registry?.isPermanentlyDeleted(sessionID: sessionID) ?? false
+            }
+        )
+        return registry
+    }()
 
     private var restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
 
@@ -102,6 +92,7 @@ final class AgentSessionDeletionRegistry {
 
     private init(scopePersistenceMode: DelegationScopeRuntime.PersistenceMode) {
         self.scopePersistenceMode = scopePersistenceMode
+        AgentSessionDataServiceAppIntegration.installHooks()
     }
 
     /// The existing scope owner decides readiness live; a missing owner never permits deletion.
@@ -251,6 +242,14 @@ final class AgentSessionDeletionRegistry {
         statesBySession[sessionID]
     }
 
+    func deletionStatus(forSessionID sessionID: UUID) -> AgentSessionDeletionStatus {
+        switch state(forSessionID: sessionID) {
+        case .none: .live
+        case .some(.inProgress): .deleting
+        case .some(.committed): .deleted
+        }
+    }
+
     /// Whether this session is mid-deletion.
     ///
     /// Transient by construction: the removal can still fail, and `didFailDurableDeletion` restores
@@ -336,8 +335,14 @@ final class AgentSessionDeletionRegistry {
 /// registry has to be MainActor-isolated because everything that consumes it — candidate
 /// construction, the runtime bridge, the launch coordinator — already is.
 enum AgentSessionDurableDeletionReporter {
-    static func beginDurableDeletion(sessionID: UUID, origin: AgentSessionDeletionOrigin = .current) async throws -> AgentSessionDeletionRegistry.AttemptToken {
-        try await MainActor.run { try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionID, origin: origin) }
+    static func beginDurableDeletion(
+        sessionID: UUID, origin: AgentSessionDeletionOrigin = .current,
+        admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)? = nil
+    ) async throws -> AgentSessionDeletionRegistry.AttemptToken {
+        try await MainActor.run {
+            guard try admissionIsCurrent?() != false else { throw AgentSessionDestructiveCommitRefused() }
+            return try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionID, origin: origin)
+        }
     }
 
     static func didFailDurableDeletion(_ token: AgentSessionDeletionRegistry.AttemptToken) async {
@@ -347,14 +352,4 @@ enum AgentSessionDurableDeletionReporter {
     static func didCommitDurableDeletion(_ token: AgentSessionDeletionRegistry.AttemptToken, fileRemoved: Bool? = nil) async {
         await AgentSessionDeletionRegistry.shared.didCommitDurableDeletion(token, fileRemoved: fileRemoved)
     }
-}
-
-/// Refused at the destructive commit point: the caller's authority no longer holds.
-struct AgentSessionDestructiveCommitRefused: Error, Equatable {}
-
-extension AgentSessionDataService {
-    /// Caller-supplied authority fence evaluated at the destructive commit point, after admission
-    /// and writer draining and immediately before the file is removed. A delete authorized earlier
-    /// (for example under Overseer full access) must not proceed if that authority ended meanwhile.
-    nonisolated static let destructiveCommitFence = BoxedTaskLocal<(@Sendable () async -> Bool)?>(nil)
 }

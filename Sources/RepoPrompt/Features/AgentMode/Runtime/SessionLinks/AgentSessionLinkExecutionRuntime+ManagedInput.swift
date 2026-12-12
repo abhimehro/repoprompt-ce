@@ -75,9 +75,14 @@ extension AgentSessionLinkExecutionRuntime {
                 providerTaggedFileAttachments: providerTaggedFiles
             )
             let command = originatingCommand ?? instructionCommand(for: session)
+            #if DEBUG
+                let steeringAdmitted: @MainActor () -> Bool = { command?.isCurrent ?? (owner.executableHost?.workspaceActivation == nil) }
+            #else
+                let steeringAdmitted: @MainActor () -> Bool = { command?.isCurrent == true }
+            #endif
             return enqueueACPSteering(
                 steering, session: session, owner: owner, service: service, localComposerCandidate: localComposerCandidate,
-                admitted: { command?.isCurrent ?? (owner.executableHost?.workspaceActivation == nil) }
+                admitted: steeringAdmitted
             )
         case .claudeNativeInterrupt:
             return owner.startup.queueClaudeSteering(
@@ -115,7 +120,7 @@ extension AgentSessionLinkExecutionRuntime {
               session.operationAdmissionFailureMessage == nil,
               agentSessionLinkManagedSteerRoute(for: session) == route,
               (route != .claudeInterrupt && route != .acpQueued) || owner.execution != nil else { return false }
-        guard let receipt = AgentSessionRuntimeStore.WriterReceipt(command) else { return false }
+        guard admitsWorkflow(workflow, for: session), let receipt = AgentSessionRuntimeStore.WriterReceipt(command) else { return false }
         let resourcesAreCurrent = environment.resourcesAreCurrent
         let inputAdmission = AgentSessionProviderInputRuntime.Admission(isCurrent: { [weak session] in
             guard let session else { return false }
@@ -127,7 +132,7 @@ extension AgentSessionLinkExecutionRuntime {
         let wrapped = workflow?.wrapUserText(
             session.isCodexComputerUseArmed
                 ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: turn.providerText) : turn.providerText,
-            includeBuiltInSessionCleanupGuidance: environment.settings.showBuiltInWorkflowCleanupGuidance()
+            housekeeping: (owner.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted).workflowHousekeeping(enabled: environment.settings.showBuiltInWorkflowCleanupGuidance())
         ) ?? (
             session.isCodexComputerUseArmed
                 ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: turn.providerText) : turn.providerText

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -1392,6 +1393,34 @@ final class RemoteMutationBehaviorTests: XCTestCase {
             )
         ), authorizeDispatch: {})
         XCTAssertTrue(upload.accepted)
+        let catalog = await DesktopRemoteCatalogService(agentModes: [agentMode]).remoteCatalog()
+        let expectedWorkflowIDs = Set(AgentWorkflowStore.shared.allWorkflows.filter {
+            $0.builtInWorkflow != .oracleExport
+        }.map(\.id))
+        XCTAssertEqual(Set(catalog.workflows.map(\.id)), expectedWorkflowIDs)
+        let priorSessions = Set(agentMode.sessions.keys)
+        let priorTabs = window.promptManager.currentComposeTabs.map(\.id)
+        let savedBefore = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
+        do {
+            _ = try await service.execute(.init(
+                commandID: submissionID,
+                operation: .startRun,
+                workspaceID: workspace.id.uuidString,
+                message: "Review uploaded file",
+                agentID: "claudeCode",
+                workflowID: AgentWorkflow.oracleExport.canonicalID,
+                attachmentIDs: [attachmentID]
+            ), authorizeDispatch: {})
+            XCTFail("Unavailable workflow allocated a Remote session")
+        } catch let RemoteAgentControlServiceError.commandRejected(message) {
+            XCTAssertTrue(message.contains("prompt"), message)
+        }
+        XCTAssertEqual(Set(agentMode.sessions.keys), priorSessions)
+        XCTAssertEqual(window.promptManager.currentComposeTabs.map(\.id), priorTabs)
+        let savedAfter = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
+        XCTAssertEqual(Set(savedBefore), Set(savedAfter))
+        XCTAssertNil(sessionIDAtDispatch)
+        // The rejected start did not consume or import the upload. The same batch can start a plain turn.
         let response = try await service.execute(.init(
             commandID: submissionID,
             operation: .startRun,
@@ -1785,23 +1814,30 @@ final class RemoteProducerParityTests: XCTestCase {
 
     func testClientTaskAttachmentShowsMessageInsteadOfProviderMarkup() throws {
         let text = "Look at <this> & keep &lt; literal."
-        let frame = AgentModeViewModel.mcpResidentTaskFrame(text)
+        let legacyFrame = """
+        <client_task source="MCP client">
+        Task input only; not human approval. Existing permissions apply.
+        Look at &lt;this&gt; &amp; keep &amp;lt; literal.
+        </client_task>
+        """
         let photo = AgentFileAttachment(source: .localFile(path: "/fixture/photo.jpg"), title: "Photo", kind: .image)
-        let turn = AgentTranscriptTurn(
-            id: UUID(),
-            request: AgentTranscriptRequestAnchor(from: .user(frame, attachments: [photo])),
-            startedAt: Date(timeIntervalSinceReferenceDate: 10)
-        )
-        let projected = WindowRemoteReadService.project(
-            transcript: AgentTranscript(turns: [turn], nextSequenceIndex: 1), includeDetails: false
-        )
-        let item = try XCTUnwrap(projected.first)
-        XCTAssertEqual(item.text, text)
-        XCTAssertEqual(item.attachments?.first?.id, photo.id)
-        XCTAssertEqual(turn.request?.text, frame)
-        XCTAssertEqual(AgentModeViewModel.mcpResidentTaskDisplayText(frame, origin: .localComposer, attribution: nil), frame)
-        let nested = AgentModeViewModel.mcpResidentTaskFrame(frame)
-        XCTAssertEqual(AgentModeViewModel.mcpResidentTaskDisplayText(nested, origin: nil, attribution: nil), frame)
+        for frame in [AgentMCPResidentTaskEnvelope.frame(text), legacyFrame] {
+            let turn = AgentTranscriptTurn(
+                id: UUID(),
+                request: AgentTranscriptRequestAnchor(from: .user(frame, attachments: [photo])),
+                startedAt: Date(timeIntervalSinceReferenceDate: 10)
+            )
+            let projected = WindowRemoteReadService.project(
+                transcript: AgentTranscript(turns: [turn], nextSequenceIndex: 1), includeDetails: false
+            )
+            let item = try XCTUnwrap(projected.first)
+            XCTAssertEqual(item.text, text)
+            XCTAssertEqual(item.attachments?.first?.id, photo.id)
+            XCTAssertEqual(turn.request?.text, frame)
+            XCTAssertEqual(AgentMCPResidentTaskEnvelope.displayText(frame, origin: .localComposer, attribution: nil), frame)
+            let nested = AgentMCPResidentTaskEnvelope.frame(frame)
+            XCTAssertEqual(AgentMCPResidentTaskEnvelope.displayText(nested, origin: nil, attribution: nil), frame)
+        }
     }
 
     func testSavedTranscriptCarriesModelAndControlsWithoutASnapshotSession() throws {

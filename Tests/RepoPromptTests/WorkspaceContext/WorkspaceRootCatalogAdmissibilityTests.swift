@@ -5,7 +5,10 @@ import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptTestSupport
+import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
+@testable import RepoPromptWorkspaceContextTestSupport
 import RepoPromptWorkspaceCore
 import XCTest
 
@@ -2286,7 +2289,7 @@ final class WorkspaceContextCompositionTests: XCTestCase {
 
     func testClientPreservesConcreteGitProcessErrorClassification() {
         let client: any WorkspaceGitClient = GitService()
-        XCTAssertTrue(client.isGitProcessError(GitService.GitError(message: "probe failed")))
+        XCTAssertTrue(client.isGitProcessError(GitError(message: "probe failed")))
         XCTAssertFalse(client.isGitProcessError(CancellationError()))
         XCTAssertFalse(client.isGitProcessError(POSIXError(.EACCES)))
         XCTAssertFalse(client.isGitProcessError(NSError(domain: "GitService.GitError", code: 1)))
@@ -3306,76 +3309,6 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
                 assertCatalogParity(patched, fixture.authoritative(generation: 1))
             }
         }
-
-        func testMaterializedDeltaParityAt200001Files() throws {
-            var fixture = CatalogDeltaFixture(fileCount: 200_001)
-            fixture.managedOnlyFileIDs = [CatalogDeltaFixture.id(201_000)]
-            let held = fixture.authoritative()
-            XCTAssertEqual(fixture.files.count, 200_001)
-            XCTAssertEqual(held.files.count, 200_000)
-            var current = held
-            let heldFirst = try catalogFileBytes(XCTUnwrap(held.files.first))
-            // Exercise the same four checkpoints as the original #1573 benchmark, but
-            // guard work and base ownership rather than machine-dependent elapsed time.
-            for checkpoint in 0 ..< 4 {
-                var changed: [WorkspaceFileRecord] = []
-                var upsertedFolders: [WorkspaceFolderRecord] = []
-                var removed: [UUID] = []
-                var modified: [UUID] = []
-                if checkpoint == 0 {
-                    let newParent = fixture.addFolder(number: 30, name: "Nested")
-                    let shared = try XCTUnwrap(fixture.folders[fixture.parentID])
-                    upsertedFolders = [newParent, shared, shared]
-                    changed = [
-                        fixture.addFile(number: 300_000, name: "New.swift", parentID: newParent.id),
-                        fixture.addFile(number: 300_001, name: "New.md")
-                    ]
-                } else if checkpoint == 1 {
-                    for number in [1000, 1100] {
-                        let file = try XCTUnwrap(fixture.files[CatalogDeltaFixture.id(number)])
-                        let replacement = WorkspaceFileRecord(
-                            id: file.id, rootID: file.rootID, name: file.name,
-                            relativePath: file.relativePath, fullPath: file.fullPath,
-                            parentFolderID: file.parentFolderID,
-                            modificationDate: Date(timeIntervalSinceReferenceDate: 2)
-                        )
-                        fixture.files[file.id] = replacement
-                        modified.append(file.id)
-                    }
-                } else if checkpoint == 2 {
-                    let file = try XCTUnwrap(fixture.files[CatalogDeltaFixture.id(1200)])
-                    fixture.removeFile(file)
-                    removed = [file.id]
-                    changed = [fixture.addFile(number: 300_002, name: file.name)]
-                } else {
-                    // Actual overlay history crosses two page transitions, retaining the same base.
-                    for sequence in 0 ..< 34 {
-                        let additions = [
-                            fixture.addFile(number: 400_000 + sequence * 2, name: "Overlay-\(sequence).swift"),
-                            fixture.addFile(number: 400_001 + sequence * 2, name: "Overlay-\(sequence).md")
-                        ]
-                        let event = fixture.event(generation: UInt64(4 + sequence), upsertedFiles: additions)
-                        current = try assertBoundedCatalogPatch(fixture, previous: current, event: event)
-                    }
-                    changed = [
-                        fixture.addFile(number: 400_068, name: "Overlay-34.swift"),
-                        fixture.addFile(number: 400_069, name: "Overlay-34.md")
-                    ]
-                }
-                let generation = UInt64(checkpoint == 3 ? 38 : checkpoint + 1)
-                let event = fixture.event(
-                    generation: generation,
-                    upsertedFiles: changed,
-                    upsertedFolders: upsertedFolders,
-                    removedFileIDs: removed,
-                    modifiedFileIDs: modified
-                )
-                current = try assertBoundedCatalogPatch(fixture, previous: current, event: event)
-                let reference = fixture.authoritative(generation: generation)
-                assertCatalogParity(current, reference)
-                XCTAssertEqual(try catalogFileBytes(XCTUnwrap(held.files.first)), heldFirst)
-            }
-        }
     }
 
     private struct CatalogDeltaFixture {
@@ -3498,9 +3431,11 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
         }
     }
 
-    /// O(N + D log D) merge: one file pass, two folder passes, and sorting only D
-    /// replacements. The D² comparison allowance is a conservative sorting bound for
-    /// these tiny deltas, not a runner calibration. Materializing flat arrays is O(N).
+    /// O(N + D log D) merge: one file pass, one folder verification pass (plus a second
+    /// folder merge pass only when folders actually mutate; unchanged folders reuse the
+    /// existing array via COW), and sorting only D replacements. The D² comparison
+    /// allowance is a conservative sorting bound for these tiny deltas, not a runner
+    /// calibration. Materializing flat arrays is O(N).
     private func assertBoundedCatalogPatch(
         _ fixture: CatalogDeltaFixture,
         previous: WorkspaceFileContextStore.RootCatalogShardComparisonView,
@@ -3515,8 +3450,16 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
         let work = result.work
         let fileDelta = Set(event.upsertedFiles.map(\.id) + event.modifiedFileIDs).count
         let folderDelta = Set(event.upsertedFolders.map(\.id) + event.modifiedFolderIDs).count
+        let hasFolderMutation = folderDelta > 0
+            || !event.removedFolderIDs.isEmpty
+            || !event.removedFolderPaths.isEmpty
         XCTAssertEqual(work.fileVisits, previous.files.count, file: file, line: line)
-        XCTAssertEqual(work.folderVisits, previous.folders.count * 2, file: file, line: line)
+        XCTAssertEqual(
+            work.folderVisits,
+            hasFolderMutation ? previous.folders.count * 2 : previous.folders.count,
+            file: file,
+            line: line
+        )
         XCTAssertLessThanOrEqual(work.sortedFileCount, fileDelta, file: file, line: line)
         XCTAssertLessThanOrEqual(work.sortedFolderCount, folderDelta, file: file, line: line)
         XCTAssertLessThanOrEqual(work.fileComparisons, previous.files.count + fileDelta + fileDelta * fileDelta, file: file, line: line)

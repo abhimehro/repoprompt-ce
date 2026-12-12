@@ -62,7 +62,7 @@ final class AgentSessionStatusCensus {
         let manager = WindowStatesManager.shared
         return AgentSessionStatusCensus(capture: {
             guard !manager.isTerminating else { return [] }
-            let candidates = manager.sessionRuntimeWindows.filter {
+            let candidates = manager.allWindows.filter {
                 !$0.isClosing && manager.modelRoutingWindow(withID: $0.windowID) === $0
             }.flatMap { window in
                 let vm = window.agentModeViewModel
@@ -94,7 +94,8 @@ final class AgentSessionStatusCensus {
                 sample.oversightRole = vm?.agentSidebarOversightRole(tabID: candidate.tabID, expectedSessionID: candidate.sessionID) ?? .none
                 return sample
             }
-            return presenters + manager.savedHostStatusSamples()
+            let presentedSessionIDs = Set(presenters.map(\.candidate.sessionID))
+            return presenters + manager.savedHostStatusSamples(excludingPresentedSessionIDs: presentedSessionIDs)
         }, observe: { candidate, changed in
             manager.agentSessionLinkInstallObservation(for: candidate, onChange: changed)
         }, isEnabled: isEnabled)

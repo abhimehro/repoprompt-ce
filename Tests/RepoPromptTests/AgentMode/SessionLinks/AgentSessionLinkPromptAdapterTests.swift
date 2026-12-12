@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 @testable import RepoPromptMCPServer
@@ -2750,7 +2751,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
     private func claudeRunIntent(
         for session: AgentModeViewModel.TabSession,
         source: String
-    ) throws -> ClaudeAgentModeCoordinator.NativeSessionIntent {
+    ) throws -> ClaudeNativeSessionIntent {
         let runID = try XCTUnwrap(session.runID)
         session.runState = .running
         let ownership = session.beginRunAttempt(source: source)
@@ -3298,9 +3299,22 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                 XCTAssertEqual(restored, transportBaseline, "Fixture must restore its shared transport ownership")
             }
             let removalGate = CatalogAuthorityGate()
+            let connection = TestMCPServerConnection(
+                onTerminate: {
+                    if pauseTermination {
+                        _ = await removalGate.requirement()
+                    }
+                },
+                onResponseDeliverySnapshot: {
+                    if !pauseTermination {
+                        _ = await removalGate.requirement()
+                    }
+                    return nil
+                }
+            )
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: connectionID,
-                connection: MonitorRemovalConnection(gate: removalGate, pauseTermination: pauseTermination)
+                connection: connection
             )
             let state = await manager.debugDirectAdmissionStateForTesting(connectionID: connectionID)
             let token = try AgentSessionLinkRunCatalogRouteToken(
@@ -3577,7 +3591,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         session.installRunID(runID)
         session.runState = .running
         let ownership = session.beginRunAttempt(source: "test.claude.active-steering-route-loss")
-        let intent = ClaudeAgentModeCoordinator.NativeSessionIntent.runAttempt(
+        let intent = ClaudeNativeSessionIntent.runAttempt(
             ownership: ownership,
             runID: runID
         )
@@ -4520,70 +4534,43 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
 
 // MARK: - Non-Codex fakes
 
-private actor MonitorRemovalConnection: MCPServerConnection {
-    let gate: CatalogAuthorityGate
-    let pauseTermination: Bool
-
-    init(gate: CatalogAuthorityGate, pauseTermination: Bool) {
-        self.gate = gate
-        self.pauseTermination = pauseTermination
-    }
-
-    nonisolated var isFilesystemBacked: Bool {
-        false
-    }
-
-    nonisolated var connectionFolderURL: URL? {
-        nil
-    }
-
-    nonisolated var capabilityToken: String? {
-        nil
-    }
-
-    func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-    func stop() async {}
-    func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-    func notifyToolListChanged() async {}
-    func connectionState() -> ConnectionStateSnapshot {
-        .ready
-    }
-
-    func isViableForRetention() -> Bool {
-        true
-    }
-
-    func secondsSinceLastActivity() async -> TimeInterval {
-        0
-    }
-
-    func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-        nil
-    }
-
-    func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-        if !pauseTermination {
-            _ = await gate.requirement()
-        }
-        return nil
-    }
-
-    func terminate(reason _: TerminationReason, message _: String?) async {
-        if pauseTermination {
-            _ = await gate.requirement()
-        }
-    }
-
-    func sendProgress(tool _: String, kind _: RepoPromptProgressKind, stage _: String, message _: String) async {}
-}
-
 actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingCleanupRetaining {
     private var ownedRouting: MCPRunRoutingCleanupReceipt?
     private var routeInstallation: Task<Void, Error>?
     private var connectOwnedRoute: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void)?
 
+    init(connectOwnedRoute: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void)? = nil) {
+        self.connectOwnedRoute = connectOwnedRoute
+    }
+
     func installOwnedRouteConnector(_ connect: @escaping @MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void) {
         connectOwnedRoute = connect
+    }
+
+    /// Fake controllers share the test process PID. Install this controller's exact receipt
+    /// without opening a second socket that could consume another controller's policy.
+    @MainActor
+    static func installFixtureRoute(_ receipt: MCPRunRoutingCleanupReceipt, tabID: UUID) async throws -> UUID {
+        let route = try XCTUnwrap(receipt.routeOwner)
+        let network = ServerNetworkManager.shared
+        let connectionID = UUID()
+        do {
+            let installation = await route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: tabID)
+            let token = try XCTUnwrap(installation?.token)
+            let canCommit = await route.canCommitPendingPolicy(receipt, token: token)
+            _ = try XCTUnwrap(canCommit ? token : nil, "The fake transport must retain the originating policy")
+            let generation = try XCTUnwrap(receipt.routingWaitGeneration)
+            await network.debugSeedConnectionRunRouting(
+                connectionID: connectionID, runID: receipt.runID, purpose: .agentModeRun,
+                windowID: route.identity.routeID, registration: receipt
+            )
+            await MCPRoutingWaiter.notifyRouted(runID: receipt.runID, generation: generation)
+            return connectionID
+        } catch {
+            await network.cleanupRunRoutingState(ownedBy: receipt)
+            await network.debugRemoveConnection(connectionID)
+            throw error
+        }
     }
 
     func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
@@ -5161,7 +5148,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         XCTAssertNil(fixture.session.activeRunOwnership)
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
         XCTAssertFalse(claim.routineQuietCheckIn, "The existing fake publisher does not establish returned self_noop evidence")
-        XCTAssertFalse(claim.fragment.contains("Nothing needed? Call self_noop."))
+        XCTAssertFalse(claim.fragment.contains("Nothing needed? Call self_noop"))
         // Isolate routine origin at the typed owner. Acquire before begin so the missing-proof
         // transport claim cannot be mistaken for a newly qualified production quiet dispatch.
         XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
@@ -5575,6 +5562,64 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         await gate.open()
         let dispatched = await pump.value
         XCTAssertTrue(dispatched)
+    }
+
+    func testLateCodexFallbackFailureDoesNotRestoreDiscardedInputIntoReplacementRun() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        session.installRunID(UUID())
+        let original = session.beginRunAttempt(source: "test.fallback.discard.original")
+        let runID = try XCTUnwrap(session.runID)
+        let reference = try await fixture.controller.startOrResume(existing: nil, baseInstructions: "", model: nil, reasoningEffort: nil, serviceTier: nil)
+        session.codexController = fixture.controller
+        session.codexConversationID = reference.conversationID
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+
+        let queuedText = "discarded fallback"
+        let taggedFile = AgentTaggedFileAttachment(relativePath: "Sources/Discarded.swift", displayName: "Discarded.swift")
+        let optimisticItem = AgentChatItem.user(queuedText, sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(optimisticItem)
+        let queueID = UUID()
+        session.codexFallbackQueue.append(.init(
+            id: queueID, providerText: queuedText, attachments: [], taggedFileAttachments: [taggedFile],
+            model: nil, reasoningEffort: nil, serviceTier: nil, autoEffortApplied: false,
+            attachmentReservationID: nil, optimisticUserItemID: optimisticItem.id, draftText: queuedText,
+            origin: .manual, fallbackReason: .activeWithoutAuthoritativeIdentity,
+            originThreadID: reference.conversationID, originControllerInstanceID: ObjectIdentifier(fixture.controller),
+            originControllerGeneration: session.codexControllerGeneration, originRunID: runID,
+            originRunAttemptID: original.attemptID, blockingTurn: nil, state: .queued,
+            monitoringDispatchContext: nil, stopFence: nil
+        ))
+        XCTAssertTrue(session.endRunAttempt(ifCurrent: original, source: "test.fallback.discard.original.completed"))
+        session.runState = .completed
+
+        let gate = CatalogAuthorityGate()
+        fixture.controller.setStartGate(gate, fail: true)
+        addTeardownBlock { await gate.open() }
+        let dispatch = Task { @MainActor in
+            await fixture.coordinator.test_dispatchCodexFallbackHead(session: session, expectedQueueID: queueID, beginsSuccessorAttempt: true)
+        }
+        defer { dispatch.cancel() }
+        try await gate.waitUntilEntered(timeout: 3)
+        XCTAssertEqual(session.codexFallbackDispatchInFlight?.id, queueID)
+
+        fixture.coordinator.abandonCodexFallbackQueue(session: session, reason: "Discard queued input.", mode: .discardInput)
+        XCTAssertNil(session.codexFallbackDispatchInFlight)
+        let abandoned = try XCTUnwrap(session.activeRunOwnership)
+        XCTAssertTrue(session.endRunAttempt(ifCurrent: abandoned, source: "test.fallback.discard.abandoned"))
+        let replacement = session.beginRunAttempt(source: "test.fallback.discard.replacement")
+        session.runState = .running
+        session.draftText = "replacement draft"
+        let transcriptIDs = session.items.map(\.id)
+
+        await gate.open()
+        _ = await dispatch.value
+
+        XCTAssertEqual(session.draftText, "replacement draft")
+        XCTAssertTrue(session.pendingTaggedFileAttachments.isEmpty)
+        XCTAssertEqual(session.items.map(\.id), transcriptIDs)
+        XCTAssertEqual(session.activeRunAttemptID, replacement.attemptID)
+        XCTAssertEqual(session.runState, .running)
     }
 
     func testPhysicalFallbackRetainsOldQuietWakeAfterOriginalAndSlotRetire() async throws {

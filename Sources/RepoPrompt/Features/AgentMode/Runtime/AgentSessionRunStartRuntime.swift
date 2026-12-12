@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
 /// Owns startup orchestration and its exact-object lifetime. Composition supplies the existing
@@ -99,6 +100,10 @@ final class AgentSessionRunStartRuntime {
         func isCurrent() -> Bool {
             guard owner.sessions[tabID] === session, !owner.isRetiring, !owner.hasReleasedWriterClaims,
                   overflowInputIsAllowed(), resourcesAreCurrent(), startOutcome?.allowsStartup() != false else { return false }
+            if let id = session.activeAgentSessionID,
+               AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: id)
+               || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id)
+            { return false }
             if let writer { return writer.isCurrent }
             // A blank draft has no persistent Writer yet. Its slot still has exact provenance:
             // preparation must not adopt a remove/re-add of the same unbound object.
@@ -150,7 +155,7 @@ final class AgentSessionRunStartRuntime {
             }
         }
         func recordClaudeStartRefusal() {
-            let message = ClaudeAgentModeCoordinator.inputNotSentMessage
+            let message = ClaudeCoordinatorPolicy.inputNotSentMessage
             startOutcome?.recordStartFailure(message: message)
             if directStartOptions.localComposerCandidate != nil {
                 session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
@@ -397,14 +402,16 @@ final class AgentSessionRunStartRuntime {
         guard runInputIsCurrent() else { return nil }
         let providerLaunchInput: AgentProviderLaunchInput?
         do {
-            providerLaunchInput = try await environment.hostResources?.captureProviderLaunchInput(for: command).retainingInputSources(inputSources)
+            providerLaunchInput = try await environment.hostResources?.captureProviderLaunchInput(for: command, inputSources: inputSources)
         } catch {
             startOutcome?.recordStartFailure(message: "The originating provider launch resources are no longer available.")
             return nil
         }
-        guard await admitHostResources(stopFence), runInputIsCurrent() else { return nil }
-        for source in inputSources {
-            guard await source.validate(), runInputIsCurrent() else { return nil }
+        guard isCurrent(), runInputIsCurrent() else { return nil }
+        if providerLaunchInput == nil {
+            for source in inputSources {
+                guard await source.validate(), runInputIsCurrent() else { return nil }
+            }
         }
         guard preparedClaudeEvents?.listener.isCurrent() != false else {
             recordClaudeStartRefusal()
