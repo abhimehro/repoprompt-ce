@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -52,10 +53,13 @@ final class AppDomainRuntimeComposition: Sendable {
     /// Process-owned lightweight workspace catalog stores keyed by `MCPDomainRuntime.identity.runtimeID`.
     /// All windows bound to the same runtime share a single `WorkspaceCatalogStore`.
     @MainActor private var catalogStoresByRuntimeID: [UUID: WorkspaceCatalogStore] = [:]
+    @MainActor private var catalogStoreShutdownHookIDsByRuntimeID: [UUID: UUID] = [:]
 
     /// Process-owned active workspace runtime registries keyed by `MCPDomainRuntime.identity.runtimeID`.
     /// All windows and headless/agent hosts bound to the same runtime share one `WorkspaceRuntimeRegistry`.
     @MainActor private var workspaceRuntimeRegistriesByRuntimeID: [UUID: WorkspaceRuntimeRegistry] = [:]
+    @MainActor private var codeMapSubscriptions: [UUID: AnyCancellable] = [:]
+    @MainActor private var workspaceRuntimeRegistryShutdownHookIDsByRuntimeID: [UUID: UUID] = [:]
 
     @MainActor
     func workspaceCatalogStore(for targetRuntime: MCPDomainRuntime? = nil) -> WorkspaceCatalogStore {
@@ -66,6 +70,12 @@ final class AppDomainRuntimeComposition: Sendable {
         }
         let store = WorkspaceCatalogStore(store: resolvedRuntime.workspaceStore)
         catalogStoresByRuntimeID[runtimeID] = store
+        let hookID = resolvedRuntime.registerShutdownHook { @MainActor [weak self, weak store] in
+            guard let self, let store, catalogStoresByRuntimeID[runtimeID] === store else { return }
+            catalogStoreShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID)
+            catalogStoresByRuntimeID.removeValue(forKey: runtimeID)?.stop()
+        }
+        catalogStoreShutdownHookIDsByRuntimeID[runtimeID] = hookID
         return store
     }
 
@@ -80,18 +90,30 @@ final class AppDomainRuntimeComposition: Sendable {
             return existing
         }
         let resolvedSettings = settingsStore ?? .shared
-        let nonGitCodeMapsEnabled = resolvedSettings.nonGitCodeMapsEnabled
-        let codeMapsGloballyDisabled = resolvedSettings.globalCodeMapsDisabled()
         let registry = WorkspaceRuntimeRegistry(
             domainRegistry: resolvedRuntime.workspaceRuntimeRegistry,
             makeFileContextStore: {
                 AgentHostWorkspaceResources.makeFiles(
-                    nonGitCodeMapsEnabled: nonGitCodeMapsEnabled,
-                    codeMapsGloballyDisabled: codeMapsGloballyDisabled
+                    codeMapSettings: resolvedSettings.codeMapSettingsSnapshot()
                 )
             }
         )
         workspaceRuntimeRegistriesByRuntimeID[runtimeID] = registry
+        codeMapSubscriptions[runtimeID] = resolvedSettings.$codeMapsGloballyDisabled
+            .combineLatest(resolvedSettings.$nonGitCodeMapsEnabled)
+            .dropFirst()
+            .sink { [weak registry, weak resolvedSettings] _ in
+                guard let registry, let snapshot = resolvedSettings?.codeMapSettingsSnapshot() else { return }
+                Task { await registry.applyCodeMapSettings(snapshot) }
+            }
+        let hookID = resolvedRuntime.registerShutdownHook { @MainActor [weak self, weak registry] in
+            guard let self, let registry, workspaceRuntimeRegistriesByRuntimeID[runtimeID] === registry else { return }
+            workspaceRuntimeRegistryShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID)
+            codeMapSubscriptions.removeValue(forKey: runtimeID)?.cancel()
+            workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID)
+            await registry.shutdown()
+        }
+        workspaceRuntimeRegistryShutdownHookIDsByRuntimeID[runtimeID] = hookID
         return registry
     }
 
@@ -107,6 +129,16 @@ final class AppDomainRuntimeComposition: Sendable {
 
         var runtimeForTesting: MCPDomainRuntime? {
             testRuntime.withLock { $0?.runtime }
+        }
+
+        @MainActor
+        func hasCachedCatalogStoreForTesting(runtimeID: UUID) -> Bool {
+            catalogStoresByRuntimeID[runtimeID] != nil
+        }
+
+        @MainActor
+        func hasCachedWorkspaceRuntimeRegistryForTesting(runtimeID: UUID) -> Bool {
+            workspaceRuntimeRegistriesByRuntimeID[runtimeID] != nil
         }
 
         enum RuntimeScopeError: Error { case ownersActive, alreadyScoped }
@@ -138,8 +170,19 @@ final class AppDomainRuntimeComposition: Sendable {
             let ownsRegistry = workspaceRuntimeRegistriesByRuntimeID[runtimeID] == nil
             var registryToShutDown: WorkspaceRuntimeRegistry?
             let restoreRuntime = {
-                if ownsCatalog { self.catalogStoresByRuntimeID.removeValue(forKey: runtimeID)?.stop() }
-                if ownsRegistry { registryToShutDown = self.workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID) }
+                if ownsCatalog {
+                    if let hookID = self.catalogStoreShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID) {
+                        runtime.unregisterShutdownHook(hookID)
+                    }
+                    self.catalogStoresByRuntimeID.removeValue(forKey: runtimeID)?.stop()
+                }
+                if ownsRegistry {
+                    if let hookID = self.workspaceRuntimeRegistryShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID) {
+                        runtime.unregisterShutdownHook(hookID)
+                    }
+                    self.codeMapSubscriptions.removeValue(forKey: runtimeID)?.cancel()
+                    registryToShutDown = self.workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID)
+                }
                 self.testRuntime.withLock { slot in
                     precondition(slot?.id == id)
                     slot = nil
