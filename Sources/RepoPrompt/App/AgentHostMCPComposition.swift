@@ -10,6 +10,9 @@ extension AgentSessionRuntimeHost {
     /// its exact root lease; two activations sharing a route can reuse the same catalog, never
     /// each other's lease or run adapter.
     func registerHostCatalog(service: MCPService) async throws {
+        // An independent host can start before global registration. Recheck its lease after the wait.
+        await MCPCanonicalToolSchemaCache.prepareForUse()
+        try Task.checkCancellation()
         guard let activation = workspaceActivation, activation.owns(scope: scope, route: route),
               let workspaceID = activation.key.owner.workspaceID, activation.workspaceLease?.rootsAreCurrent == true
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
@@ -21,30 +24,6 @@ extension AgentSessionRuntimeHost {
 }
 
 extension MCPHostRouteResources {
-    struct HostInvocation {
-        let host: AgentSessionRuntimeHost
-        let command: AgentSessionRuntimeStore.Command
-    }
-
-    /// A connection's immutable writer receipt, not the presentation or a tab-only lookup,
-    /// identifies the activation. A same-ID replacement cannot use the old registration.
-    func canonicalHostInvocation(_ metadata: MCPRequestMetadata) -> HostInvocation? {
-        guard let (host, connection) = canonicalHostConnection(metadata),
-              let command = host.hostFileCommand(connection) else { return nil }
-        return .init(host: host, command: command)
-    }
-
-    private func canonicalHostConnection(_ metadata: MCPRequestMetadata) -> (AgentSessionRuntimeHost, FileReadConnection)? {
-        guard identity.kind == .independent, let connection = try? fileReadConnection(metadata: metadata),
-              let original = connection.writerAtBinding,
-              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                  sessionID: original.sessionID, expectedWorkspaceID: original.workspaceID
-              ), writer.identity == original,
-              let host = writer.scope.executableHost, host.route === self
-        else { return nil }
-        return (host, connection)
-    }
-
     func registerHostCapabilities(service: MCPService, workspaceID: UUID) async throws {
         guard identity.kind == .independent,
               await ensureRegistered(workspaceID: workspaceID, contextID: nil, revision: 0) != nil
@@ -171,8 +150,7 @@ extension MCPHostRouteResources {
             _ = try await registerCatalog(MCPAppToolCatalogRegistration(
                 windowID: identity.routeID, routeToolSupport: MCPIndependentHostCapabilities.independentRouteToolSupport, providers: [], sharedBindings: bindings, runtime: binder,
                 hostInteractionAdapter: interactions, hostTransport: service, hostModelEndpoint: { [weak self] metadata in
-                    guard let (host, connection) = self?.canonicalHostConnection(metadata) else { return nil }
-                    return host.hostCatalogObserver(connection)
+                    self?.canonicalHostCatalogObserver(metadata)
                 }
             ))
         } catch RegistrationFailure.differentCatalog {
@@ -401,8 +379,44 @@ extension AgentSessionRuntimeHost {
             requireTargetWindow: { throw SessionAdminMCPToolService.unavailableError },
             resolveObserverEndpoint: { _, _ in nil }, scopes: { bridge.delegationScopes },
             administration: { bridge.sessionAdministrationFrontDoor },
+            openWorkspace: { [self] selector, endpoint, _, metadata in
+                guard let opener = workspaceOpener(invocation) else { return OverseerWorkspaceOpen.ineligible }
+                return try await opener.execute(selector: selector, endpoint: endpoint, metadata: metadata)
+            },
             resolveCanonicalObserverEndpoint: { [weak self] in await self?.hostObserverEndpoint($0) }
         ).execute(args: args)
+    }
+
+    private func workspaceOpener(_ invocation: ToolInvocationContext) -> OverseerWorkspaceOpen? {
+        guard let ownsOrigin = route.captureWorkspaceOpenOrigin(invocation),
+              let origin = route.canonicalHostInvocation(invocation.metadata), origin.host === self,
+              let activation = workspaceActivation, let attempt = origin.command.writer.session.activeRunAttemptID
+        else { return nil }
+        let session = origin.command.writer.session
+        let stopGeneration = session.stopState.cancellationGeneration
+        let attachment = scope.presentation.admissionAttachment(for: session)
+        let window = attachment.flatMap { attachment in
+            WindowStatesManager.shared.allWindows.first {
+                !$0.isClosing && $0.nsWindow != nil && $0.agentModeViewModel.presentsRuntimeScope(scope)
+                    && $0.agentModeViewModel.runPresentationAttachments[ObjectIdentifier(session)] == attachment
+            }
+        }
+        return OverseerWorkspaceOpen(
+            route: route, window: window, client: activation.authority,
+            callerIsCurrent: { [self] endpoint in
+                !scope.isRetiring && route.hasCurrentModelCatalogRoute && ownsOrigin(endpoint)
+                    && scope.sessions[endpoint.tabID] === session && scope.executableHost === self
+                    && session.activeRunAttemptID == attempt && session.runState.isActive
+                    && session.stopState.cancellationGeneration == stopGeneration
+                    && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
+            },
+            presentationIsCurrent: { [self] in
+                guard let window, let attachment else { return false }
+                return window.agentModeViewModel.presentsRuntimeScope(scope)
+                    && window.agentModeViewModel.runPresentationAttachments[ObjectIdentifier(session)] == attachment
+                    && scope.presentation.admissionAttachment(for: session) == attachment
+            }
+        )
     }
 
     private func hostObserverEndpoint(_ metadata: MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? {
@@ -427,7 +441,8 @@ extension AgentSessionRuntimeHost {
                     connectionID: connectionID, tool: tool, stage: stage, message: message,
                     invocation: invocation, operation: operation
                 )
-            }, resolveCanonicalObserverEndpoint: resolve, resolveModelObserverEndpoint: resolve
+            }, resolveCanonicalObserverEndpoint: resolve, resolveModelObserverEndpoint: resolve,
+            captureMessageOrigin: { [route] in route.captureOverseerMessageOrigin(invocation) }
         ).execute(args: args)
     }
 }
