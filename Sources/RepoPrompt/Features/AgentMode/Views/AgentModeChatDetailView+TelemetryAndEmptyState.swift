@@ -829,11 +829,31 @@ extension AgentModeChatDetailView {
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             if let retry {
-                Button("Retry") {
-                    _ = agentModeVM.retryTranscriptRestoration(retry)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { recoveryActions(reason: reason, retry: retry) }
+                    VStack(spacing: 8) { recoveryActions(reason: reason, retry: retry) }
                 }
             }
+        }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    @ViewBuilder
+    private func recoveryActions(
+        reason: AgentTranscriptPanePresentation.UnavailableReason,
+        retry: AgentTranscriptRetryTarget
+    ) -> some View {
+        Button("Retry Loading") {
+            _ = agentModeVM.retryTranscriptRestoration(retry)
+        }
+        if reason == .missing, let tabID = retry.target.tabID, let session = agentModeVM.sessions[tabID] {
+            Button("Close Tab…") { requestUnavailableTabRemoval(session, retry: retry) }
+        }
+        Button("New Session") {
+            Task { await agentModeVM.openNewAgentComposer() }
         }
     }
 
@@ -843,10 +863,13 @@ extension AgentModeChatDetailView {
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             Button("Retry") {
                 Task { await agentModeVM.retryWorkspaceActivation(owner) }
             }
         }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     var emptyStateView: some View {
