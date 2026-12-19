@@ -8,7 +8,7 @@ import RepoPromptInstrumentation
 @MainActor
 extension AgentTabSession {
     convenience init(tabID: UUID, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
-        self.init(tabID: tabID, perfRecorder: perfRecorder, reconcileContextWindow: AgentTabSession.reconcileAppContextWindow)
+        self.init(tabID: tabID, perfRecorder: perfRecorder, reconcileContextWindow: { AgentTabSession.reconcileAppContextWindow($0) })
     }
 
     static func reconcileAppContextWindow(_ session: AgentTabSession) {
@@ -26,8 +26,8 @@ extension AgentTabSession {
     }
 
     var codexController: (any CodexSessionControlling)? {
-        get { codexControllerStorage as? (any CodexSessionControlling) }
-        set { codexControllerStorage = newValue }
+        get { codexControllerHandle as? (any CodexSessionControlling) }
+        set { codexControllerHandle = newValue }
     }
 
     var permissionProfile: AgentProviderPermissionProfile {

@@ -4386,8 +4386,8 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         var permitsLaneRetirement = false
         var retirementClaims: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
 
-        func agentSessionLinkBindingCount(sessionID: UUID) -> Int {
-            candidates.count(where: { $0.sessionID == sessionID })
+        func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+            candidates.count(where: { $0.sessionID == endpoint.sessionID }) == 1
         }
 
         func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
@@ -4401,11 +4401,11 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             if retirementClaims[endpoint] == claimID { retirementClaims.removeValue(forKey: endpoint) }
         }
 
-        func agentSessionLinkHasActiveChildSessions(parentSessionID _: UUID) -> Bool {
+        func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint _: DomainAgentSessionLinkEndpointIdentity) -> Bool {
             false
         }
 
-        func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID _: UUID) async -> Bool {
+        func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint _: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
             false
         }
 
@@ -5163,7 +5163,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             observer.installRunID(runID)
             let attempt = observer.beginRunAttempt(source: "set-model transport fixture")
             defer { _ = observer.endRunAttempt(ifCurrent: attempt, source: "set-model transport cleanup") }
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             host.attachAgentSessionLinkBridge()
             let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
             guard case let .reserved(reservation, _) = await authority.reserveLink(observer: observerEndpoint, target: targetEndpoint),

@@ -140,6 +140,28 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous, AIChatMessage(content: "next", isUser: true)], activeQueryID: nil, isStreaming: false))
     }
 
+    func testForkPersistsOnlyTheRequestedPrefixBeforeBecomingCurrent() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let question = AIChatMessage(content: "Question", isUser: true, isFinalized: true)
+        let reply = AIChatMessage(content: "Answer", isUser: false, isFinalized: true, sequenceIndex: 1)
+        let source = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Source")
+        oracle.sessions = [source]
+        oracle.currentSessionID = source.id
+        oracle.withSessionMessages(source.id) { $0 = [question, reply] }
+
+        let created = await oracle.forkChatSession(from: question.id, in: source.id)
+        let forkID = try XCTUnwrap(created)
+        XCTAssertNotEqual(forkID, source.id)
+        XCTAssertEqual(oracle.currentSessionID, forkID)
+        XCTAssertNotNil(oracle.currentSession?.fileURL)
+        let stored = try await oracle.chatData.oracleSession(id: forkID, workspace: fixture.workspace)
+        XCTAssertEqual(stored?.messages.map(\.id), [question.id])
+        XCTAssertEqual(stored?.messages.map(\.rawText), ["Question"])
+        await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+    }
+
     func testSingleOracleModelLabelSurvivesReloadAndSelectionChange() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
@@ -713,7 +735,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertNil(wrongWorkspace)
     }
 
-    func testAggregateOraclePillCountAndLabelsUseConfiguredOrLatestRequest() {
+    func testAggregateOraclePillCountAndLabelsUseSelectedRequest() throws {
         let historical = ChatSession(
             oracleGroupID: UUID(),
             oracleLaneIndex: 0,
@@ -748,34 +770,38 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             savedAt: Date(timeIntervalSince1970: 400)
         )
 
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(
-                configuredAdditionalCount: 2,
-                sessions: [historical, latestSingle]
-            ),
-            1
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(
-                configuredAdditionalCount: 4,
-                sessions: [historical, staleSiblingProjection, latestProjected]
-            ),
-            4
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(configuredAdditionalCount: 2, sessions: []),
-            3
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(configuredAdditionalCount: 0, sessions: [invalidProjected]),
-            5
-        )
+        let single = try XCTUnwrap(AgentOraclePillLogic.latestSession(in: [historical, latestSingle], streamingSessionIDs: []))
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: single), 1)
+        let group = try XCTUnwrap(AgentOraclePillLogic.latestSession(
+            in: [historical, staleSiblingProjection, latestProjected],
+            streamingSessionIDs: []
+        ))
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: group), 4)
+        XCTAssertNil(AgentOraclePillLogic.latestSession(in: [], streamingSessionIDs: []))
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: invalidProjected), 5)
         XCTAssertFalse(AgentOraclePillLogic.canCopyAll(latestSingle))
         XCTAssertTrue(AgentOraclePillLogic.canCopyAll(latestProjected))
         XCTAssertEqual(
             (0 ... 4).map(OracleConversationExecution.oracleLabel(laneIndex:)),
             ["Oracle", "Oracle 2", "Oracle 3", "Oracle 4", "Oracle 5"]
         )
+    }
+
+    func testStreamingOracleGroupKeepsItsCountWhenANewerSingleSessionExists() throws {
+        let group = ChatSession(
+            oracleGroupID: UUID(),
+            oracleLaneIndex: 0,
+            oracleGroupSize: 3,
+            name: "Streaming",
+            savedAt: Date(timeIntervalSince1970: 100)
+        )
+        let later = ChatSession(name: "Settled", savedAt: Date(timeIntervalSince1970: 200))
+        let selected = try XCTUnwrap(AgentOraclePillLogic.latestSession(
+            in: [group, later],
+            streamingSessionIDs: [group.id]
+        ))
+        XCTAssertEqual(selected.id, group.id)
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: selected), 3)
     }
 
     func testAggregateOraclePillCountUsesPrimaryOnlyRequestInsteadOfConfiguredOracles() {
@@ -787,7 +813,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
 
         XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(configuredAdditionalCount: 2, sessions: [primaryOnly]),
+            AgentOraclePillLogic.aggregateOracleCount(for: primaryOnly),
             1
         )
     }
@@ -2488,6 +2514,61 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
     override func tearDownWithError() throws {
         if let workspaceDirectory {
             try? FileManager.default.removeItem(at: workspaceDirectory)
+        }
+    }
+
+    func testLateQueuedReceiptCannotAdoptReinstalledSessionObject() async throws {
+        let vm = makeViewModel()
+        let root = workspaceDirectory.appendingPathComponent("attachments")
+        vm.sessionAttachmentsRootOverride = { root }
+        let session = vm.session(for: UUID())
+        session.testInstallPersistentSessionBinding(sessionID: UUID())
+        let runtime = vm.attachmentRuntime
+        let url = try writeTemporaryImage()
+        let file = AgentFileAttachment(source: .localFile(path: url.path))
+        session.appendItem(.user("look", attachments: [file]))
+        let id = try XCTUnwrap(runtime.reserveAttachmentsForTurn([file], session: session))
+        runtime.protectQueuedFiles(session, reservationID: id)
+        runtime.finalizeAttachmentsForTurn(for: session, reservationID: id, disposition: .deleteFiles)
+        XCTAssertTrue(runtime.hasUnsettledFiles(for: session))
+        let scope = vm.runtimeSessionStore
+        let original = scope.sessions
+        scope.replaceSessions([:])
+        scope.replaceSessions(original)
+        runtime.settleQueuedFiles(session, reservationID: id, sent: true)
+        await runtime.waitForRetention()
+        XCTAssertFalse(runtime.hasUnsettledFiles(for: session))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(session.items.last?.attachments.first?.source, file.source)
+    }
+
+    func testQueuedReceiptAfterTerminalLeavesSuccessorReservationIntact() async throws {
+        for sent in [false, true] {
+            let vm = makeViewModel()
+            let root = workspaceDirectory.appendingPathComponent("attachments")
+            vm.sessionAttachmentsRootOverride = { root }
+            let session = vm.session(for: UUID())
+            session.testInstallPersistentSessionBinding(sessionID: UUID())
+            let runtime = vm.attachmentRuntime
+            let url = try writeTemporaryImage()
+            let file = AgentFileAttachment(source: .localFile(path: url.path))
+            session.appendItem(.user("look", attachments: [file]))
+            let id = try XCTUnwrap(runtime.reserveAttachmentsForTurn([file], session: session))
+            runtime.protectQueuedFiles(session, reservationID: id)
+            let next = AgentFileAttachment(source: .localFile(path: "/other.png"))
+            session.attachmentsPendingProviderConsumptionCleanup = [file, next]
+            runtime.finalizeAttachmentsForTurn(for: session, reservationID: id, disposition: .deleteFiles)
+            XCTAssertTrue(runtime.sweepProtection.temporaryPaths.contains(url.path))
+            let successor = try XCTUnwrap(runtime.reserveAttachmentsForTurn([next], session: session))
+            runtime.settleQueuedFiles(session, reservationID: id, sent: sent)
+            await runtime.waitForRetention()
+            XCTAssertEqual(session.attachmentsPendingProviderConsumptionCleanup, [next])
+            guard case let .reserved(current, files) = session.attachmentTurnState else { return XCTFail("Lost successor") }
+            XCTAssertEqual(current, successor)
+            XCTAssertEqual(files, [next])
+            XCTAssertEqual(FileManager.default.fileExists(atPath: url.path), !sent)
+            XCTAssertFalse(runtime.hasUnsettledFiles(for: session))
+            XCTAssertEqual(session.items.last?.attachments.first?.source == file.source, !sent)
         }
     }
 

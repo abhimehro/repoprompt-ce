@@ -554,13 +554,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let installed = expectation(description: "instruction installed \(drift)")
             var bindings = 0
             var interactions = 0
-            let attachment = f.scope.presentation.attach(f.session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
                 binding: { _ in
                     bindings += 1
                     XCTAssertNotNil(f.session.instructionWait, "Publish the receipt before waiting state")
                     if bindings == 1 { installed.fulfill() }
-                }, interaction: { _ in interactions += 1 }
+                },
+                interaction: { _ in interactions += 1 }
             ))
             defer { f.scope.presentation.detach(attachment) }
             let waiting = Task { try await f.runtime.waitForInstruction(command: command, waitID: waitID, prompt: "Original", timeoutSeconds: nil) }
@@ -814,7 +814,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
         XCTAssertTrue(FileManager.default.fileExists(atPath: imageURL.path))
         XCTAssertFalse(session.items.contains(where: { $0.id == row.id }))
-        XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+        XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
     }
 
     func testCanonicalComposerPublicationRefusalUsesPrepublicationCleanupOnly() async throws {
@@ -921,15 +921,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(submissions.clearSubmittedDraft(claim))
         var didRefresh = false
         var deliveryWasOwnedAtRefresh = false
-        let presentation = scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in },
+        let presentation = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             binding: { observed in
                 deliveryWasOwnedAtRefresh = scope.messageDelivery.hasPending(for: ObjectIdentifier(observed))
                 didRefresh = scope.observation.catchUpDerivedTranscriptIfNeeded(for: observed, reason: .liveMutation)
                     || didRefresh
             }
         ))
+        defer { scope.presentation.detach(presentation) }
 
         let row = AgentChatItem.user(brief, dispatchedProviderText: message)
         let admission = submissions.acceptCanonicalInput(.init(
@@ -1556,9 +1555,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             _ = await AgentSessionHostDrainRuntime.shutdown([drain])
         }
         let session = f.session
-        let attachment = host.scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }
-        ))
+        let attachment = host.scope.presentation.attach(session, presenter: TestAgentSessionPresenter())
         let outcome = AgentRunStartOutcomeRecorder()
         let prompt = "Persist the admitted turn after detaching"
         // The direct startup runtime consumes the row published by its caller.
@@ -2346,7 +2343,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         if reattach {
             let original = try XCTUnwrap(presentation.currentAttachment(for: session))
             replacement = presentation.attachCurrent(
-                session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }),
+                session, presenter: TestAgentSessionPresenter(),
                 isDestinationCurrent: { [weak agent, weak session] in
                     guard let agent, let session else { return false }
                     return agent.sessions[session.tabID] === session
@@ -2494,7 +2491,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let authority = DomainAgentSessionLinkAuthority(identity: .init(
                 runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
             ))
-            let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared, toolAdvertisementInvalidator: { _ in })
+            let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared.sessionLinkHost, toolAdvertisementInvalidator: { _ in })
             var notifiedTargetIDs: [UUID] = []
             let notification = NotificationCenter.default.publisher(
                 for: .agentSessionLinkOverseerProjectionDidChange, object: agent
@@ -2636,7 +2633,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let observerSession = try XCTUnwrap(host.scope.sessions[siblingTab.id])
             observerSession.hasLoadedPersistedState = false
             let transition = observerSession.beginPersistentBindingTransition()
-            let leakedPhysicalAlias = WindowStatesManager.shared.agentSessionLinkCandidates().contains {
+            let leakedPhysicalAlias = WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCandidates().contains {
                 $0.sessionID == observerID && $0.windowID == window.windowID
             }
             XCTAssertFalse(leakedPhysicalAlias, "Unhydrated canonical session must not leak a physical window alias")
@@ -3112,7 +3109,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let executor = try XCTUnwrap(host.scope.linkExecution)
         let endpoint = try XCTUnwrap(executor.agentSessionLinkObserverEndpoint(tabID: session.tabID))
-        let windows = WindowStatesManager.shared
+        let windows = WindowStatesManager.shared.sessionLinkHost
         let candidate = try XCTUnwrap(windows.agentSessionLinkCandidate(for: endpoint, includeLocation: false))
         var earlyResult: Result<Value, Error>?
         let question = Task<Value, Error> { @MainActor in
@@ -3252,9 +3249,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let authority = DomainAgentSessionLinkAuthority(identity: .init(
             runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
         ))
-        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared, toolAdvertisementInvalidator: { _ in })
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared.sessionLinkHost, toolAdvertisementInvalidator: { _ in })
         if let intentStore { await bridge.bootstrapIntentStore(intentStore) }
-        let candidates = WindowStatesManager.shared.agentSessionLinkCandidates(forSessionIDs: [observerID, targetSessionID], includeLocation: false)
+        let candidates = WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: [observerID, targetSessionID], includeLocation: false)
         XCTAssertEqual(candidates[observerID]?.map(\.domainEndpoint), [endpoint])
         XCTAssertEqual(candidates[targetSessionID]?.map(\.windowID), [host.routeID])
         let added = await bridge.addMonitorLink(observerSessionID: observerID, rawTargetSessionID: targetSessionID.uuidString)
@@ -3653,7 +3650,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var visited: [Int] = []
         var staleIntent: UUID?
         for index in [1, 2] {
-            let intent = try XCTUnwrap(manager.beginRuntimeVisitIntent(sessionID))
+            let intent = try XCTUnwrap(manager.sessionLinkHost.beginRuntimeVisitIntent(sessionID))
             if index == 1 { staleIntent = intent }
             let result = await window.navigateAgentDeepLinkTab(
                 session.tabID, sessionID: sessionID, workspaceID: workspace.id, existingVisitIntent: intent
@@ -3663,8 +3660,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(writes, 1, "Neither passive inventory nor a visit retries storage")
         XCTAssertTrue(visited.isEmpty)
         try FileManager.default.removeItem(at: destination)
-        let warningID = WindowStatesManager.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
-        let recovery = Task { await manager.retryRetainedAgentHostDrain(warningID: warningID) }
+        let warningID = AppAgentSessionLinkHost.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
+        let recovery = Task { await manager.sessionLinkHost.retryRetainedAgentHostDrain(warningID: warningID) }
         try await AsyncTestWait.waitUntil("explicit recovery enters the real writer") { writes == 2 }
         let cancelled = Task { await drain.wait(until: .now.advanced(by: .seconds(5))) }
         cancelled.cancel()
@@ -4731,27 +4728,28 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             windowID: routeID, workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID,
             persistentBindingGeneration: binding.generation, bindingTransitionGeneration: session.bindingTransitionGeneration
         )
-        let runtime = scope.linkExecution ?? scope.makeLinkExecution(routeID: endpoint.windowID, commands: .init(
-            isAvailable: isAvailable,
-            modelAvailability: { .init() },
-            workspaceID: { _ in workspaceID },
-            input: scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder()),
-            workspacePaths: { [] }, inputWorkspace: { _, _ in nil },
-            initialThreadInput: { session, _ in try await initialThreadInput(session) },
-            modelDisplayName: { $0.selectedModelRaw },
-            start: { command, text, _, _, outcome, _ in
-                XCTAssertTrue(command.isCurrent)
-                if let start { await start(command.writer.session, text, outcome) }
-                else { XCTFail("This fixture must never launch a provider") }
-                return nil
-            }
-        ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
+        let runtime = scope.linkExecution ?? scope.makeLinkExecution(
+            routeID: endpoint.windowID,
+            commands: TestLinkExecutionCommands(
+                scope: scope,
+                workspaceID: workspaceID,
+                isAvailable: isAvailable,
+                initialThreadInput: { session, _ in try await initialThreadInput(session) },
+                start: { command, text, _, _, outcome, _ in
+                    XCTAssertTrue(command.isCurrent)
+                    if let start { await start(command.writer.session, text, outcome) }
+                    else { XCTFail("This fixture must never launch a provider") }
+                    return nil
+                }
+            ),
+            diagnostics: NoopAgentSessionLinkCatalogEventSink()
+        )
         runtime.test_endpointRead = onEndpointRead
         if let workspace {
-            scope.persistence.composition = .init(
-                workspace: { workspace }, workspaceWithID: { $0 == workspace.id ? workspace : nil },
-                displayName: { _ in "Runtime send" }, isSuppressed: { false }, bypassesSuppression: { false },
-                isPreparedSavedHost: { true }, saveAdmission: { _ in nil },
+            scope.persistence.composition = TestPersistenceComposition(
+                workspace: { workspace },
+                workspaceWithID: { $0 == workspace.id ? workspace : nil },
+                displayName: "Runtime send",
                 creationIsCurrent: { $0.session.creationHandleIsCurrent($0) },
                 admitBinding: { $0.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) } }
             )
@@ -5177,8 +5175,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let baseText = "Exact provider input including the rendered supplement"
             let proof = origin == .user ? nil : await AgentSessionLinkProviderInputRelease.prove(claim, readProof: { _ in false })
             let text = proof == nil ? baseText : AgentSessionLinkPromptComposer.decorated(baseText, with: claim)
-            let attachment = f.scope.presentation.attach(f.session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
                 binding: { _ in
                     XCTAssertFalse(f.runtime.agentSessionLinkPromptClaimStore.isPending(claim), "Receipt precedes optional presentation")
                     available = false
@@ -5919,8 +5916,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let runID = try XCTUnwrap(session.runID)
         let attemptID = UUID()
         let completion = AgentSelfCompactNativeCompletionCoordinator(
-            load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-            isCurrentOwner: { _ in true }, dispatchNote: { _, _ in false }
+            host: SessionSelfCompactNativeCompletionTestHost(session: session)
         )
         defer { completion.cancelRuntimeWork() }
         XCTAssertTrue(completion.bindCompact(.init(requestID: noteID.requestID, stage: .compact), runID: runID, runAttemptID: attemptID))
@@ -6370,33 +6366,34 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             let leaseGate = TestReleaseFence(name: "dedicated Claude note bootstrap")
             defer { leaseGate.release() }
             let completion = AgentSelfCompactNativeCompletionCoordinator(
-                load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-                isCurrentOwner: { _ in true },
-                dispatchNote: { requestID, admissible in
-                    guard admissible() else { return false }
-                    session.selfCompactState.active?.phase = .dispatchingNote
-                    let fence = AgentRunStartStopFence(session: session)
-                    if exit == "entryStop" { session.stopState.invalidateScheduledStarts() }
-                    await runner.startRun(
-                        tabID: fixture.tabID, session: session, origin: origin,
-                        initialUserMessage: "", initialMessageForRun: AgentSelfCompactNoteEnvelope.frame("continue safely"),
-                        attachments: [], makeLease: { runID in
-                            MCPBootstrapLease(
-                                spec: .agentMode(tabID: fixture.tabID, runID: runID, gateID: UUID(), windowID: 1, agent: .claudeCode),
-                                mcpServerEnabler: { await leaseGate.enterAndWait()
-                                    return exit == "leaseCancellation"
-                                },
-                                policyInstaller: { spec in await MCPRoutingWaiter.notifyRouted(runID: spec.runID) },
-                                policyClearer: { _ in }
-                            )
-                        },
-                        selfCompactDispatchID: .init(requestID: requestID, stage: .note), stopFence: fence
-                    )
-                    return true
-                }
+                host: SessionSelfCompactNativeCompletionTestHost(
+                    session: session,
+                    dispatchNote: { requestID, admissible in
+                        guard admissible() else { return false }
+                        session.selfCompactState.active?.phase = .dispatchingNote
+                        let fence = AgentRunStartStopFence(session: session)
+                        if exit == "entryStop" { session.stopState.invalidateScheduledStarts() }
+                        await runner.startRun(
+                            tabID: fixture.tabID, session: session, origin: origin,
+                            initialUserMessage: "", initialMessageForRun: AgentSelfCompactNoteEnvelope.frame("continue safely"),
+                            attachments: [], makeLease: { runID in
+                                MCPBootstrapLease(
+                                    spec: .agentMode(tabID: fixture.tabID, runID: runID, gateID: UUID(), windowID: 1, agent: .claudeCode),
+                                    mcpServerEnabler: { await leaseGate.enterAndWait()
+                                        return exit == "leaseCancellation"
+                                    },
+                                    policyInstaller: { spec in await MCPRoutingWaiter.notifyRouted(runID: spec.runID) },
+                                    policyClearer: { _ in }
+                                )
+                            },
+                            selfCompactDispatchID: .init(requestID: requestID, stage: .note), stopFence: fence
+                        )
+                        return true
+                    }
+                )
             )
             session.selfCompactNativeCompletion = completion
-            defer { completion.cancelRuntimeWork() }
+            defer { session.selfCompactNativeCompletion = nil }
             XCTAssertTrue(completion.bindCompact(
                 .init(requestID: noteID.requestID, stage: .compact), runID: compactRunID, runAttemptID: compactAttemptID
             ))
@@ -6478,13 +6475,16 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             session.selfCompactState.active?.admittedSupport = .claudeCode
             session.selfCompactDispatchIsCurrent = { refusal != "staleDispatch" }
             let completion = AgentSelfCompactNativeCompletionCoordinator(
-                load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-                isCurrentOwner: { _ in true }, dispatchNote: { _, _ in XCTFail("No note may dispatch")
-                    return false
-                }
+                host: SessionSelfCompactNativeCompletionTestHost(
+                    session: session,
+                    dispatchNote: { _, _ in
+                        XCTFail("No note may dispatch")
+                        return false
+                    }
+                )
             )
-            defer { completion.cancelRuntimeWork() }
             session.selfCompactNativeCompletion = refusal == "missingCoordinator" ? nil : completion
+            defer { session.selfCompactNativeCompletion = nil }
             let dispatchID = AgentSelfCompactionDispatchID(requestID: refusal == "bindRejected" ? UUID() : noteID.requestID, stage: .compact)
             try await runner.startRun(
                 tabID: fixture.tabID, session: session,
@@ -10640,7 +10640,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
 
         fixture.session.runState = .idle
-        let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        let readiness = AgentSessionLinkDeliveryReadiness.snapshot(
             session: fixture.session,
             endpointMatchesGrant: true,
             isClosing: false

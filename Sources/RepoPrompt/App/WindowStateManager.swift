@@ -15,6 +15,7 @@ import RepoPromptShared
 import Combine
 import Foundation
 import KeyboardShortcuts
+import os
 import RepoPromptDomainRuntime
 import SwiftUI
 
@@ -93,6 +94,46 @@ struct WindowSessionRestorePersistenceGate {
         guard !isRestoreInProgress, let reason = deferredPersistReason else { return nil }
         deferredPersistReason = nil
         return reason
+    }
+}
+
+/// Lock-backed window topology snapshot for off-main MCP routing and admission paths.
+struct WindowRoutingSnapshot: Equatable {
+    let windowCount: Int
+    let openWindowIDs: Set<Int>
+
+    static let empty = WindowRoutingSnapshot(windowCount: 0, openWindowIDs: [])
+
+    var isMultiWindowModeEffectivelyActive: Bool {
+        windowCount > 1
+    }
+
+    func hasWindow(id: Int) -> Bool {
+        openWindowIDs.contains(id)
+    }
+
+    func permitsActiveWindowSelection(connectedWindowCount: Int?) -> Bool {
+        windowCount == 1 || (isMultiWindowModeEffectivelyActive && connectedWindowCount == 1)
+    }
+}
+
+/// Lock-backed holder for window topology snapshots readable off `@MainActor`.
+final class WindowRoutingSnapshotStore: Sendable {
+    fileprivate static let processWindows = WindowRoutingSnapshotStore()
+    private let lock = OSAllocatedUnfairLock<WindowRoutingSnapshot>(initialState: .empty)
+
+    static func sharedSnapshot() -> WindowRoutingSnapshot {
+        processWindows.snapshot
+    }
+
+    var snapshot: WindowRoutingSnapshot {
+        lock.withLock { $0 }
+    }
+
+    @MainActor
+    fileprivate func update(windows: [WindowState]) {
+        let next = WindowRoutingSnapshot(windowCount: windows.count, openWindowIDs: Set(windows.map(\.windowID)))
+        lock.withLock { $0 = next }
     }
 }
 
@@ -302,6 +343,7 @@ class WindowStatesManager: ObservableObject {
     ) {
         self.agentRuntimeStore = agentRuntimeStore ?? .shared
         self.touchesProcessWideState = touchesProcessWideState
+        routingSnapshotStore = touchesProcessWideState ? .processWindows : WindowRoutingSnapshotStore()
         customOpenMainWindow = openMainWindow
         customDiscardPendingIntent = discardPendingIntent
         customIsOpenerAvailable = isOpenerAvailable
@@ -355,9 +397,22 @@ class WindowStatesManager: ObservableObject {
     // Existing stored properties follow (unchanged)
     // ──────────────────────────────────────────────────────────────
 
+    nonisolated let routingSnapshotStore: WindowRoutingSnapshotStore
+    /// Only selected peer transcripts subscribe. Each resolver uses the carrier index for its own session.
+    lazy var sessionCarrierChanges: AnyPublisher<Void, Never> = $allWindows.map { windows in
+        Publishers.MergeMany(windows.map { window in
+            window.workspaceManager.$workspaces.dropFirst().map { _ in () }
+        }).prepend(())
+    }
+    .switchToLatest()
+    .receive(on: DispatchQueue.main)
+    .share()
+    .eraseToAnyPublisher()
+
     /// All active windows in the order they were created
     @Published var allWindows: [WindowState] = [] {
         didSet {
+            routingSnapshotStore.update(windows: allWindows)
             modelRoutingWindowIndexes = Dictionary(
                 allWindows.enumerated().map { ($1.windowID, $0) },
                 uniquingKeysWith: { _, _ in -1 }
@@ -436,23 +491,12 @@ class WindowStatesManager: ObservableObject {
         return eligibleWindowIDs.last
     }
 
-    // Admission/visit bookkeeping only. Exact saved execution is retained by the runtime store.
-    var preparedOversightPreparationInFlight: [UUID: Int] = [:]
-    var preparedOversightUIVisits: Set<UUID> = []
-    var preparedOversightCleanupTask: Task<Void, Never>?
-    var preparedOversightCleanupDirty = false
-    var preparedOversightConsentPairs: [UUID: Set<AgentSessionOversightIntent>] = [:]
-    var preparedOversightRunObservations: [UUID: AgentSessionLinkObservationToken] = [:]
-    var preparedOversightPendingVisits: [UUID: @MainActor () async -> Void] = [:]
-    var canonicalDeferredVisitTickets: [UUID: UUID] = [:]
-    #if DEBUG
-        var test_scheduleCanonicalVisitResume: ((@escaping @MainActor () async -> Void) -> Void)?
-    #endif
-
-    #if DEBUG
-        var test_savedHostProviderEnvironments: [UUID: AppSavedAgentSessionExecution.ProviderEnvironment] = [:]
-        var test_savedHostRootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint?
-    #endif
+    /// Owns cross-window session-link routing, observation, lane management, and prepared saved hosts.
+    private(set) lazy var sessionLinkHost = AppAgentSessionLinkHost(
+        windowManager: self,
+        agentRuntimeStore: agentRuntimeStore,
+        workspaceActivityCoordinator: workspaceActivityCoordinator
+    )
 
     private var modelRoutingWindowIndexes: [Int: Int] = [:]
 
@@ -466,7 +510,7 @@ class WindowStatesManager: ObservableObject {
     static func canListSelfConfigureWake(for endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) -> Bool {
         guard !AgentSessionLinkRuntimeBridge.shared.isFrozenForShutdown,
               GlobalSettingsStore.shared.allowsSelfWakeConfiguration(),
-              let session = shared.agentSessionLinkCatalogSession(for: endpoint),
+              let session = shared.sessionLinkHost.agentSessionLinkCatalogSession(for: endpoint),
               session.runID == runID, session.activeAgentSessionID == endpoint.sessionID,
               !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
               session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration else { return false }
@@ -1394,19 +1438,9 @@ class WindowStatesManager: ObservableObject {
         allWindows.first { $0.windowID == id && $0.mcpServer.windowToolsEnabled }
     }
 
-    /// Get the first window that has MCP tools enabled.
-    func firstMCPEnabledWindow() -> WindowState? {
-        allWindows.first { $0.mcpServer.windowToolsEnabled }
-    }
-
     /// Get all window IDs that have MCP tools enabled.
     func mcpEnabledWindowIDs() -> [Int] {
         allWindows.filter(\.mcpServer.windowToolsEnabled).map(\.windowID)
-    }
-
-    /// Returns window count and multi-window mode status in a single call.
-    func windowCountAndMode() -> (count: Int, isMultiWindowActive: Bool) {
-        (allWindows.count, allWindows.count > 1)
     }
 
     // MARK: - App Termination
@@ -1432,7 +1466,7 @@ class WindowStatesManager: ObservableObject {
                 window.freezeMCPToolsPreferenceForTermination()
             }
             _ = (oracleInvocations ?? .shared).beginShutdown()
-            self.preparedOversightCleanupTask?.cancel()
+            self.sessionLinkHost.cancelCleanupForTermination()
             self.modelRouterRuntime.cancelAll()
             // Cancel any pending focus/workspace change notifications that might trigger updates
             self.cancellablesDuringTermination()
@@ -1601,7 +1635,7 @@ class WindowStatesManager: ObservableObject {
     func shutdownAllAgentSessions(oracleInvocations: OracleBackgroundInvocationRegistry? = nil) async {
         // Snapshot executable owners before any presenter close can clear membership. These
         // hosts include detached epochs that no longer occur in the presentation census.
-        canonicalDeferredVisitTickets.removeAll()
+        sessionLinkHost.clearDeferredVisitTickets()
         let store = agentRuntimeStore
         var seenHosts: Set<ObjectIdentifier> = []
         let retainedHosts = (store.retainedExecutionHosts + store.retainedDrains.compactMap(\.scope.executableHost)).filter {
@@ -1621,14 +1655,7 @@ class WindowStatesManager: ObservableObject {
         )
         defer {
             terminationWindowSnapshot.removeAll()
-            preparedOversightConsentPairs.removeAll()
-            preparedOversightRunObservations.values.forEach { $0.invalidate() }
-            preparedOversightRunObservations.removeAll()
-            preparedOversightPendingVisits.removeAll()
-            preparedOversightPreparationInFlight.removeAll()
-            preparedOversightUIVisits.removeAll()
-            preparedOversightCleanupTask?.cancel()
-            preparedOversightCleanupTask = nil
+            sessionLinkHost.resetAfterShutdown()
         }
         let participatingWindowIdentities = Set(windows.map(ObjectIdentifier.init))
 
@@ -1884,5 +1911,44 @@ extension WindowStatesManager: SettingsProviderRuntimeHost {
     func configureRemoteGateway() {
         guard !isTerminating else { return }
         remoteGatewayController.configure(windowStatesManager: self)
+    }
+
+    // MARK: - Session-Link Bridge Lifecycle
+
+    /// Attaches the process-wide bridge to this manager's session-link host. Idempotent; safe to call on every window registration.
+    func attachAgentSessionLinkBridge() {
+        AgentSessionLinkRuntimeBridge.shared.attach(host: sessionLinkHost)
+    }
+
+    /// Republishes the outer restore topology to the launch coordinator.
+    func notifyAgentSessionLinkTopologyChanged() {
+        guard !isTerminating else { return }
+        AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+    }
+
+    /// Window close/unregister. Revokes every link with either endpoint in that window.
+    func invalidateAgentSessionLinks(forClosedWindowID windowID: Int) {
+        guard !isTerminating else { return }
+        Task { @MainActor in
+            await AgentSessionLinkRuntimeBridge.shared.invalidateWindow(windowID, reason: .windowClosed)
+        }
+    }
+
+    /// Workspace switch on one window. Parks exact saved ownership before revocation unless deleting.
+    func invalidateAgentSessionLinks(forWindowID windowID: Int, leavingWorkspaceID workspaceID: UUID) {
+        guard !isTerminating else { return }
+        if !workspaceActivityCoordinator.isDeleting(workspaceID: workspaceID) {
+            AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
+                windowID: windowID,
+                workspaceID: workspaceID
+            )
+        }
+        Task { @MainActor in
+            await AgentSessionLinkRuntimeBridge.shared.invalidateWorkspace(
+                workspaceID,
+                windowID: windowID,
+                reason: .workspaceSwitched
+            )
+        }
     }
 }

@@ -187,7 +187,7 @@ package struct AgentContextWindowCapacity: Codable, Equatable {
 }
 
 /// Persisted agent mode session containing the chat transcript and configuration
-package struct AgentSession: Codable, Identifiable {
+package struct AgentSession: Codable, Identifiable, Equatable {
     // 9 adds the granular observer-session Auto-wake target UUID set.
     //
     // Organizational placement (`organizationalParentID`, `delegationScopeID`) is additive and
@@ -559,7 +559,7 @@ package struct AgentSession: Codable, Identifiable {
         )
         lastRunState = try container.decodeIfPresent(String.self, forKey: .lastRunState)
         originWorkflowID = try container.decodeIfPresent(String.self, forKey: .originWorkflowID)
-        pendingComposerQueueRecovery = try? container.decode([AgentQueuedDraft].self, forKey: .pendingComposerQueueRecovery)
+        pendingComposerQueueRecovery = try container.decodeIfPresent([AgentQueuedDraft].self, forKey: .pendingComposerQueueRecovery)
         originWorkflowDisplayName = try container.decodeIfPresent(String.self, forKey: .originWorkflowDisplayName)
         lastRunStartedAt = try container.decodeIfPresent(Date.self, forKey: .lastRunStartedAt)
         providerSessionID = try container.decodeIfPresent(String.self, forKey: .providerSessionID)

@@ -180,7 +180,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let target = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(targetTab)])
         let sourceBinding = try XCTUnwrap(source.persistentSessionBindingIdentity)
         let targetBinding = try XCTUnwrap(target.persistentSessionBindingIdentity)
-        let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"))
+        let windowManager = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"))
+        defer { withExtendedLifetime(windowManager) {} }
+        let registry = windowManager.sessionLinkHost
         fixture.vm.preparedSessionRuntimes = registry
         let intent = try XCTUnwrap(registry.beginRuntimeVisitIntent(sourceBinding.sessionID))
         let gate = TestReleaseFence(name: "rebind worktree release")
@@ -392,9 +394,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             fixture.vm.test_setSuppressesAgentSessionPersistence(false)
             let saves = session.saveRequestGeneration
             var events: [String] = []
-            let attachment = writer.scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = writer.scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                 hydration: { observed, event in
                     XCTAssertTrue(observed === session)
                     XCTAssertFalse(session.hasLoadedPersistedState)
@@ -1944,17 +1944,67 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             XCTAssertTrue(runtime.queue.begin(sessionID: failed.sessionID))
             let composition = try XCTUnwrap(runtime.composition)
             var entered = false
-            runtime.composition = .init(
-                workspace: composition.workspace, workspaceWithID: composition.workspaceWithID,
-                displayName: composition.displayName, isSuppressed: composition.isSuppressed,
-                bypassesSuppression: composition.bypassesSuppression,
-                isPreparedSavedHost: composition.isPreparedSavedHost, saveAdmission: composition.saveAdmission,
-                creationIsCurrent: { handle in
-                    entered = true
-                    return composition.creationIsCurrent(handle)
-                },
-                admitBinding: composition.admitBinding, isRestoringConfiguration: composition.isRestoringConfiguration
-            )
+            final class CreationProbeComposition: AgentSessionPersistenceComposition {
+                let base: any AgentSessionPersistenceComposition
+                let onCreationCheck: () -> Void
+
+                init(base: any AgentSessionPersistenceComposition, onCreationCheck: @escaping () -> Void) {
+                    self.base = base
+                    self.onCreationCheck = onCreationCheck
+                }
+
+                func workspace() -> (any AgentSessionWorkspaceTarget)? {
+                    base.workspace()
+                }
+
+                func workspaceWithID(_ id: UUID) -> (any AgentSessionWorkspaceTarget)? {
+                    base.workspaceWithID(id)
+                }
+
+                func displayName(_ tabID: UUID) -> String {
+                    base.displayName(tabID)
+                }
+
+                func isSuppressed() -> Bool {
+                    base.isSuppressed()
+                }
+
+                func bypassesSuppression() -> Bool {
+                    base.bypassesSuppression()
+                }
+
+                func isPreparedSavedHost() -> Bool {
+                    base.isPreparedSavedHost()
+                }
+
+                func saveAdmission(_ session: AgentTabSession) -> String? {
+                    base.saveAdmission(session)
+                }
+
+                func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
+                    onCreationCheck()
+                    return base.creationIsCurrent(handle)
+                }
+
+                func admitBinding(_ session: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
+                    base.admitBinding(session)
+                }
+
+                func isRestoringConfiguration() -> Bool {
+                    base.isRestoringConfiguration()
+                }
+
+                var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage? {
+                    get { base.canonicalStorage }
+                    set { base.canonicalStorage = newValue }
+                }
+
+                var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)? {
+                    get { base.canonicalDisplayName }
+                    set { base.canonicalDisplayName = newValue }
+                }
+            }
+            runtime.composition = CreationProbeComposition(base: composition) { entered = true }
             let beforeDirty = failed.session.isDirty
             let task = Task { @MainActor in await fixture.vm.retrySessionInitialSave(retry) }
             addTeardownBlock { @MainActor in

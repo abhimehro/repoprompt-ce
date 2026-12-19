@@ -1,4 +1,5 @@
-import Combine
+import Observation
+import os
 @testable import RepoPromptApp
 @testable import RepoPromptWorkspaceContext
 import XCTest
@@ -55,25 +56,54 @@ final class AgentContextDrawerUIStoreTests: XCTestCase {
         XCTAssertEqual(store.activeTab, .prompt)
 
         let publicationStore = AgentContextDrawerUIStore()
-        var cancellables = Set<AnyCancellable>()
-        var presentationPublicationCount = 0
-        var detailPublicationCount = 0
-        publicationStore.presentation.objectWillChange
-            .sink { presentationPublicationCount += 1 }
-            .store(in: &cancellables)
-        publicationStore.detail.objectWillChange
-            .sink { detailPublicationCount += 1 }
-            .store(in: &cancellables)
+        let presentationPublicationCount = OSAllocatedUnfairLock(initialState: 0)
+        let filterPublicationCount = OSAllocatedUnfairLock(initialState: 0)
+        let activeTabPublicationCount = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = publicationStore.presentation.isPresented
+        } onChange: {
+            presentationPublicationCount.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = publicationStore.detail.fileFilterText
+        } onChange: {
+            filterPublicationCount.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = publicationStore.detail.activeTab
+        } onChange: {
+            activeTabPublicationCount.withLock { $0 += 1 }
+        }
 
+        publicationStore.close()
         publicationStore.detail.fileFilterText = "Sources"
         publicationStore.detail.filesSubtab = .codemaps
         publicationStore.detail.selectionSort = .nameDescending
-        XCTAssertEqual(presentationPublicationCount, 0)
-        XCTAssertEqual(detailPublicationCount, 3)
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 0)
+        XCTAssertEqual(filterPublicationCount.withLock { $0 }, 1)
+        XCTAssertEqual(
+            activeTabPublicationCount.withLock { $0 },
+            0,
+            "Per-property @Observable tracking on detail must not invalidate activeTab observers when filter/subtab/sort change"
+        )
 
         publicationStore.open()
-        XCTAssertEqual(presentationPublicationCount, 1)
-        XCTAssertEqual(detailPublicationCount, 3)
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 1)
+        XCTAssertEqual(filterPublicationCount.withLock { $0 }, 1)
+        XCTAssertEqual(activeTabPublicationCount.withLock { $0 }, 0)
+
+        publicationStore.detail.activeTab = .builder
+        XCTAssertEqual(activeTabPublicationCount.withLock { $0 }, 1)
+
+        withObservationTracking {
+            _ = publicationStore.presentation.isPresented
+        } onChange: {
+            presentationPublicationCount.withLock { $0 += 1 }
+        }
+        publicationStore.open()
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 1)
+        publicationStore.close()
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 2)
     }
 
     func testSelectionSortOrdersRowsDeterministically() throws {

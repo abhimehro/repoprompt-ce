@@ -150,7 +150,7 @@ package final class AgentSessionObservationRuntime {
             }
             scope.presentation.runStateChanged(session)
         }
-        scope?.appHooks.installSessionStateObservation(session)
+        scope?.appDelegate?.installSessionStateObservation(for: session)
     }
 
     /// Derived projections may follow an unbound local draft, but a persistent session must
@@ -177,6 +177,12 @@ package final class AgentSessionObservationRuntime {
         guard let scope, let sessionID = session.activeAgentSessionID,
               case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
               writer.scope === scope, writer.session === session else { return }
+        if session.runState == .failed || session.runState == .cancelled
+            || (session.selectedAgent.acpProviderID != nil && session.acpController == nil)
+        {
+            scope.drafts.recoverFileQueue(session, message: "Recovered queued messages after the run ended")
+            guard writer.isCurrent else { return }
+        }
         scope.presentation.prepareTerminalPublication(session)
         guard writer.isCurrent else { return }
         scope.presentation.withActiveUISyncSuppressed {

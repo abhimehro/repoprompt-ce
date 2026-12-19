@@ -11,6 +11,7 @@ struct AgentModeSidebarSessionBuilder {
     let allTabs: [ComposeTabState]
     let rowTabs: [ComposeTabState]
     let sessions: [UUID: TabSession]
+    var foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:]
     let authoritativeSessionIDByTabID: [UUID: UUID]
     let sessionIndex: [UUID: AgentSessionIndexEntry]
     let sessionListSortDates: [UUID: Date]
@@ -318,17 +319,21 @@ struct AgentModeSidebarSessionBuilder {
         )
         let savedAt = sidebarSavedAt(for: tab, liveSession: metadataLiveSession, indexEntry: entry)
         let activityDate = Self.sidebarActivityDate(lastUserMessageAt: lastUserMessageAt, savedAt: savedAt)
-        let resolvedParentSessionID = metadataLiveSession?.parentSessionID ?? entry?.parentSessionID
+        let foreign = foreignWriters[tab.id].flatMap { $0.identity.sessionID == resolvedSessionID ? $0 : nil }
+        let resolvedParentSessionID = metadataLiveSession?.parentSessionID ?? foreign?.parentSessionID
+            ?? (entry?.id == resolvedSessionID ? entry?.parentSessionID : nil)
         let isMCPControlled = mcpControlledTabIDs.contains(tab.id)
         let worktree = sidebarRowWorktree(liveSession: metadataLiveSession, entry: entry)
         let mergeAttention = sidebarRowWorktreeMergeAttention(liveSession: metadataLiveSession, entry: entry)
         let canStash = boundLiveSession?.items.isEmpty == false
             || boundLiveSession?.transcript.turns.isEmpty == false
             || entry.map(Self.sessionIndexEntryHasConversationContent) == true
+        let liveState = metadataLiveSession?.runState ?? foreign?.state
+        let savedState = entry.flatMap { AgentSessionRunState(rawValue: $0.lastRunStateRaw ?? "") }
         var searchFieldSource = Self.searchFieldSource(
             title: title,
             entry: entry,
-            runState: metadataLiveSession?.runState ?? entry.flatMap { AgentSessionRunState(rawValue: $0.lastRunStateRaw ?? "") },
+            runState: liveState ?? (savedState?.isActive == true ? nil : savedState),
             isMCPControlled: isMCPControlled,
             worktree: worktree,
             mergeAttention: mergeAttention,

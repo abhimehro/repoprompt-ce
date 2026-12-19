@@ -56,20 +56,16 @@ func agentContextFileBrowseShouldTerminateForTargetChange(
 }
 
 struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
-    @ObservedObject var detailStore: AgentContextDrawerDetailStore
+    @Bindable var detailStore: AgentContextDrawerDetailStore
     @ObservedObject var modelCoordinator: AgentSelectedFilesModelCoordinator
     let exportContext: AgentContextExportViewContext
     let renderSnapshot: AgentContextExportRenderSnapshot
     let isSwitchBlankingRows: Bool
 
     @ObservedObject var browseModel: AgentContextFileBrowseModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @StateObject private var previewCoordinator = AgentSelectedFilePreviewLoadCoordinator()
     @State private var browseEntryTask: Task<Void, Never>?
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     private var currentModel: AgentContextExportModel? {
         modelCoordinator.model

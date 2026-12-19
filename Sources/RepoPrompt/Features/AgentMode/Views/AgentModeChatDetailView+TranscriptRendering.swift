@@ -47,8 +47,10 @@ extension AgentModeChatDetailView {
     }
 
     private func transcriptBottomRevealContent(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
-        let _ = (scrollEngine.viewportSize = geometry.size)
-        return versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
+        versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
+            .onChange(of: geometry.size, initial: true) { _, size in
+                scrollEngine.viewportSize = size
+            }
             .onChange(of: bottomRevealScope) { _, scope in
                 if let pendingBottomReveal, pendingBottomReveal.scope != scope {
                     cancelBottomRevealIfNeeded()
@@ -484,6 +486,25 @@ extension AgentModeChatDetailView {
         let target: AgentTranscriptPaneTarget
     }
 
+    struct PendingSendReveal: Equatable {
+        let scope: BottomRevealScope
+        let submissionID: UUID
+
+        /// A stale scroll request or a change in routing must not consume the send for a future mount.
+        func claim(
+            currentScope: BottomRevealScope,
+            activeTabID: UUID?,
+            destinationTabID: UUID?,
+            lastPresented: inout [UUID: UUID]
+        ) -> Bool {
+            guard let tabID = scope.mount.tabID, tabID == activeTabID, tabID == destinationTabID,
+                  scope == currentScope, scope.target.tabID == tabID,
+                  lastPresented[tabID] != submissionID else { return false }
+            lastPresented[tabID] = submissionID
+            return true
+        }
+    }
+
     typealias BottomReveal = TranscriptBottomReveal<BottomRevealScope, AgentTranscriptRenderEntries.Entry.ID>
 
     struct PendingBottomReveal {
@@ -728,15 +749,17 @@ extension AgentModeChatDetailView {
         proxy: ScrollViewProxy
     ) -> some View {
         let content = messagesStack()
-            .onReceive(agentModeVM.ui.composer.$pendingSubmissions) { pendingSubmissions in
-                guard let tabID = currentTabID,
-                      let pending = pendingSubmissions.values.first(where: { $0.destinationTabID == tabID }),
-                      lastPresentedPendingSendByTab[tabID] != pending.id else { return }
-                lastPresentedPendingSendByTab[tabID] = pending.id
-                Task { @MainActor in
-                    await Task.yield()
-                    guard currentTabID == tabID,
-                          agentModeVM.ui.composer.pendingSubmissions[pending.id]?.destinationTabID == tabID else { return }
+            .background {
+                AgentTranscriptPendingSubmissionObserver(
+                    composerUI: agentModeVM.ui.composer,
+                    scope: bottomRevealScope
+                ) { reveal in
+                    guard reveal.claim(
+                        currentScope: bottomRevealScope,
+                        activeTabID: agentModeVM.currentTabID,
+                        destinationTabID: agentModeVM.ui.composer.pendingSubmissions[reveal.submissionID]?.destinationTabID,
+                        lastPresented: &lastPresentedPendingSendByTab
+                    ) else { return }
                     pinToLiveBottom()
                     requestScroll(proxy, intent: .bottom(animated: false, reason: .userSendWhileDetached), immediate: true)
                 }
@@ -1069,7 +1092,7 @@ extension AgentModeChatDetailView {
                             footerCopyText: isLast ? item.text : "",
                             footerTimestamp: isLast ? item.timestamp : nil,
                             footerRuntimeFooter: isLast ? transcript.runtimeFooterByItemID[item.id] : nil,
-                            footerRunInteraction: isLast ? runInteractionSnapshot : nil
+                            footerHandoffDefaults: isLast ? AgentRowHandoffDefaults(from: runInteractionSnapshot) : nil
                         ),
                         agentModeVM: agentModeVM,
                         promptManager: promptManager
@@ -1201,6 +1224,8 @@ extension AgentModeChatDetailView {
         let showCancel = showRunScopedToolCancel(for: item, in: block, runInteraction: runInteraction)
         let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
         let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
+        let isToolRow = item.kind == .toolCall || item.kind == .toolResult
+        let handoffDefaults = isToolRow ? nil : AgentRowHandoffDefaults(from: runInteraction)
         return AgentTranscriptRow(
             inputs: .init(
                 item: item,
@@ -1212,7 +1237,7 @@ extension AgentModeChatDetailView {
                 rawToolResultPayload: agentModeVM.rawToolResultPayloadForRendering(tabID: ownerTabID, itemID: item.id),
                 rawToolResultPayloadRenderRevision: transcript.presentation.rawToolResultPayloadRenderRevisionByItemID[item.id] ?? 0,
                 cancelRunID: showCancel ? runInteraction.activeRunID : nil,
-                runInteraction: runInteraction,
+                handoffDefaults: handoffDefaults,
                 runtimeFooter: transcript.runtimeFooterByItemID[item.id],
                 autoExpandEnabled: autoExpandEnabled,
                 liveBashExecution: transcript.activeBashLiveExecutionByItemID[item.id],
@@ -1787,5 +1812,30 @@ private struct AgentTranscriptScrollOverlayButtons: View {
         }
         .padding(.trailing, 28)
         .padding(.bottom, 32 + composerBottomInset)
+    }
+}
+
+private struct AgentTranscriptPendingSubmissionObserver: View {
+    let composerUI: AgentComposerUIStore
+    let scope: AgentModeChatDetailView.BottomRevealScope
+    let present: (AgentModeChatDetailView.PendingSendReveal) -> Void
+
+    private var pendingReveal: AgentModeChatDetailView.PendingSendReveal? {
+        guard let tabID = scope.mount.tabID,
+              let pending = composerUI.pendingSubmissions.values.first(where: { $0.destinationTabID == tabID }) else { return nil }
+        return .init(scope: scope, submissionID: pending.id)
+    }
+
+    var body: some View {
+        let reveal = pendingReveal
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .task(id: reveal) { @MainActor in
+                guard let reveal else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                present(reveal)
+            }
     }
 }

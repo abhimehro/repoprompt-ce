@@ -1,9 +1,10 @@
-import Combine
 import Foundation
+import Observation
 
 @MainActor
-final class AgentRunningSessionTranscriptStore: ObservableObject {
-    @Published var transcript: AgentRunningSessionTranscript?
+@Observable
+final class AgentRunningSessionTranscriptStore {
+    var transcript: AgentRunningSessionTranscript?
 }
 
 extension AgentModeViewModel {
@@ -26,6 +27,9 @@ extension AgentModeViewModel {
               )
         else { return false }
         ui.runningSessionTranscript.transcript = transcript
+        if sidebarWriters.observed[tabID]?.identity == transcript.writerIdentity {
+            acknowledgeSidebarRunAttention(tabID: tabID)
+        }
         return true
     }
 }

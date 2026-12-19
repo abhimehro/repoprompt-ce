@@ -12,7 +12,7 @@ import RepoPromptShared
 /// The executable composition owns the live scope and provider coordinators. Presentation
 /// consumes these same objects; it cannot create a second writer or provider lifecycle.
 @MainActor
-final class AgentSessionRuntimeHost {
+final class AgentSessionRuntimeHost: AgentSessionExecutableHost {
     enum RunRoutingCleanup: ClaudeControllerRoutingCleanupToken {
         case registered([MCPRunRoutingCleanupReceipt])
         /// Compatibility adapter only; an independent host may never construct this fallback.
@@ -58,6 +58,7 @@ final class AgentSessionRuntimeHost {
         let release: @MainActor @Sendable (AgentRunSessionStore.Registration) -> Void = { [weak self] registration in
             guard let self, retainedControlRegistration == registration else { return }
             retainedControlRegistration = nil
+            scope.presentation.notifyTranscriptReaders()
             onReleased()
         }
         let store = route.agentRunSessionStore
@@ -278,8 +279,7 @@ final class AgentSessionRuntimeHost {
             workspacePathProvider: workspacePath,
             claudeControllerFactory: claudeControllerFactory,
             awaitNoActiveMCPTools: { runID in try await tools.awaitNoActiveToolExecutions(runID: runID) },
-            toolEndedCount: { runID in tools.toolEndedCount(runID: runID) },
-            hasActiveMCPTools: { runID in tools.hasActiveToolExecutions(runID: runID) },
+            mcpRunActivity: { tools.runActivity(runID: $0) },
             hasActiveChildAgentRunWaits: { runID in tools.hasActiveChildAgentRunWaits(runID: runID) },
             autoEffortConfigurationProvider: { modelRouterSettingsStore.autoEffortConfiguration() }
         )

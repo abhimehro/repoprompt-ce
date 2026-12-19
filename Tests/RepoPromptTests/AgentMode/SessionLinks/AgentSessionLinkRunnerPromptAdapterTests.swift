@@ -974,7 +974,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             requestID: XCTUnwrap(state.active?.id), stage: .note
         )
         let host = fixture.harness.host
-        let isCurrent: @MainActor () -> Bool = {
+        let isCurrent: AgentDispatchCondition = {
             owner.matchesLocalBinding(session)
                 && !host.sessions.values.contains {
                     $0 !== session && $0.activeAgentSessionID == owner.sessionID
@@ -982,12 +982,14 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         }
         session.selfCompactDispatchIsCurrent = isCurrent
         session.selfCompactNativeCompletion = AgentSelfCompactNativeCompletionCoordinator(
-            load: { session.selfCompactState },
-            store: { session.selfCompactState = $0 },
-            isCurrentOwner: { _ in isCurrent() },
-            dispatchNote: { _, _ in XCTFail("No second note dispatch")
-                return false
-            }
+            host: SessionSelfCompactNativeCompletionTestHost(
+                session: session,
+                isCurrentOwner: { _ in isCurrent() },
+                dispatchNote: { _, _ in
+                    XCTFail("No second note dispatch")
+                    return false
+                }
+            )
         )
         defer {
             session.selfCompactNativeCompletion = nil

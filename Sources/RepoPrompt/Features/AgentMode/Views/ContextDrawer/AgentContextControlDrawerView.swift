@@ -77,7 +77,7 @@ func agentContextDrawerEmptyState(fontPreset: FontScalePreset, icon: String, tit
 
 struct AgentContextControlDrawerView: View {
     let drawerStore: AgentContextDrawerUIStore
-    @ObservedObject var detailStore: AgentContextDrawerDetailStore
+    let detailStore: AgentContextDrawerDetailStore
     let isPresented: Bool
     @ObservedObject var promptManager: PromptViewModel
     @ObservedObject var runtimeVM: AgentRuntimeSidebarViewModel
@@ -96,11 +96,7 @@ struct AgentContextControlDrawerView: View {
     @State private var observedSwitchKey: AgentContextDrawerSwitchKey?
     @State private var selectedFilesBlankingIdentity: AgentSelectedFilesModelIdentity?
     @State private var tokenBlankingSelection: StoredSelection?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var exportContext: AgentContextExportViewContext {
         AgentContextExportViewContext(

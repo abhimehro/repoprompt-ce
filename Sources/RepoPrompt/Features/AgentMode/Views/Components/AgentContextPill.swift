@@ -21,13 +21,9 @@ struct AgentContextPill: View {
     let activeAgentSessionID: UUID?
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    @ObservedObject private var settings = GlobalSettingsStore.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    private let settings = GlobalSettingsStore.shared
     @State private var contextComposerShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     private var estimatedUsedTokens: Int? {
         runtimeVM.snapshot.displayUsedTokens
@@ -168,7 +164,10 @@ struct AgentContextPill: View {
         .accessibilityLabel("Agent context: \(detailedFileSummaryText)")
         .accessibilityHint(claudePressureNotice ?? "Review and edit selected context")
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-            contextComposerShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
+            let nextShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
+            if contextComposerShortcut != nextShortcut {
+                contextComposerShortcut = nextShortcut
+            }
         }
     }
 }

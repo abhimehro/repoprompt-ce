@@ -1,8 +1,8 @@
 import Foundation
 import RepoPromptDomainRuntime
 
+@MainActor
 package extension AgentSessionLinkDeliveryReadiness {
-    @MainActor
     static func providerSwitchHasOwnedCarryingAttempt(_ session: AgentTabSession) -> Bool {
         guard let delivery = session.pendingHandoff.providerSwitchDelivery,
               let proof = session.pendingHandoff.providerSwitchDispatch,
@@ -27,12 +27,10 @@ package extension AgentSessionLinkDeliveryReadiness {
         return false
     }
 
-    @MainActor
     static func providerSwitchUnconfirmed(_ session: AgentTabSession) -> Bool {
         session.pendingHandoff.providerSwitchDelivery == .sending && !providerSwitchHasOwnedCarryingAttempt(session)
     }
 
-    @MainActor
     static func providerSwitchNeedsReview(_ session: AgentTabSession, excluding inputID: UUID? = nil) -> Bool {
         guard session.pendingHandoff.providerSwitchDelivery != nil else { return false }
         // Once the carrying dispatch is physically bound, the handover is already en route to the
@@ -74,23 +72,24 @@ package extension AgentSessionLinkDeliveryReadiness {
         return inputs.values.contains { $0 > cutoff }
     }
 
-    @MainActor
     static func providerSwitchIsInFlightOnActiveRun(_ session: AgentTabSession) -> Bool {
         session.pendingHandoff.providerSwitchDelivery == .sending
             && session.runState.isActive && providerSwitchHasOwnedCarryingAttempt(session)
             && session.pendingHandoff.providerSwitchDispatch?.dispatchID != nil
     }
 
-    @MainActor
     static func snapshot(
         session: AgentTabSession,
         endpointMatchesGrant: Bool,
         isClosing: Bool,
         ignoresComposerSubmissionInFlight: Bool = false,
         ignoresSelfCompactRequestID: UUID? = nil,
-        ignoresProviderSwitchStalenessAfterAcceptance: Bool = false
+        ignoresProviderSwitchStalenessAfterAcceptance: Bool = false,
+        drainingDirectSend: Bool = false
     ) -> Snapshot {
-        Snapshot(
+        // The head ignores its own reservation. An already dispatched wake still owns the transport.
+        let sendingHead = drainingDirectSend && session.hasPendingDirectSends
+        return Snapshot(
             hasLoadedPersistedState: session.hasLoadedPersistedState && !session.isAwaitingWorkspaceAdoption,
             restorationReadiness: session.qualifiedRestorationReadiness,
             bindingTransitionInProgress: session.bindingTransitionInProgress,
@@ -107,10 +106,13 @@ package extension AgentSessionLinkDeliveryReadiness {
             isChangingExecutionLocation: session.isChangingExecutionLocation,
             hasCancellableComposerStart: session.composerStartCancellation?.canWithdraw(on: session) == true,
             composerStartHasLaunched: session.composerStartCancellation?.allowsActiveRunStopClassification == true,
+            hasDirectFollowUps: !sendingHead && session.hasPendingDirectSends,
             pendingInstructionCount: session.pendingInstructions.count,
             pendingACPSteeringCount: session.pendingACPSteeringInstructions.count,
             pendingClaudeSteeringCount: session.pendingClaudeSteeringInstructions.count,
-            pendingOversightAutoWake: session.oversight.pendingAutoWake != nil,
+            pendingOversightAutoWake: sendingHead
+                ? session.oversight.pendingAutoWakeOwnsTransportBoundary
+                : session.oversight.pendingAutoWake != nil,
             pendingSelfCompact: session.selfCompactState.blocksOverseerDelivery
                 && session.selfCompactState.active?.id != ignoresSelfCompactRequestID,
             selfCompactBlocksManagedStop: session.selfCompactState.blocksManagedStop
@@ -131,7 +133,6 @@ package extension AgentSessionLinkDeliveryReadiness {
         )
     }
 
-    @MainActor
     static func periodicWakeSessionIsIdle(_ session: AgentTabSession) -> Bool {
         evaluate(snapshot: snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
@@ -142,5 +143,166 @@ package extension AgentSessionLinkDeliveryReadiness {
             && session.codexFallbackQueue.isEmpty
             && session.codexFallbackDispatchInFlight == nil
             && session.codexFallbackHookGateOwnerBlocker == nil
+    }
+}
+
+@MainActor
+package extension AgentSessionLinkObservationProjection {
+    static func pendingInteractionKind(
+        for session: AgentTabSession
+    ) -> DomainAgentSessionLinkPendingInteractionKind? {
+        if session.pendingApproval != nil { return .approval }
+        if session.pendingPermissionsRequest != nil { return .permission }
+        if session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil {
+            return .review
+        }
+        if session.pendingAskUser != nil { return .question }
+        if session.pendingUserInputRequest != nil || session.pendingMCPElicitationRequest != nil {
+            return .input
+        }
+        return nil
+    }
+
+    static func linkStatus(
+        for session: AgentTabSession,
+        pendingInteraction: DomainAgentSessionLinkPendingInteractionKind?
+    ) -> DomainAgentSessionLinkStatus {
+        if pendingInteraction != nil || session.waitingPrompt != nil { return .awaitingUser }
+        switch session.runState {
+        case .running:
+            return .running
+        case .waitingForUser, .waitingForQuestion, .waitingForApproval:
+            return .awaitingUser
+        case .idle, .completed, .cancelled, .failed:
+            return .idle
+        }
+    }
+
+    static func statusProjection(for session: AgentTabSession) -> AgentSessionLinkStatusProjection {
+        let pendingInteraction = pendingInteractionKind(for: session)
+        return AgentSessionLinkStatusProjection(
+            status: linkStatus(for: session, pendingInteraction: pendingInteraction),
+            pendingInteractionKind: pendingInteraction,
+            lastActivityAt: session.lastActivityAt
+        )
+    }
+
+    static func laneBoard(
+        for session: AgentTabSession,
+        blockers: [AgentSessionLinkSendBlocker],
+        subagentCounts: (running: Int, finished: Int)?,
+        children: [DomainAgentSessionLaneBoard.Child] = []
+    ) -> DomainAgentSessionLaneBoard {
+        let runOutcome: DomainAgentSessionLaneBoard.RunOutcome = switch session.runState {
+        case .idle: .none
+        case .running: .running
+        case .waitingForUser, .waitingForQuestion, .waitingForApproval: .awaitingUser
+        case .completed: .completed
+        case .cancelled: .cancelled
+        case .failed: .failed
+        }
+        let revision = session.lastTerminalCommitRevision
+        let stampedReason = revision.flatMap { revision -> DomainAgentRunSnapshot.FailureReason? in
+            guard revision.terminalState == session.runState else { return nil }
+            return revision.failureReason
+        }
+        let failureReason = laneFailureReason(for: session.runState, stamped: stampedReason)
+        return DomainAgentSessionLaneBoard(
+            runOutcome: runOutcome,
+            failureReason: failureReason,
+            sendBlockers: blockers.map(\.rawValue),
+            subagentRunning: subagentCounts?.running ?? 0,
+            subagentFinished: subagentCounts?.finished ?? 0,
+            subagentCountsKnown: subagentCounts != nil, children: children
+        )
+    }
+
+    static func sendReadinessInputs(
+        session: AgentTabSession,
+        candidate: AgentSessionLinkEndpointCandidate,
+        status: DomainAgentSessionLinkStatus
+    ) -> AgentSessionLinkSendReadinessInputs {
+        AgentSessionLinkSendReadinessInputs(
+            status: status,
+            runStateIsActive: session.runState.isActive
+                || AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session),
+            hasLoadedPersistedState: session.hasLoadedPersistedState,
+            bindingTransitionInProgress: session.bindingTransitionInProgress,
+            terminalCommitInProgress: session.terminalCommitInProgress,
+            mcpFollowUpRunPending: session.mcpFollowUpRunPending,
+            isComposerSubmissionInFlight: session.isComposerSubmissionInFlight,
+            isPreparingInitialWorktree: session.isPreparingInitialWorktree,
+            isChangingExecutionLocation: session.isChangingExecutionLocation,
+            hasDirectFollowUps: session.hasPendingDirectSends,
+            hasPendingInstructions: !session.pendingInstructions.isEmpty,
+            hasPendingACPSteeringInstructions: !session.pendingACPSteeringInstructions.isEmpty,
+            hasPendingClaudeSteeringInstructions: !session.pendingClaudeSteeringInstructions.isEmpty,
+            hasPendingAutoWake: session.oversight.pendingAutoWake != nil,
+            hasPendingSelfCompact: session.selfCompactState.blocksOverseerDelivery,
+            stopInProgress: session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
+            backgroundCompactionSettling: session.isSettlingACPBackgroundCompaction,
+            isCandidateClosing: candidate.isClosing,
+            subscriptionAccountReadOnly: session.subscriptionAccountBinding.blocksProviderOperations,
+            providerSwitchUnconfirmed: AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session),
+            providerHandoverNeedsReview: AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session)
+        )
+    }
+
+    static func latestVisibleAssistantPreview(for session: AgentTabSession) -> String? {
+        latestVisibleAssistantPreview(items: session.items)
+    }
+
+    static func observationSnapshot(
+        for session: AgentTabSession,
+        candidate: AgentSessionLinkEndpointCandidate,
+        subagentCounts: (running: Int, finished: Int)?,
+        children: [DomainAgentSessionLaneBoard.Child] = []
+    ) -> DomainAgentSessionObservationSnapshot {
+        let projection = statusProjection(for: session)
+        let blockers = sendBlockers(sendReadinessInputs(
+            session: session,
+            candidate: candidate,
+            status: projection.status
+        ))
+        return DomainAgentSessionObservationSnapshot(
+            sessionID: candidate.sessionID,
+            displayName: candidate.displayName,
+            providerDisplayName: candidate.providerDisplayName,
+            status: projection.status,
+            board: laneBoard(
+                for: session,
+                blockers: blockers,
+                subagentCounts: subagentCounts, children: children
+            ),
+            idleForSend: blockers.isEmpty,
+            waitingOn: session.oversight.waitingOn,
+            pendingInteractionKind: projection.pendingInteractionKind,
+            pendingApprovalID: session.pendingApproval?.id,
+            latestVisibleAssistantPreview: latestVisibleAssistantPreview(for: session),
+            visibleRowCount: session.transcriptCanonicalVisibleRowCount,
+            lastActivityAt: session.lastActivityAt,
+            context: session.observationContextLoad
+        )
+    }
+
+    static func runFacts(
+        for session: AgentTabSession,
+        capturedStatus: DomainAgentSessionLinkStatus
+    ) -> AgentRunQuietFacts? {
+        guard session.permitsBoundOperationAndSave else { return nil }
+        // The published status, not a later mutable runState, chooses the cutoff.
+        let state: AgentSessionRunState = switch capturedStatus {
+        case .idle: .idle
+        case .running: .running
+        case .awaitingUser: .waitingForUser
+        }
+        guard let facts = session.quietRunFacts(capturedState: state) else { return nil }
+        let instructionWait = session.runState == .waitingForUser
+            && session.instructionContinuation != nil && session.instructionWaitID != nil
+        return AgentRunQuietFacts(
+            settledThrough: facts.settledThrough,
+            ordinaryThrough: facts.ordinaryThrough,
+            supplementalNeedsUser: session.pendingCodexHookReview != nil || instructionWait
+        )
     }
 }

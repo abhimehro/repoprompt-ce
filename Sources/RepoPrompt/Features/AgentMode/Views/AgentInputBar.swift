@@ -32,7 +32,7 @@ struct AgentComposerActions {
     /// Retained closures must refresh when an unbound draft changes destination without changing ID.
     var presentationIdentity: AnyHashable?
     var prepareReprompt: (AgentComposerSubmitTarget, String) -> Bool = { _, _ in false }
-    var queueMessage: (_ tabID: UUID, _ rawDraftSnapshot: String?) -> AgentModeViewModel.QueueComposerMessageResult = { _, _ in .notEligible }
+    var queueMessage: (AgentComposerSubmitTarget, String, Bool) -> AgentModeViewModel.QueueComposerMessageResult = { _, _, _ in .notEligible }
     var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) -> Bool = { _, _ in false }
     var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
     var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }
@@ -117,8 +117,8 @@ struct AgentProviderSwitchComposerGeometry: Equatable {
 struct AgentInputBar: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let agentModeVM: AgentModeViewModel?
-    @ObservedObject var composerUI: AgentComposerUIStore
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let composerUI: AgentComposerUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     let openContextDrawerFiles: () -> Void
     let oracleViewModel: OracleViewModel?
     let promptManager: PromptViewModel?

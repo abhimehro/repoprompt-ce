@@ -2862,7 +2862,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertNil(before)
         sessions.removeValue(forKey: other.tabID)
         writer.scope.replaceSessions(sessions)
-        let attachment = writer.scope.presentation.attach(f.session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }))
+        let attachment = writer.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter())
         writer.scope.presentation.detach(attachment)
         let prepared = await writer.scope.mcp.prepareClaudeProviderEpoch(command: command, fence: .init(session: f.session))
         XCTAssertTrue(prepared, "Runtime epoch preparation does not require a presentation sink")
@@ -3046,7 +3046,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             await until("ordinary input is registered") { session.claudeExpectedTurnIDs.count == 1 }
             let input = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
             let attempt = try XCTUnwrap(session.activeRunAttemptID)
-            XCTAssertEqual(AgentModeViewModel.observationContextLoad(for: session)?.usedTokens, behavior == "fresh-during-write" ? 20000 : nil, behavior)
+            XCTAssertEqual(session.observationContextLoad?.usedTokens, behavior == "fresh-during-write" ? 20000 : nil, behavior)
             if let replacement {
                 XCTAssertTrue(session.claudeController === replacement)
                 let next = await h.host.claudeCoordinator.test_installEventListener(for: session)
@@ -3056,7 +3056,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             switch behavior {
             case "fresh-low", "fresh-withdrawn":
                 reportOverflowFixtureLoad(20000, to: session)
-                XCTAssertEqual(AgentModeViewModel.observationContextLoad(for: session)?.usedTokens, 20000)
+                XCTAssertEqual(session.observationContextLoad?.usedTokens, 20000)
                 if behavior == "fresh-withdrawn" { session.invalidateClaudeWakeUsage() }
             case "compact-signal", "compact-boundary":
                 let estimator = ClaudeContextUsageEstimator(tokenEstimator: { _ in 0 }, contextUsageBuilder: { _, _ in nil })
@@ -3169,7 +3169,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await controller.test_setBeforeConfigurationSend { await sendGate.wait() }
         try await startOverflowFixtureRun(h, session: session, execution: service)
         await until("native send reaches the configured write boundary") { sendGate.isWaiting }
-        let priorLoad = AgentModeViewModel.observationContextLoad(for: session)
+        let priorLoad = session.observationContextLoad
         XCTAssertEqual(priorLoad?.usedTokens, 95000)
         XCTAssertEqual(priorLoad?.windowTokens, 100_000)
         XCTAssertEqual(priorLoad?.confidence, .exact)
@@ -3188,7 +3188,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         guard hold.recoveryOriginAttemptID == origin else { return }
         await until("real link scheduler reaches the originating drain") { checkedDrain }
         XCTAssertEqual(session.items.count(where: { $0.kind == .error }), 1)
-        XCTAssertNil(AgentModeViewModel.observationContextLoad(for: session)?.usedTokens)
+        XCTAssertNil(session.observationContextLoad?.usedTokens)
         XCTAssertEqual(writes.count, 1, "No maintenance before the original tools drain")
 
         toolsAreActive = false
@@ -3209,7 +3209,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(session.selfCompactState.latest?.outcome, .compacted)
         XCTAssertEqual(session.selfCompactState.latest?.noteDelivery, .notSent)
         XCTAssertNil(session.activeClaudeContextAutoWakeHold)
-        XCTAssertNil(AgentModeViewModel.observationContextLoad(for: session)?.usedTokens)
+        XCTAssertNil(session.observationContextLoad?.usedTokens)
         XCTAssertEqual(writes.count, 2, "No rejected text replay or continuation write")
 
         seedCompletedOverflowFixtureTurn(session)
@@ -3762,7 +3762,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(history.compactionFrontier?.frozenPrefixTurnCount, 9999)
         XCTAssertEqual(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history), 70)
         print("C2 compacted setup=\(setupStarted.duration(to: .now)) seededItems=20000 turns=\(history.turns.count) workingRows=\(AgentTranscriptIO.workingSourceItems(from: history).count) frozenPrefix=\(history.compactionFrontier?.frozenPrefixTurnCount ?? 0) workingUnits=\(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history))")
-        AgentTranscriptDebugInstrumentation.configure(.init(refreshAttemptHandler: { metrics in
+        AgentTranscriptDebugInstrumentation.configure(TestTranscriptDebugEventSink(refreshAttempt: { metrics in
             print("C2 refresh tab=\(metrics.tabID) state=\(metrics.runState) path=\(metrics.incrementalPath)")
         }))
         defer { AgentTranscriptDebugInstrumentation.reset() }

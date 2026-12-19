@@ -276,6 +276,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
+    weak var writerStore: AgentSessionRuntimeStore?
+
+    func invalidateWriterState() {
+        if let activeAgentSessionID {
+            writerStore?.invalidateWriterRunState(sessionID: activeAgentSessionID)
+        }
+    }
+
     package var onRunStateChanged: ((AgentTabSession) -> Void)?
     package var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
     /// Activation went set → cleared/replaced. Fired synchronously from `oversight.didSet`; never
@@ -297,6 +305,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 noteAcceptedTaskInput()
             }
             noteMonitorObservationInputsChanged()
+            invalidateWriterState()
             onRunStateChanged?(self)
         }
     }
@@ -361,9 +370,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         return true
     }
 
+    var directSends = AgentDirectSendQueue()
+
     /// Ephemeral cancellation generation and managed-stop gate; never persisted.
     package var stopState = AgentRunStopState() {
         didSet {
+            if oldValue.explicitStopGeneration != stopState.explicitStopGeneration {
+                withdrawDirectSends()
+            }
             if oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
@@ -714,10 +728,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             }
         }
         didSet {
+            oversightSnoozeDeadlineTask = oversight.snoozeDeadlineTask
+            oversightPeriodicDeadlineTask = oversight.periodicDeadlineTask
             if let retired = oldValue.overseerActivation, retired != oversight.overseerActivation {
                 onOverseerActivationRetired?(self, retired)
             }
             if oldValue.hasPendingAutoWake != oversight.hasPendingAutoWake
+                || oldValue.pendingAutoWakeOwnsTransportBoundary != oversight.pendingAutoWakeOwnsTransportBoundary
                 || oldValue.autoWakeSnoozes != oversight.autoWakeSnoozes
             {
                 noteMonitorObservationInputsChanged()
@@ -725,9 +742,15 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
+    // Nonisolated deinit can cancel these Sendable handles without reading the
+    // actor-bound observation state. Only oversight.didSet updates them.
+    private var oversightSnoozeDeadlineTask: Task<Void, Never>?
+    private var oversightPeriodicDeadlineTask: Task<Void, Never>?
+
     package func noteMonitorObservationInputsChanged() {
         invalidatePeriodicIdleSpanIfLocallyBlocked()
         monitorObservationSignal.send(())
+        scheduleDirectSendIfReady()
     }
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
@@ -1294,6 +1317,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         didSet {
             // Usage recorded under another provider must never be reported as this provider's load.
             if selectedAgent != oldValue {
+                withdrawDirectSends()
                 selectedClaudeEffortRaw = nil
                 // The cap came from the previous provider's process; the next process reports its own.
                 claudeAutoCompactWindowTokens = nil
@@ -1575,10 +1599,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     // repeated attempts against the same oversized reference must not spawn another process.
     package var codexOversizedResumeTarget: AgentCodexOversizedResumeTarget?
     package var codexToolPreferencesGeneration: Int = 0
-    package var codexControllerStorage: AnyObject? {
+    package var codexControllerHandle: (any AgentCodexControllerHandle)? {
         didSet {
             let oldIdentity = oldValue.map { ObjectIdentifier($0) }
-            let newIdentity = codexControllerStorage.map { ObjectIdentifier($0) }
+            let newIdentity = codexControllerHandle.map { ObjectIdentifier($0) }
             guard oldIdentity != newIdentity else { return }
             resetCodexHookGateBinding()
             codexControllerGeneration = UUID()
@@ -1658,6 +1682,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             self.memoriesEnabled = memoriesEnabled
             self.capabilities = capabilities
         }
+    }
+
+    /// Computer Use activation, arming, or negotiated enablement excludes overseer messages.
+    package var isExcludedFromOverseerMessages: Bool {
+        isCodexComputerUseArmed
+            || codexComputerUseArmingRequestID != nil
+            || codexControllerFeatureState?.computerUseEnabled == true
     }
 
     // In-memory authority for this chat, never written to AgentSession persistence. Runtime
@@ -1837,6 +1868,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var parentSessionID: UUID? {
         didSet {
             if parentSessionID != nil { oversight.overseerActivation = nil }
+            if parentSessionID != oldValue { invalidateWriterState() }
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange() }
         }
     }
@@ -1866,6 +1898,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var hasLoadedPersistedState: Bool = false {
         didSet {
             if oldValue != hasLoadedPersistedState {
+                invalidateWriterState()
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange()
             }
@@ -1928,8 +1961,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     deinit {
         applyEditsApprovalSubscriptionTask?.cancel()
-        oversight.snoozeDeadlineTask?.cancel()
-        oversight.periodicDeadlineTask?.cancel()
+        oversightSnoozeDeadlineTask?.cancel()
+        oversightPeriodicDeadlineTask?.cancel()
     }
 
     /// Cancels all ephemeral runtime tasks and clears transient state on this
@@ -1942,6 +1975,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// instruction, applyEditsReview, MCP control, run cancellation) remain
     /// on the VM and are called separately by each teardown path.
     package func cancelEphemeralRuntimeState() {
+        withdrawDirectSends()
         selfCompactNativeCompletion?.cancelRuntimeWork()
         selfCompactNativeCompletion = nil
         // Without its worker, an active request could never settle and would hold overseer delivery,

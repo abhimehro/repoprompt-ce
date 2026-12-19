@@ -387,9 +387,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             laneProvenance.contains { $0.key.sessionID == sessionID && $0.value == creatorSessionID }
         }
 
-        func agentSessionLinkBindingCount(sessionID: UUID) -> Int {
-            candidates.count(where: { $0.sessionID == sessionID })
-                + hiddenBindingsBySessionID[sessionID, default: 0]
+        func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+            candidates.count(where: { $0.sessionID == endpoint.sessionID })
+                + hiddenBindingsBySessionID[endpoint.sessionID, default: 0] == 1
         }
 
         func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
@@ -398,12 +398,12 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
         func agentSessionLinkReleaseLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity, claimID: UUID) {}
 
-        func agentSessionLinkHasActiveChildSessions(parentSessionID: UUID) -> Bool {
-            activeChildSessionIDsByParent[parentSessionID]?.isEmpty == false
+        func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+            activeChildSessionIDsByParent[endpoint.sessionID]?.isEmpty == false
         }
 
-        func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool {
-            persistedActiveChildSessionIDsByParent[parentSessionID]?.isEmpty == false
+        func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
+            persistedActiveChildSessionIDsByParent[endpoint.sessionID]?.isEmpty == false
         }
 
         var snapshotOverrides: [UUID: DomainAgentSessionObservationSnapshot] = [:]
@@ -546,17 +546,21 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             return true
         }
 
-        func agentSessionLinkAutoWakeTargetSessionIDs(
+        func agentSessionLinkAutoWakeSelection(
             for candidate: AgentSessionLinkEndpointCandidate
-        ) -> Set<UUID> {
-            autoWakeTargetsByEndpoint[candidate.domainEndpoint] ?? []
+        ) -> AgentSessionLinkAutoWakeSelection {
+            AgentSessionLinkAutoWakeSelection(
+                enabled: false,
+                targetSessionIDs: autoWakeTargetsByEndpoint[candidate.domainEndpoint] ?? []
+            )
         }
 
-        func agentSessionLinkSetAutoWakeTargetSessionIDs(
-            _ targetSessionIDs: Set<UUID>,
+        func agentSessionLinkSetWakePolicy(
+            _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
             for endpoint: DomainAgentSessionLinkEndpointIdentity
         ) -> Bool {
-            guard candidates.contains(where: { $0.domainEndpoint == endpoint }) else { return false }
+            guard case let .selectedTargets(targetSessionIDs) = change,
+                  candidates.contains(where: { $0.domainEndpoint == endpoint }) else { return false }
             autoWakeTargetsByEndpoint[endpoint] = targetSessionIDs
             return true
         }
@@ -9097,7 +9101,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             )
         }
         fixture.host.laneCreationHandler = { windowID, workspaceID, creatorID, name, selection in
-            try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+            try await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCreateLane(
                 destinationWindowID: windowID, workspaceID: workspaceID,
                 creatorSessionID: creatorID, sessionName: name, selection: selection
             )
@@ -10562,6 +10566,36 @@ extension AgentSessionLinkRuntimeBridgeTests {
             let passive = try XCTUnwrap(fixture.host.publishedPassiveNoticesByEndpoint[fixture.observer.domainEndpoint])
             XCTAssertTrue(passive.entries.isEmpty, "private availability is not new passive status debt")
         }
+    }
+
+    func testChildActivityRefreshesPollWithoutPublicChangeOrPassiveDebt() async throws {
+        let fixture = makeFixture()
+        let child = UUID()
+        func publish(activity: Date) {
+            fixture.host.snapshotOverrides[fixture.target.sessionID] = .init(
+                sessionID: fixture.target.sessionID, displayName: "Worker", providerDisplayName: nil, status: .idle,
+                board: .init(
+                    runOutcome: .completed, failureReason: nil, sendBlockers: [],
+                    subagentRunning: 0, subagentFinished: 1, subagentCountsKnown: true,
+                    children: [.init(sessionID: child, name: "Child", running: false, lastActivityAt: activity)]
+                ),
+                idleForSend: true, pendingInteractionKind: nil, latestVisibleAssistantPreview: nil,
+                visibleRowCount: 0, lastActivityAt: .distantPast
+            )
+        }
+        publish(activity: .distantPast)
+        guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
+        await fixture.bridge.test_settleProjections()
+        let initial = await pollState(fixture)
+        let activity = Date(timeIntervalSince1970: 500)
+        publish(activity: activity)
+        fixture.host.fireObservation(for: fixture.target.sessionID)
+        await fixture.bridge.test_settleTargetPublications()
+        let refreshed = await pollState(fixture)
+        XCTAssertEqual(refreshed?.snapshot.board.children.first?.lastActivityAt, activity)
+        XCTAssertEqual(refreshed?.changeSequence, initial?.changeSequence)
+        let passive = try XCTUnwrap(fixture.host.publishedPassiveNoticesByEndpoint[fixture.observer.domainEndpoint])
+        XCTAssertTrue(passive.entries.isEmpty)
     }
 
     func testFactsOnlyPublicationPairsWithoutPublicSequenceOrReadinessActivityAndDeduplicates() async throws {

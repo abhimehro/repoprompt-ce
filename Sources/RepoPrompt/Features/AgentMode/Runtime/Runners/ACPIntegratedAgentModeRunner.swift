@@ -111,6 +111,7 @@ final class ACPIntegratedAgentModeRunner {
             session: session, attachments: attachments,
             initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun
         )
+        if let attachmentReservationID { startOutcome?.onQueuedFileReservation?(attachmentReservationID) }
         session.activeReasoningItemID = nil
         session.reasoningItemIDsByGroupID.removeAll()
         session.codexReasoningSegmentsByKey.removeAll()
@@ -868,7 +869,7 @@ final class ACPIntegratedAgentModeRunner {
                 return false
             }
             if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
-                session.quietLedger.noteOccurrence(owner: owner)
+                session.quietLedger.noteOccurrence(owner: owner, reason: .repeatedInput)
             }
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }

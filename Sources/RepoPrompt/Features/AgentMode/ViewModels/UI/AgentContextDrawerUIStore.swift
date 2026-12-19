@@ -1,25 +1,31 @@
-import Combine
+import Observation
 import RepoPromptWorkspaceContext
 
 @MainActor
-final class AgentContextDrawerPresentationStore: ObservableObject {
-    @Published private(set) var isPresented = false
+@Observable
+final class AgentContextDrawerPresentationStore {
+    private(set) var isPresented = false
 
     func present() {
-        isPresented = true
+        if !isPresented {
+            isPresented = true
+        }
     }
 
     func close() {
-        isPresented = false
+        if isPresented {
+            isPresented = false
+        }
     }
 }
 
 @MainActor
-final class AgentContextDrawerDetailStore: ObservableObject {
-    @Published var activeTab: AgentContextDrawerUIStore.Tab = .files
-    @Published var filesSubtab: AgentContextDrawerUIStore.FilesSubtab = .files
-    @Published var fileFilterText = ""
-    @Published var selectionSort: AgentContextDrawerUIStore.SelectionSort = .tokensDescending
+@Observable
+final class AgentContextDrawerDetailStore {
+    var activeTab: AgentContextDrawerUIStore.Tab = .files
+    var filesSubtab: AgentContextDrawerUIStore.FilesSubtab = .files
+    var fileFilterText = ""
+    var selectionSort: AgentContextDrawerUIStore.SelectionSort = .tokensDescending
 }
 
 @MainActor

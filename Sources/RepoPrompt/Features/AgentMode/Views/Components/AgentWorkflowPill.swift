@@ -11,19 +11,16 @@ import SwiftUI
 /// Clicking opens a popover with workflow options (two-pane when custom workflows exist).
 struct AgentWorkflowPill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     @ObservedObject var workflowStore: AgentWorkflowStore = .shared
-    @ObservedObject var settingsStore: GlobalSettingsStore = .shared
+    var settingsStore: GlobalSettingsStore = .shared
     let windowID: Int
     let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
     @State private var showPopover = false
     @State private var showConfigureSheet = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var selection: AgentWorkflowDefinition? {
         statusPillsUI.snapshot.selectedWorkflow

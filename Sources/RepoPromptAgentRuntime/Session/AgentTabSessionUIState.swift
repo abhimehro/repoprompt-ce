@@ -5,7 +5,6 @@ import RepoPromptDomainRuntime
 /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state
 /// for an `AgentTabSession`. Explicitly separated from authoritative runtime, persistence, and
 /// oversight state.
-@MainActor
 package struct AgentTabSessionUIState {
     // MARK: - Viewport & Expansion
 
@@ -58,7 +57,7 @@ package struct AgentTabSessionUIState {
     package var runningStatusSource: AgentRunningStatusSource?
     package var nativeControlProgressID: UUID?
     package var claudeReasoningStatusBuffer: String = ""
-    package var claudeReasoningStatusPendingText: String?
+    package var claudeReasoningLastPreviewNanos: UInt64?
     package var claudeReasoningStatusFlushTask: Task<Void, Never>?
     package var codexReasoningSegmentsByKey: [String: AgentCodexReasoningSegmentState] = [:]
     package var activeReasoningItemID: UUID?
@@ -88,7 +87,6 @@ package struct AgentTabSessionUIState {
     }
 }
 
-@MainActor
 package extension AgentTabSession {
     var transcriptViewportState: AgentTranscriptViewportState {
         get { uiState.transcriptViewportState }
@@ -233,9 +231,9 @@ package extension AgentTabSession {
         _modify { yield &uiState.claudeReasoningStatusBuffer }
     }
 
-    var claudeReasoningStatusPendingText: String? {
-        get { uiState.claudeReasoningStatusPendingText }
-        set { uiState.claudeReasoningStatusPendingText = newValue }
+    var claudeReasoningLastPreviewNanos: UInt64? {
+        get { uiState.claudeReasoningLastPreviewNanos }
+        set { uiState.claudeReasoningLastPreviewNanos = newValue }
     }
 
     var claudeReasoningStatusFlushTask: Task<Void, Never>? {
@@ -373,7 +371,7 @@ package extension AgentTabSession {
     @discardableResult
     func clearClaudeReasoningStatus(clearDisplayedStatus: Bool = true) -> Bool {
         claudeReasoningStatusBuffer = ""
-        claudeReasoningStatusPendingText = nil
+        claudeReasoningLastPreviewNanos = nil
         claudeReasoningStatusFlushTask?.cancel()
         claudeReasoningStatusFlushTask = nil
         guard clearDisplayedStatus, runningStatusSource == .reasoning else { return false }

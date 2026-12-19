@@ -109,7 +109,7 @@ extension AgentModeViewModel {
         guard let session = sessions[tabID], session.activeAgentSessionID == expectedSessionID,
               stopFence.permitsQueuedDelivery(to: session),
               let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID) else { return .retry }
-        var readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        var readiness = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         if session.runState == .waitingForUser, session.instructionContinuation != nil {
@@ -143,7 +143,7 @@ extension AgentModeViewModel {
                     && self.composerSubmitRuntime.isCurrent(claim)
                     && !deletion.isPermanentlyDeleted(sessionID: expectedSessionID)
                     && !deletion.isDeletionInProgress(sessionID: expectedSessionID)
-                    && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                    && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                         session: session, endpointMatchesGrant: true, isClosing: false, ignoresComposerSubmissionInFlight: true,
                         ignoresProviderSwitchStalenessAfterAcceptance: true
                     )) == nil
@@ -201,7 +201,7 @@ extension AgentModeViewModel {
         route: AgentSessionLinkManagedSteerRoute,
         workflow: AgentWorkflowDefinition? = nil,
         originatingCommand: AgentSessionRuntimeStore.Command? = nil,
-        routeIsCurrent: (@MainActor () -> Bool)? = nil
+        routeIsCurrent: AgentDispatchCondition? = nil
     ) -> Bool {
         linkExecutionRuntime.submitNoncomposerSteer(
             tabID: tabID, session: session, displayText: displayText,
@@ -364,7 +364,7 @@ extension AgentModeViewModel {
         // everything else keeps the busy refusal until physical acceptance clears the marker.
         let switchInFlightOnActiveRun = session.pendingHandoff.providerSwitchDelivery == .sending
             && session.runState == .waitingForUser && session.instructionContinuation != nil
-            && AgentSessionLinkExecutionRuntime.providerSwitchHasOwnedCarryingAttempt(session)
+            && AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session)
             && session.pendingHandoff.providerSwitchDispatch?.dispatchID != nil
         let requiresAttachmentAdmission = isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
             && !taggedFilesToSend.isEmpty && preparedTaggedInput == nil
@@ -512,6 +512,11 @@ extension AgentModeViewModel {
             return .submitted // Existing sync ingress means scheduled; claimed/MCP callers await it.
         }
         if AgentSessionAttachmentRuntime.refusesFiles(attachmentsToSend, for: session, links: canonicalHost?.scope.linkExecution ?? linkExecutionRuntime) {
+            return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
+        }
+        if !canonicalLocalDispatch, !taggedFilesToSend.isEmpty,
+           (canonicalHost?.scope.linkExecution ?? linkExecutionRuntime).inputRouting(for: session, hasImages: !attachmentsToSend.isEmpty).composer == .followUp
+        {
             return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
         }
         // Original attachments remain on the row and in every recovery snapshot. Only the
@@ -826,6 +831,10 @@ extension AgentModeViewModel {
                 }
                 defer {
                     session.codexDispatchSerialGate.finish(dispatchTicket)
+                }
+                if let codexAttemptID, !session.codexSteerAckTracker.canDispatch(attemptID: codexAttemptID) {
+                    removeOptimisticCodexRow(reason: "dispatch authorization expired while queued")
+                    return
                 }
                 // A managed steer additionally re-proves its exact endpoint and the exact active run
                 // at dispatch: this task runs after the serial gate, an in-place rebind in between
@@ -1207,49 +1216,47 @@ extension AgentModeViewModel {
     }
 
     func submitNativeSlashCommandAfterHydration(
-        tabID: UUID,
+        session: TabSession,
+        bindingToken: AgentSessionRestorationBindingToken?,
+        codexAttemptID: UUID?,
         invocation: ResolvedNativeSlashCommand,
         selectedWorkflowForGoal: AgentWorkflowDefinition?,
         progressRestoreState: NativeControlProgressRestoreState?
     ) async -> CodexAgentModeCoordinator.NativeSlashCommandExecutionResult? {
-        guard let session = sessions[tabID] else { return nil }
-        let bindingToken = session.currentRestorationBindingToken
+        let tabID = session.tabID
+        defer { finishNativeSlashControlProgress(progressRestoreState, session: sessions[tabID]) }
+        if let codexAttemptID {
+            guard await session.codexSteerAckTracker.awaitDispatchAuthorization(attemptID: codexAttemptID) else { return nil }
+        }
+        guard sessions[tabID] === session, session.currentRestorationBindingToken == bindingToken else { return nil }
         let semanticRunState = progressRestoreState?.previousRunState ?? session.runState
         if !semanticRunState.isActive || (session.activeAgentSessionID != nil && !session.hasLoadedPersistedState) {
             await prepareSessionForRunStart(tabID: tabID, session: session)
         }
-        guard let hydratedSession = sessions[tabID], hydratedSession === session,
-              hydratedSession.currentRestorationBindingToken == bindingToken
-        else {
-            finishNativeSlashControlProgress(progressRestoreState, session: sessions[tabID])
-            return nil
-        }
-        if let message = hydratedSession.operationAdmissionFailureMessage {
-            finishNativeSlashControlProgress(progressRestoreState, session: hydratedSession)
-            return .failed(message)
-        }
+        guard sessions[tabID] === session, session.currentRestorationBindingToken == bindingToken else { return nil }
+        if let codexAttemptID, !session.codexSteerAckTracker.canDispatch(attemptID: codexAttemptID) { return nil }
+        if let message = session.operationAdmissionFailureMessage { return .failed(message) }
         if invocation.command == .compact { _ = runService }
         let result = await codexCoordinator.executeNativeSlashCommand(
             invocation.command,
             argumentsText: invocation.argumentsText,
-            session: hydratedSession,
+            session: session,
             selectedWorkflowForGoal: selectedWorkflowForGoal,
             semanticRunStateForControlCommand: progressRestoreState?.previousRunState
         )
-        guard sessions[tabID] === hydratedSession,
-              hydratedSession.currentRestorationBindingToken == bindingToken,
-              hydratedSession.operationAdmissionFailureMessage == nil else { return nil }
+        guard sessions[tabID] === session,
+              session.currentRestorationBindingToken == bindingToken,
+              session.operationAdmissionFailureMessage == nil else { return nil }
         switch result {
         case let .succeeded(message):
-            let item = AgentChatItem.system(message, sequenceIndex: hydratedSession.nextSequenceIndex)
-            hydratedSession.appendItem(item)
+            let item = AgentChatItem.system(message, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(item)
         case let .failed(message):
-            let item = AgentChatItem.error(message, sequenceIndex: hydratedSession.nextSequenceIndex)
-            hydratedSession.appendItem(item)
+            let item = AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(item)
         }
-        updateBindingsFromSession(hydratedSession)
+        updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
-        finishNativeSlashControlProgress(progressRestoreState, session: hydratedSession)
         return result
     }
 
@@ -1258,13 +1265,9 @@ extension AgentModeViewModel {
         session: TabSession,
         destination: AgentProviderKind? = nil
     ) -> ResolvedNativeSlashCommand? {
-        guard (destination ?? session.selectedAgent) == .codexExec,
-              let token = AgentSessionProviderInputRuntime.extractSlashSkillTokens(from: text).first,
-              !token.name.lowercased().hasPrefix("skill:"),
-              let command = CodexAgentModeCoordinator.NativeSlashCommand(rawValue: token.name.lowercased())
-        else {
-            return nil
-        }
+        guard let (command, token) = AgentSessionProviderInputRuntime.nativeCodexCommand(
+            in: text, provider: destination ?? session.selectedAgent
+        ) else { return nil }
         let argumentsText = (text as NSString)
             .substring(with: token.argumentsRange)
             .trimmingCharacters(in: .whitespacesAndNewlines)

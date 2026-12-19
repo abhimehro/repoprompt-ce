@@ -55,16 +55,6 @@ struct OracleBackgroundCancelTarget: Equatable {
     }
 }
 
-struct AgentRunCancelTarget: Equatable {
-    let tabID: UUID
-    let expectedRunID: UUID?
-    let expectedActiveAgentSessionID: UUID?
-    let expectedRunAttemptID: UUID?
-    let expectedPendingUserInputReceipt: CodexServerRequestReceipt?
-    var expectedPendingComposerAttemptID: UUID?
-    var expectedPendingComposerSession: ObjectIdentifier?
-}
-
 /// A locally admitted message waiting for routing/session preparation, not yet provider-dispatched.
 /// Kept out of chatItems so it cannot change fresh-task routing eligibility or be persisted as sent.
 struct AgentComposerPendingSubmission: Equatable, Identifiable {
@@ -231,6 +221,7 @@ struct AgentImageAttachmentNoticeProps: Equatable {
 struct AgentQueuedComposerMessageProps: Equatable, Identifiable {
     let id: UUID
     let displayText: String
+    let attachmentCount: Int
     let taggedFileCount: Int
     let workflowName: String?
     let isReserved: Bool

@@ -53,12 +53,17 @@ runtime. Switching another chat, unstashing or closing the source window does no
 run or discard a live-consent link. A closing window transfers the exact witness to the already-bound
 private owner. Its live API-settings subscriptions are process-leased until the final managed owner
 settles; window close cannot tear down that shared source prematurely. An idle user visit settles
-its payload before handing off to the visible binding. When the sidebar or Overseer opens a lane
-whose run belongs to another runtime, the window displays a read-only transcript from that exact
-writer. The Overseer can open a running historical session even when its carrier displays a
-different chat. The reader observes streaming and settled transcript values without attaching a
-command presenter, switching carriers, or requesting retirement. Routes that require the
-interactive binding can still defer a handoff until the current runtime settles.
+its payload before handing off to the visible binding. When the sidebar or Overseer opens an active
+carrier in the current workspace, a live child or a saved session on an independent host opens
+in the Agent pane. The pane reads transcript values and routes text, Stop and pending questions
+through the exact writer. It never attaches another command presenter. Delegation approvals
+remain with the requesting window. Historical, stashed and cross-workspace reads can show a
+read-only transcript with the provider, model and effort.
+
+After a retained run settles and releases control, a visible reader can retire the old host
+through the existing visit transaction. It resolves the selection again after release. A peer
+that acquired the session remains its only writer. Window-local text follows the exact workspace,
+tab and session through that change. Local restoration merges it with the hydrated composer.
 
 Two windows may open the same workspace. A saved tab is evidence of a session binding.
 Only the current writer for that binding can own provider dispatch, persistence, approvals and
@@ -189,12 +194,17 @@ context-exhaustion hold: future eligible wakes still use their ordinary policy.
 The lane board is derived data in the existing passive observation pipeline, not a fifth owner. The target view model combines its own run outcome, stamped failure reason, send-readiness blockers, and a current child-session census into the observation snapshot; the runtime bridge publishes that snapshot through link authority, and `poll`/`wait` render it. A board change can advance the existing `wait(until: "change")` cursor, but it creates no new status or attention edge for the passive reducer, changes no Auto-wake admission rule, and persists no board state.
 
 Existing managed-link status and attention rows also carry cached `context_used_percent`,
-`context_count_confidence`, `run_outcome`, `has_pending_interaction`, and
-`direct_running_helpers`. Missing context figures/confidence and unavailable child censuses are
+`context_count_confidence`, `run_outcome`, `has_pending_interaction`,
+`direct_helpers` (total direct children) and `direct_running_helpers` (in flight). Missing context figures/confidence and unavailable child censuses are
 rendered as `unknown`, not zero; a known empty census renders zero direct running helpers. A
 workspace-mismatched or unbuilt census is unavailable. These are the accepted observation's cached
 facts, not fresh telemetry, interaction details, a context-change wake, or a compaction/liveness
-notification guarantee. Poll JSON remains unchanged. A census-availability-only publication refreshes
+notification guarantee. For nonempty censuses, the board reports running, finished and total counts.
+Managed polls include up to 50 direct children, idle first by ascending last activity, then running,
+with a count of omitted rows when truncated. Counts and rows exclude idle stashed children before
+truncation. A composed session or a running writer stays visible. Until committed tab membership is
+available, the census is unknown. Independent hosts share a workspace census across presenter changes. Child names, IDs and activity timestamps are cached detail and never advance
+the change cursor. A census-availability-only publication refreshes
 private cached state and its source high-water mark, but does not advance public change sequences,
 notify change waiters, or signal send readiness. Full internal value equality still distinguishes it.
 
