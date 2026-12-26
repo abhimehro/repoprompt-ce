@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
@@ -18,7 +19,7 @@ enum ClaudeCLIAppPromptPolicy {
     }
 
     static func decorate(_ prompt: String, _ instructions: String) -> String {
-        ClaudeCodePromptDelivery.decoratedUserMessage(prompt, instructions: instructions)
+        ClaudeCompatibleProviderRuntimeBridge.decoratedUserMessage(prompt, instructions: instructions)
     }
 }
 
@@ -109,7 +110,7 @@ extension ClaudeCodeProvider {
         )
         config.enableDebugLogging = enableDebugLogging
         config.logCollector = logCollector
-        config.ensureAdditionalPaths(CLIPathHints.claudeCode)
+        config.ensureAdditionalPaths(CLILaunchProfiles.claudeCodeProviderSpecificPaths)
         self.init(
             composedRunner: runner ?? CLIProcessRunner(config: config),
             configService: configService,

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
@@ -8,6 +9,7 @@ import RepoPromptProcess
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -105,6 +107,236 @@ private actor RouteHistoryScanner: HistorySessionScanning {
 /// `unsubscribeFromStateUpdates` finishes only that subscriber's stream, and a
 /// view model can be deallocated once observation stops.
 final class MCPStateSubscriptionTests: XCTestCase {
+    @MainActor
+    func testCanonicalReceiptsKeepTheirOwnContextsOnSharedPhysicalRoute() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let route = MCPHostRouteResources(identity: .legacyWindow(42), coordinator: nil, runtime: runtime)
+        addTeardownBlock { await route.close() }
+
+        let runID = UUID()
+        let manager = ServerNetworkManager.shared
+        func registration(workspaceID: UUID) async throws -> MCPRunRoutingCleanupReceipt {
+            let snapshot = MCPTabContextSnapshot(
+                tabID: UUID(), windowID: route.identity.routeID, workspaceID: workspaceID,
+                promptText: "", selection: .init(), selectedMetaPromptIDs: [], tabName: "Epoch",
+                runID: runID, explicitlyBound: true
+            )
+            let issued = await manager.installClientConnectionPolicy(
+                for: "epoch-\(workspaceID)", windowID: route.identity.routeID, restrictedTools: [],
+                tabID: snapshot.tabID, runID: runID, purpose: .agentModeRun, routingOwner: route,
+                originatingContextSource: { _, _ in
+                    { .init(snapshot: snapshot, isCurrent: { true }, validateCarrier: { true }) }
+                }
+            )
+            let receipt = try XCTUnwrap(issued)
+            addTeardownBlock { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+            return receipt
+        }
+
+        let workspaceA = UUID()
+        let workspaceB = UUID()
+        let predecessor = try await registration(workspaceID: workspaceA)
+        let connectionA = UUID()
+        let admittedA = await route.installPendingPolicy(predecessor, connectionID: connectionA, clientName: nil, tabID: nil)
+        let successor = try await registration(workspaceID: workspaceB)
+        XCTAssertNotEqual(predecessor.policyID, successor.policyID)
+        let connectionB = UUID()
+        let admittedB = await route.installPendingPolicy(successor, connectionID: connectionB, clientName: nil, tabID: nil)
+        XCTAssertEqual(admittedA?.workspaceID, workspaceA)
+        XCTAssertEqual(admittedB?.workspaceID, workspaceB)
+
+        let predecessorToken = try XCTUnwrap(admittedA?.token)
+        let staleRollback = route.rollbackPendingPolicy(predecessor, token: predecessorToken, clientName: nil)
+        guard case .supersededByOtherConnection? = staleRollback else {
+            return XCTFail("Stale predecessor must not roll back the successor")
+        }
+        await manager.cleanupRunRoutingState(ownedBy: predecessor)
+        await manager.cleanupRunRoutingState(ownedBy: predecessor)
+        let survivingPolicies = await manager.debugPendingPolicySnapshot(for: "epoch-\(workspaceB)")
+        XCTAssertEqual(survivingPolicies.map(\.runID), [runID])
+        XCTAssertNil(route.runRouteBindings.tabContextByConnectionID[connectionA])
+        XCTAssertEqual(route.runRouteBindings.tabContextByConnectionID[connectionB]?.workspaceID, workspaceB)
+        XCTAssertEqual(route.runRouteBindings.connectionIDByRunID[runID], connectionB)
+        XCTAssertFalse(route.isClosing)
+
+        let successorToken = try XCTUnwrap(admittedB?.token)
+        let rollback = route.rollbackPendingPolicy(successor, token: successorToken, clientName: nil)
+        if case .restored? = rollback {} else {
+            XCTFail("The originating canonical adapter must roll back the installation")
+        }
+        XCTAssertNil(route.runRouteBindings.tabContextByConnectionID[connectionB])
+        await route.consumeCleanup(successor)
+    }
+
+    @MainActor
+    func testOriginatingContextRefusalDoesNotConsultRouteDefault() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil, runtime: runtime)
+        addTeardownBlock { await route.close() }
+        route.installProviderContextSource { _, _ in
+            XCTFail("An explicit originating source must never fall back to the route default")
+            return nil
+        }
+        let admission = route.admitProviderContext(runID: UUID(), tabID: nil, originatingContextSource: { _, _ in nil })
+        guard case .refused = admission else { return XCTFail("An unavailable originating context must fail closed") }
+    }
+
+    @MainActor
+    func testHostDrainReleasesOnlyItsExecutionLease() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let owner = MCPHostRouteResources.LeaseOwner(
+            identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+        )
+        let predecessor = try XCTUnwrap(owner.acquire(.execution))
+        let successor = try XCTUnwrap(owner.acquire(.execution))
+        func makeHost(_ lease: MCPHostRouteResources.LeaseOwner.Lease) -> AgentSessionRuntimeHost {
+            AgentSessionRuntimeHost(
+                route: owner.route, executionRouteLease: lease,
+                workspacePath: { _ in nil }, runtimeWorkspacePaths: { _ in throw AgentHostWorkspaceResources.Failure.authorityUnavailable },
+                connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
+                modelRouterSettingsStore: .shared, catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
+                perfRecorder: AppAgentModePerfRecorder()
+            )
+        }
+        let hostA = makeHost(predecessor)
+        let hostB = makeHost(successor)
+        XCTAssertNil(predecessor.transferToExecutionHost(on: owner.route))
+        await owner.requestTerminalDisposal()
+        await predecessor.release()
+        await successor.release()
+        XCTAssertFalse(owner.route.isClosing, "The acquiring callers no longer have release authority")
+
+        for (host, closesRoute) in [(hostA, false), (hostB, true)] {
+            let drain = host.beginRetirement(adapters: .init(
+                managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
+                captureProvider: { _ in throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+            ))
+            drain.attemptRecovery()
+            let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+            XCTAssertEqual(outcome, .released)
+            XCTAssertEqual(owner.route.isClosing, closesRoute)
+        }
+    }
+
+    @MainActor
+    func testPhysicalRouteDisposalWaitsForSuccessorEpochExecutionLease() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let owner = MCPHostRouteResources.LeaseOwner(
+            identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+        )
+        let route = owner.route
+        let presentation = try XCTUnwrap(owner.acquire(.presentation))
+        let predecessor = try XCTUnwrap(owner.acquire(.execution))
+        let registered = await route.ensureRegistered(workspaceID: nil, contextID: nil, revision: 0)
+        let descriptor = try XCTUnwrap(registered)
+        let successor = try XCTUnwrap(owner.acquire(.execution))
+
+        await predecessor.release()
+        XCTAssertFalse(route.isClosing)
+        await owner.requestTerminalDisposal()
+        XCTAssertNil(owner.acquire(.presentation))
+        XCTAssertNil(owner.acquire(.execution))
+        await presentation.release()
+        await predecessor.release()
+        XCTAssertFalse(route.isClosing)
+        let retained = await runtime.routingCoordinator.snapshot()
+        XCTAssertTrue(retained.windows.contains { $0.windowID == descriptor.windowID && $0.generation == descriptor.generation })
+
+        await successor.release()
+        XCTAssertTrue(route.isClosing)
+        XCTAssertNil(route.descriptor)
+        await owner.requestTerminalDisposal()
+        let closed = await runtime.routingCoordinator.snapshot()
+        XCTAssertFalse(closed.windows.contains { $0.windowID == descriptor.windowID })
+    }
+
+    @MainActor
+    func testModelEndpointRefusesWriterReacquisitionOnTheSameBinding() async throws {
+        let server = makeServerViewModel(service: makeService())
+        let manager = try XCTUnwrap(server.workspaceManager)
+        await manager.awaitInitialized()
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let sessionID = UUID()
+        var tab = ComposeTabState()
+        tab.activeAgentSessionID = sessionID
+        let workspace = WorkspaceModel(
+            name: "Model route selection", repoPaths: [], ephemeralFlag: true, composeTabs: [tab]
+        )
+        manager.workspaces = [workspace]
+        let workspaceID = workspace.id
+        let tabID = tab.id
+        let runID = UUID()
+        let connectionID = UUID()
+        let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+        let routeID = route.identity.routeID
+        let session = AgentTabSession(tabID: tabID)
+        session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        scope.replaceSessions([tabID: session])
+        let original = try scope.admit(session: session)
+        let endpoint = DomainAgentSessionLinkEndpointIdentity(
+            windowID: routeID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID,
+            persistentBindingGeneration: original.writer.binding.generation,
+            bindingTransitionGeneration: session.bindingTransitionGeneration
+        )
+        route.installModelEndpointResolver { [weak scope] requestedTabID in
+            guard requestedTabID == tabID, let scope, let session = scope.sessions[tabID],
+                  let command = try? scope.admit(session: session) else { return nil }
+            return .init(endpoint: endpoint, writer: command.identity)
+        }
+
+        let receipt = MCPRunRoutingCleanupReceipt(
+            managerIdentity: ObjectIdentifier(store), policyID: UUID(), runID: runID, routeID: routeID,
+            routingAuthorityGeneration: 1, routingWaitGeneration: nil, routeOwner: route
+        )
+        _ = try XCTUnwrap(route.runRouteBindings.beginPendingPolicy(
+            connectionID: connectionID, runID: runID, windowID: routeID, cleanupReceipt: receipt
+        ))
+        var context = MCPTabContextSnapshot(
+            tabID: tabID, windowID: routeID, workspaceID: workspaceID, promptText: "",
+            selection: .init(), selectedMetaPromptIDs: [], tabName: "Original",
+            runID: runID, activeAgentSessionID: sessionID, explicitlyBound: false
+        )
+        context.routeOwnerIdentity = ObjectIdentifier(route)
+        route.runRouteBindings.tabContextByConnectionID[connectionID] = context
+        route.publishBinding(connectionID: connectionID, context: context, cleanupReceipt: receipt)
+        XCTAssertEqual(route.modelObserverEndpoint(
+            registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+        ), endpoint)
+        XCTAssertNil(route.modelObserverEndpoint(
+            registration: receipt, connectionID: connectionID, workspaceID: UUID(), tabID: tabID
+        ))
+
+        // A request snapshot can predate writer capture. Read the binding's current proof on writeback.
+        var mutation = context
+        mutation.selection = StoredSelection(selectedPaths: ["/workspace/Selection.swift"])
+        let verification = await server.persistResolvedTabContextSnapshot(
+            route: route,
+            .init(snapshot: mutation, source: .runInstall),
+            metadata: .init(connectionID: connectionID, clientName: nil, windowID: routeID),
+            mutated: true
+        )
+        XCTAssertEqual(verification?.canonicalSelection, mutation.selection)
+        let refreshed = try XCTUnwrap(route.runRouteBindings.tabContextByConnectionID[connectionID])
+        XCTAssertEqual(refreshed.selection, mutation.selection)
+        XCTAssertEqual(refreshed.routeOwnerIdentity, ObjectIdentifier(route))
+        XCTAssertEqual(route.modelObserverEndpoint(
+            registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+        ), endpoint)
+
+        scope.replaceSessions([:])
+        scope.replaceSessions([tabID: session])
+        let reacquired = try scope.admit(session: session)
+        XCTAssertNotEqual(reacquired.identity, original.identity)
+        XCTAssertEqual(session.bindingTransitionGeneration, endpoint.bindingTransitionGeneration)
+        route.publishBinding(connectionID: connectionID, context: context, cleanupReceipt: receipt)
+        XCTAssertNil(route.modelObserverEndpoint(
+            registration: receipt, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+        ))
+    }
+
     private func makeService() -> MCPService {
         MCPService(
             hostBootstrapOperation: {},
@@ -355,12 +587,11 @@ final class MCPStateSubscriptionTests: XCTestCase {
             worktreeID: identity.worktreeID, worktreeRootPath: physical.path,
             commonGitDir: identity.repository.commonGitDir, isMainWorktree: identity.isMain, source: "test"
         )] } ?? []
-        let source = AgentWorkspaceLookupContextSource(activeAgentSessionID: tab.activeAgentSessionID, worktreeBindings: bindings)
         let suiteName = "RouteTree.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
         let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json")))
-        var resources = MCPFileTreeReadResources(context: context, workspace: lease, settings: settings, lookupSource: { source })
+        var resources = MCPFileReadResources(workspace: lease, settings: settings)
         if let gate { resources.beforeReplyValidationForTesting = { await gate.enter() } }
         var server: MCPServerViewModel? = makeServerViewModel(service: makeService(), validation: validation)
         let released = { @MainActor [weak server, weak prompt = server?.promptVM, weak manager = server?.workspaceManager] in
@@ -369,7 +600,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
         let lifetimeStatus = { @MainActor [weak server, weak prompt = server?.promptVM, weak manager = server?.workspaceManager] in
             "released server=\(server == nil), prompt=\(prompt == nil), workspace=\(manager == nil)"
         }
-        let catalog = try XCTUnwrap(server).makeToolCatalog(route: route, fileTree: resources)
+        let catalog = try XCTUnwrap(server).makeToolCatalog(route: route, fileReads: resources)
         let physicalNames = try Set(XCTUnwrap(server).makeToolCatalog(route: server!.routeResources).materializeTools().map(\.name))
         _ = await route.ensureRegistered(workspaceID: workspace.id, contextID: tab.id, revision: 0)
         let connectionID = UUID()
@@ -382,7 +613,6 @@ final class MCPStateSubscriptionTests: XCTestCase {
         server?.promptVM.cancelInitialModelRefreshForWindowClose()
         server?.promptVM.gitViewModel.prepareForWindowClose()
         server?.workspaceManager?.prepareForWindowClose()
-        await server?.workspaceManager?.awaitInitialWorkspaceActivationCompletion()
         await server?.workspaceManager?.awaitPostSwitchGitDataLoadShutdown()
         await server?.promptVM.awaitInitialModelRefreshCompletion()
         await server?.workspaceManager?.awaitRootReconciliationShutdown()
@@ -428,14 +658,14 @@ final class MCPStateSubscriptionTests: XCTestCase {
                     _ = try await invokeTree(fixture, args: ["mode": .string("invalid")])
                     XCTFail("Preserve invalid-mode diagnostics")
                 } catch let error as MCPError { XCTAssertEqual(error, .invalidParams("invalid mode: invalid")) }
-                for name in ["read_file", "file_search", "get_code_structure", "file_actions", "apply_edits", "prompt"] {
+                for name in ["read_file", "file_search", "file_actions", "apply_edits", "prompt"] {
                     let resolved = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: fixture.route.identity.routeID))
                     let tool = try XCTUnwrap(resolved)
                     let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: .init(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID))
                     do {
                         _ = try await MCPInvocationContextBridge.withInvocation(request) { try await tool.binding([:]) }
-                        XCTFail("Unmigrated \(name) must retain its physical-owner check")
-                    } catch let error as MCPError { XCTAssertEqual(error, .internalError("Window deallocated while executing \(name)"))
+                        XCTFail("Unmigrated \(name) must not enter physical-window execution")
+                    } catch let error as MCPError { XCTAssertEqual(error, .invalidRequest("Tool \(name) is not supported by the independent Agent session route"))
                     } catch DomainMutationPolicyError.principalMissing {
                         XCTAssertTrue(["file_actions", "apply_edits"].contains(name), "Protected mutation admission remains in front of physical dispatch")
                     }
@@ -443,6 +673,117 @@ final class MCPStateSubscriptionTests: XCTestCase {
                 XCTAssertEqual(fixture.route.toolExecutionRuntime.activeExecutionCount, 0)
             }
             XCTAssertEqual(WindowState.windowCounter, count)
+        }
+    }
+
+    @MainActor
+    func testRegisteredCodeStructureReadsExactCanonicalSelectionAndBoundWorktreeWithoutVMs() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let fixture = try await registeredTreeAfterServerRelease(runtime: runtime, worktree: true)
+            let name = MCPWindowToolName.getCodeStructure
+            let registered = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: fixture.route.identity.routeID))
+            let tool = try XCTUnwrap(registered)
+            let metadata = MCPRequestMetadata(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID)
+            func invoke(paths: [String]? = nil) async throws -> Value {
+                var arguments: [String: Value] = ["signatures": .bool(false)]
+                if let paths { arguments["paths"] = .array(paths.map(Value.string)) }
+                let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+                let input = arguments
+                return try await MCPInvocationContextBridge.withInvocation(request) { try await tool.binding(input) }
+            }
+            func seedPaths(_ value: Value) -> [String] {
+                (value.objectValue?["roots"]?.arrayValue ?? []).flatMap { root in
+                    (root.objectValue?["seeds"]?.arrayValue ?? []).compactMap { $0.objectValue?["path"]?.stringValue }
+                }
+            }
+
+            let selected = try await invoke()
+            XCTAssertEqual(seedPaths(selected), ["\(fixture.root.name)/Sources/Selected.swift"], String(describing: selected))
+            let explicit = try await invoke(paths: [fixture.root.fullPath + "/BoundOnly.swift"])
+            XCTAssertEqual(seedPaths(explicit), ["\(fixture.root.name)/BoundOnly.swift"], String(describing: explicit))
+            let missing = try await invoke(paths: [fixture.root.fullPath + "/BaseOnly.swift"])
+            XCTAssertTrue(seedPaths(missing).isEmpty)
+            XCTAssertEqual(missing.objectValue?["issues"]?.arrayValue?.first?.objectValue?["code"]?.stringValue, "path_not_found")
+            XCTAssertEqual(fixture.route.toolExecutionRuntime.activeExecutionCount, 0)
+        }
+    }
+
+    @MainActor
+    func testRegisteredFileReadsKeepTwoConnectionsScopedToTheirOwnTabs() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let fixture = try await registeredTreeAfterServerRelease(runtime: runtime)
+            var workspace = fixture.workspace
+            var secondTab = ComposeTabState()
+            secondTab.selection = StoredSelection(selectedPaths: [fixture.root.fullPath + "/BaseOnly.swift"])
+            workspace.composeTabs.append(secondTab)
+            let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: fixture.documentURL)
+            _ = await runtime.workspaceStore.registerReadDocument(document)
+
+            let route = fixture.route
+            let secondConnectionID = UUID()
+            var second = MCPTabContextSnapshot(
+                tabID: secondTab.id, windowID: route.identity.routeID, workspaceID: workspace.id,
+                promptText: "", selection: .init(), selectedMetaPromptIDs: [], tabName: "Second", runID: nil, explicitlyBound: true
+            )
+            second.routeOwnerIdentity = ObjectIdentifier(route)
+            route.runRouteBindings.tabContextByConnectionID[secondConnectionID] = second
+            route.publishBinding(connectionID: secondConnectionID, context: second)
+            await route.settleRoutingPublications()
+            XCTAssertEqual(route.descriptor?.activeContextID, secondTab.id)
+
+            let codeStructure = await runtime.toolRegistry.resolve(toolName: MCPWindowToolName.getCodeStructure, scope: .window(id: route.identity.routeID))
+            let codeBinding = try XCTUnwrap(codeStructure).binding
+            let pairs = [(fixture.connectionID, "Selected.swift", "BaseOnly.swift"), (secondConnectionID, "BaseOnly.swift", "Selected.swift")]
+            for (id, expected, unexpected) in pairs {
+                let metadata = MCPRequestMetadata(connectionID: id, clientName: nil, windowID: route.identity.routeID)
+                let treeRequest = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.getFileTree, metadata: metadata)
+                let reply = try await MCPInvocationContextBridge.withInvocation(treeRequest) { try await fixture.tree.binding(["mode": .string("selected")]) }
+                let tree = try XCTUnwrap(reply.objectValue?["tree"]?.stringValue)
+                XCTAssertTrue(tree.contains(expected), tree)
+                XCTAssertFalse(tree.contains(unexpected), tree)
+
+                let codeRequest = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.getCodeStructure, metadata: metadata)
+                let code = try await MCPInvocationContextBridge.withInvocation(codeRequest) { try await codeBinding(["signatures": .bool(false)]) }
+                let seeds = (code.objectValue?["roots"]?.arrayValue ?? []).flatMap { root in
+                    (root.objectValue?["seeds"]?.arrayValue ?? []).compactMap { $0.objectValue?["path"]?.stringValue }
+                }
+                XCTAssertEqual(seeds.map { ($0 as NSString).lastPathComponent }, [expected], String(describing: code))
+            }
+        }
+    }
+
+    @MainActor
+    func testRegisteredCodeStructureRejectsContextReplacedBeforeReply() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let replyGate = RouteInvocationGate()
+            let fixture = try await registeredTreeAfterServerRelease(runtime: runtime, gate: replyGate)
+            let name = MCPWindowToolName.getCodeStructure
+            let registered = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: fixture.route.identity.routeID))
+            let tool = try XCTUnwrap(registered)
+            let metadata = MCPRequestMetadata(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID)
+            var changed = fixture.workspace
+            changed.composeTabs[0].selection = StoredSelection(selectedPaths: [fixture.root.fullPath + "/BaseOnly.swift"])
+            let document = try DomainWorkspaceAuthorityClient.document(for: changed, fileURL: fixture.documentURL)
+            let pending = Task {
+                let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+                return try await MCPInvocationContextBridge.withInvocation(request) { try await tool.binding(["signatures": .bool(false)]) }
+            }
+            addTeardownBlock {
+                pending.cancel()
+                await replyGate.release()
+                _ = await pending.result
+            }
+            try await AsyncTestWait.waitUntil("code structure reply reached its final validation") { await replyGate.didEnter() }
+            _ = await runtime.workspaceStore.registerReadDocument(document)
+            await replyGate.release()
+            let reply = try await pending.value
+            XCTAssertEqual(reply.objectValue?["status"]?.stringValue, "unavailable")
+            XCTAssertEqual(reply.objectValue?["issues"]?.arrayValue?.first?.objectValue?["code"]?.stringValue, "workspace_authority_superseded")
+            XCTAssertEqual(reply.objectValue?["roots"]?.arrayValue, [])
+            XCTAssertEqual(fixture.route.toolExecutionRuntime.activeExecutionCount, 0)
         }
     }
 
@@ -518,8 +859,8 @@ final class MCPStateSubscriptionTests: XCTestCase {
         try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
             let fixture = try await registeredTreeAfterServerRelease(runtime: runtime)
             let metadata = MCPRequestMetadata(connectionID: fixture.connectionID, clientName: nil, windowID: fixture.route.identity.routeID)
-            let context = DomainContextIdentity(workspaceID: fixture.workspace.id, contextID: fixture.workspace.composeTabs[0].id)
-            let handle = try await fixture.route.fileTreeReadHandle(metadata: metadata, context: context)
+            let connection = try fixture.route.fileReadConnection(metadata: metadata, workspaceID: fixture.workspace.id)
+            let handle = try await fixture.route.fileReadHandle(for: connection)
             var changed = fixture.workspace
             changed.composeTabs[0].selection = StoredSelection(selectedPaths: [fixture.root.fullPath + "/BaseOnly.swift"])
             let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(changed), fileURL: fixture.documentURL)
@@ -671,9 +1012,9 @@ final class MCPStateSubscriptionTests: XCTestCase {
             XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 0)
             do {
                 _ = try await invokeRegistered(readFile, routeID: route.identity.routeID)
-                XCTFail("Unmigrated file capabilities must still require their real physical owner")
+                XCTFail("Unmigrated file capabilities must not enter physical-window execution")
             } catch let error as MCPError {
-                XCTAssertEqual(error, .internalError("Window deallocated while executing read_file"))
+                XCTAssertEqual(error, .invalidRequest("Tool read_file is not supported by the independent Agent session route"))
             }
             route.closeDomainAdmission()
             do {
@@ -739,6 +1080,168 @@ final class MCPStateSubscriptionTests: XCTestCase {
     }
 
     @MainActor
+    func testIsolatedHostUsesExactRegistryScopeForRouteSupport() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let manager = ServerNetworkManager(domainHost: runtime.domainHost)
+        let routeID = MCPRouteIdentityAllocator.allocateHost().routeID
+        let support = MCPRouteToolSupport.restricted(supportedToolNames: ["agent_manage"], projections: ["agent_manage": .init(operations: ["list_agents"])])
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))
+        try await runtime.toolRegistry.register(registrationID: .init(), scope: .window(id: routeID), bindings: [.init(definition: definition) { _ in .null }], routeToolSupport: support)
+        let connection = UUID()
+        let exact = await manager.resolvedRouteToolSupport(forConnection: connection, windowID: routeID)
+        let unbound = await manager.resolvedRouteToolSupport(forConnection: connection, windowID: nil)
+        XCTAssertEqual(exact, support)
+        XCTAssertEqual(unbound, .unrestricted)
+        let absent = await manager.resolvedRouteToolSupport(forConnection: connection, windowID: 42)
+        XCTAssertEqual(absent, .none)
+        let catalog = await runtime.domainHost.advertisedCatalog(.init(
+            isGloballyEnabled: true,
+            disabledToolNames: [],
+            policy: .init(restrictedToolNames: [], additionalToolNames: [], role: .direct, allowsAgentExternalControlTools: true),
+            routeToolSupport: absent
+        ))
+        XCTAssertFalse(catalog.definitions.contains { $0.name == definition.name })
+    }
+
+    @MainActor
+    func testGlobalRegistrationWaitsForCanonicalToolPreparation() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let globals = AppGlobalMCPServiceComposition.shared
+            let gate = RouteInvocationGate()
+            let registration = Task { @MainActor in
+                try await MCPCanonicalToolSchemaCache.$beforeFirstUseForTesting.withValue({
+                    await gate.enter()
+                }) {
+                    try await globals.ensureRegistered()
+                }
+            }
+            do {
+                try await AsyncTestWait.waitUntil("global registration reached catalog preparation") { await gate.didEnter() }
+            } catch {
+                await gate.release()
+                _ = await registration.result
+                throw error
+            }
+            let pending = globals.registrationScopeStateForTesting
+            XCTAssertEqual(pending.status, .registering)
+            XCTAssertTrue(pending.handles.isEmpty)
+            await gate.release()
+            try await registration.value
+            let ready = globals.registrationScopeStateForTesting
+            XCTAssertEqual(ready.status, .registered)
+            XCTAssertEqual(ready.handles.count, 2)
+        }
+    }
+
+    @MainActor
+    func testIndependentRouteCatalogIsReadyWithoutPresentationUntilClosed() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let (route, _, _) = try await registeredHistoryAfterServerRelease(runtime: runtime, scanner: RouteHistoryScanner())
+            let ready = await MCPToolCatalogReadiness.shared.awaitReady(windowID: route.identity.routeID)
+            XCTAssertTrue(ready)
+            let manager = ServerNetworkManager(domainHost: runtime.domainHost)
+            let settings = ToolAvailabilityStore.shared.disabledTools
+            let active = await manager.resolvedRouteToolSupport(forConnection: UUID(), windowID: route.identity.routeID)
+            XCTAssertEqual(active, .restricted(supportedToolNames: ["history"]))
+            let runID = UUID(), connectionID = UUID(), clientName = "route-support-\(UUID())"
+            var workspace = WorkspaceModel(name: "RouteSupport", repoPaths: [])
+            let tab = ComposeTabState()
+            workspace.composeTabs = [tab]
+            workspace.activeComposeTabID = tab.id
+            let documentURL = runtime.configuration.workspaceStorageDirectory.appendingPathComponent("route-support-\(workspace.id).json")
+            _ = try await DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: route.identity.routeID)
+                .create(workspace, fileURL: documentURL)
+            let snapshot = MCPTabContextSnapshot(
+                tabID: tab.id, windowID: route.identity.routeID, workspaceID: workspace.id,
+                promptText: "", selection: .init(), selectedMetaPromptIDs: [], tabName: "RouteSupport",
+                runID: runID, explicitlyBound: true
+            )
+            let issuedReceipt = await manager.installClientConnectionPolicy(
+                for: clientName, windowID: route.identity.routeID,
+                restrictedTools: [], tabID: snapshot.tabID, runID: runID,
+                purpose: .agentModeRun, routingOwner: route,
+                originatingContextSource: { _, _ in
+                    { .init(snapshot: snapshot, isCurrent: { true }, validateCarrier: { true }) }
+                }
+            )
+            let receipt = try XCTUnwrap(issuedReceipt)
+            addTeardownBlock {
+                if !receipt.isConsumed { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+            }
+            let applied = await manager.debugApplyPendingPolicy(
+                clientName: clientName, connectionID: connectionID,
+                sessionKey: "route-support-\(runID)", pidGateTimeout: 0.25, requireRunRouting: true
+            )
+            XCTAssertEqual(applied.outcome, "applied")
+            let boundContext = await manager.workflowPromptContext(for: connectionID)
+            let agent = try XCTUnwrap(boundContext)
+            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: agent).map(\.name), ["rp-reminder"])
+            XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: agent))
+            let external = await manager.workflowPromptContext(for: UUID())
+            XCTAssertNil(external)
+            XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: external).contains { $0.name == "rp-build" })
+            let mcpBuild = try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: external)
+            let allowed = MCPPromptRegistry.AgentContext(support: .unrestricted, sessionPolicy: .init(), disabledTools: [], mcpEnabled: true)
+            let agentBuild = try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: allowed)
+            guard case let .text(externalText) = mcpBuild.messages.first?.content,
+                  case let .text(agentText) = agentBuild.messages.first?.content else { return XCTFail("Missing Build prompt") }
+            XCTAssertTrue(externalText.contains("oracle_send"))
+            XCTAssertTrue(agentText.contains("ask_oracle"))
+            XCTAssertFalse(agentText.contains("oracle_send"))
+            let boundNilWindow = await manager.resolvedRouteToolSupport(forConnection: connectionID, windowID: nil)
+            XCTAssertEqual(boundNilWindow, .restricted(supportedToolNames: ["history"]))
+            let mismatchedWindow = await manager.resolvedRouteToolSupport(forConnection: connectionID, windowID: route.identity.routeID + 1)
+            XCTAssertEqual(mismatchedWindow, .none)
+            let matchingWindow = await manager.resolvedRouteToolSupport(forConnection: connectionID, windowID: route.identity.routeID)
+            XCTAssertEqual(matchingWindow, .restricted(supportedToolNames: ["history"]))
+
+            await manager.cleanupRunRoutingState(ownedBy: receipt)
+            let retiredRun = await manager.debugCachedRunID(for: connectionID)
+            XCTAssertNil(retiredRun)
+            let retiredPolicy = await manager.debugConnectionPolicyState(for: connectionID)
+            XCTAssertEqual(retiredPolicy.purpose, .agentModeRun)
+            XCTAssertEqual(retiredPolicy.windowID, route.identity.routeID)
+            let retiringContext = await manager.workflowPromptContext(for: connectionID)
+            let retiringAgent = try XCTUnwrap(retiringContext)
+            XCTAssertEqual(retiringAgent.support, .none)
+            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: retiringAgent).map(\.name), ["rp-reminder"])
+
+            route.closeDomainAdmission()
+            let closed = await manager.resolvedRouteToolSupport(forConnection: UUID(), windowID: route.identity.routeID)
+            XCTAssertEqual(closed, .none)
+            XCTAssertEqual(ToolAvailabilityStore.shared.disabledTools, settings)
+            await route.close()
+            let closedIsReady = await MCPToolCatalogReadiness.shared.awaitReady(windowID: route.identity.routeID, timeout: 0.25)
+            XCTAssertFalse(closedIsReady)
+        }
+    }
+
+    func testAgentWorkflowPromptOnlyRendersAvailableHousekeeping() throws {
+        let support = MCPIndependentHostCapabilities.independentRouteToolSupport
+        let policy = AgentWorkflowAvailability.SessionPolicy(role: .engineer, allowsAgentExternalControlTools: true)
+        let agent = MCPPromptRegistry.AgentContext(support: support, sessionPolicy: policy, disabledTools: [], mcpEnabled: true)
+        let restricted = MCPPromptRegistry.AgentContext(
+            support: support, sessionPolicy: policy, disabledTools: [MCPWindowToolName.fileActions], mcpEnabled: true
+        )
+        let agentPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: agent)
+        let restrictedPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: restricted)
+        let externalPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil)
+        guard case let .text(agentText) = agentPrompt.messages.first?.content,
+              case let .text(restrictedText) = restrictedPrompt.messages.first?.content,
+              case let .text(externalText) = externalPrompt.messages.first?.content else { return XCTFail("Missing Orchestrate prompt") }
+        XCTAssertFalse(agentText.contains("cleanup_sessions"))
+        XCTAssertFalse(agentText.contains("agent_manage list_sessions"))
+        XCTAssertTrue(agentText.contains("agent_run poll"))
+        XCTAssertEqual(agentText.contains("file_actions.delete"), support.supports(.fileActions(["delete"])))
+        XCTAssertFalse(restrictedText.contains("file_actions.delete"))
+        XCTAssertTrue(externalText.contains("cleanup_sessions"))
+        XCTAssertTrue(externalText.contains("file_actions.delete"))
+    }
+
+    @MainActor
     func testEnteredRouteMappingRetainsOnlyOriginalCleanupOwnerUntilConsumed() async throws {
         let runtime = try await makeHistoryRouteRuntime()
         try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
@@ -757,7 +1260,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
                 restrictedTools: [], runID: UUID(), purpose: .agentModeRun, routingOwner: route
             )
             let receipt = try XCTUnwrap(receiptValue)
-            let installed = route.installPendingPolicy(receipt, connectionID: UUID(), clientName: nil, tabID: nil)
+            let installed = await route.installPendingPolicy(receipt, connectionID: UUID(), clientName: nil, tabID: nil)
             XCTAssertNotNil(installed)
             server?.stopServiceObservation()
             server = nil
@@ -1181,6 +1684,65 @@ private final class ExecutionCounter: @unchecked Sendable {
             await controller.resolvePendingApproval(allow: false, generation: events.generations[1])
         }
 
+        func testStrictDenialSurvivesDefaultApprovalModeChangeUntilCooldownEnds() async throws {
+            let suite = "MCPConnectionAdmissionTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let strict = AdmissionLiveness()
+            let clock = AdmissionClock()
+            let events = AdmissionEvents()
+            let controller = ServerController(
+                installNetworkCallbacks: false, approvalDefaults: defaults,
+                strictConnectionApprovalEnabled: { strict.isLive },
+                monotonicNow: { clock.now }, processIsCurrent: { _ in true }
+            )
+            await controller.setApprovalCallback { _, generation, _ in events.prompt(generation) }
+            func reconnect() async {
+                await controller.test_requestApproval(
+                    clientID: "antigravity-client", principal: principal(),
+                    approve: { events.decide("allowed") }, deny: { events.decide("denied") }
+                )
+            }
+            await reconnect()
+            let first = try XCTUnwrap(events.generations.first)
+            await reconnect()
+            strict.close()
+            await controller.resolvePendingApproval(allow: false, generation: first)
+            clock.advance(59)
+            await reconnect()
+            XCTAssertEqual(events.decisions, ["denied", "denied", "denied"])
+            clock.advance(2)
+            await reconnect()
+            XCTAssertEqual(events.decisions.last, "allowed")
+            XCTAssertEqual(events.generations, [first])
+        }
+
+        func testRemovedAntigravityDefaultStaysRemovedAcrossRestart() async throws {
+            let suite = "MCPConnectionAdmissionTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let client = "antigravity-client"
+            defaults.set([client, "my-client"], forKey: "mcp.alwaysAllowedClients")
+            let controller = ServerController(installNetworkCallbacks: false, approvalDefaults: defaults)
+            XCTAssertFalse(ServerController.isBuiltInAlwaysAllowedClient(client), "The dashboard needs to offer Remove")
+            await controller.setAlwaysAllowed(clientID: client, allowed: false)
+            let restarted = ServerController(
+                installNetworkCallbacks: false, approvalDefaults: defaults, strictConnectionApprovalEnabled: { false }
+            )
+            let names = await restarted.alwaysAllowedClientIDs()
+            XCTAssertFalse(names.contains(client))
+            XCTAssertTrue(names.contains("my-client"))
+            let events = AdmissionEvents()
+            await restarted.setApprovalCallback { _, generation, _ in events.prompt(generation) }
+            await restarted.test_requestApproval(clientID: client, approve: { events.decide("allowed") }, deny: {})
+            let generation = try XCTUnwrap(events.generations.first)
+            XCTAssertTrue(events.decisions.isEmpty)
+            await restarted.resolvePendingApproval(allow: true, generation: generation, alwaysAllow: true)
+            let restored = await restarted.alwaysAllowedClientIDs()
+            XCTAssertTrue(restored.contains(client))
+            XCTAssertEqual(events.decisions, ["allowed"])
+        }
+
         func testDenialCooldownDrainsQueuedRetriesAndDoesNotSlide() async {
             let clock = AdmissionClock()
             let controller = ServerController(
@@ -1531,6 +2093,69 @@ private final class ExecutionCounter: @unchecked Sendable {
             XCTAssertEqual(events.decisions, ["first-allowed", "second-allowed"])
         }
 
+        @MainActor
+        func testApprovalAttentionRetriesWhenAppResignsActive() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            var requests = 0
+
+            // No eligible host, but AppKit will ignore attention until the app resigns active.
+            manager.updateMCPApprovalAttention(service: service, isAppActive: true) { requests += 1 }
+            XCTAssertEqual(requests, 0)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 1)
+
+            await service.setPendingApprovalForTesting("external-test-client", generation: 2)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 2)
+        }
+
+        @MainActor
+        func testApprovalAttentionDoesNotDependOnWindowRegistration() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            XCTAssertTrue(manager.allWindows.isEmpty)
+
+            var requests = 0
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 1)
+        }
+
+        @MainActor
+        func testDeferredApprovalAttentionDoesNotFireAfterApprovalClears() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: true) { XCTFail("App is active") }
+            await service.clearPendingApproval(generation: 1)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { XCTFail("Approval already cleared") }
+        }
+
+        @MainActor
+        private func makeApprovalAttentionManager() -> WindowStatesManager {
+            WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        }
+
+        @MainActor
+        func testApprovalPersistenceChoiceIsScopedToItsGeneration() {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            manager.setMCPApprovalAlwaysAllow(false, generation: 1)
+            XCTAssertEqual(manager.mcpApprovalSessionOnlyGeneration, 1)
+            manager.setMCPApprovalAlwaysAllow(false, generation: 2)
+            manager.setMCPApprovalAlwaysAllow(true, generation: 1)
+            manager.setMCPApprovalAlwaysAllow(false, generation: 1)
+            XCTAssertEqual(manager.mcpApprovalSessionOnlyGeneration, 2)
+            manager.setMCPApprovalAlwaysAllow(true, generation: 2)
+            XCTAssertNil(manager.mcpApprovalSessionOnlyGeneration)
+        }
+
         func testTwoWindowServiceResponsesCannotResolveSuccessorGeneration() async throws {
             let controller = ServerController(installNetworkCallbacks: false)
             let service = MCPService(
@@ -1556,6 +2181,19 @@ private final class ExecutionCounter: @unchecked Sendable {
             let nextFirstSnapshot = await iteratorA.next()
             let firstSnapshot = try XCTUnwrap(nextFirstSnapshot)
             let first = try XCTUnwrap(firstSnapshot.pendingApprovalGeneration)
+            let initialHost = await WindowStatesManager.selectMCPApprovalHost(
+                eligibleWindowIDs: [1, 2, 3], keyWindowID: 1, mainWindowID: 2
+            )
+            XCTAssertEqual([1, 2, 3].filter { $0 == initialHost }, [1])
+            let replacementHost = await WindowStatesManager.selectMCPApprovalHost(
+                eligibleWindowIDs: [2, 3], keyWindowID: 1, mainWindowID: nil
+            )
+            XCTAssertEqual([2, 3].filter { $0 == replacementHost }, [3])
+            let (replacement, replacementStream) = await service.subscribeToStateUpdates()
+            var replacementIterator = replacementStream.makeAsyncIterator()
+            let survivingSnapshot = await replacementIterator.next()
+            XCTAssertEqual(survivingSnapshot?.pendingApprovalGeneration, first)
+            await service.unsubscribeFromStateUpdates(id: replacement)
             await service.continuePendingApproval(allow: true, generation: first)
             _ = await iteratorA.next() // clear before successor
             let nextSecondSnapshot = await iteratorA.next()
@@ -1677,7 +2315,7 @@ private final class ExecutionCounter: @unchecked Sendable {
         }
 
         func testBuiltInNamesAreAllowedByDefault() async throws {
-            try await exerciseReconnectAndRestart(strict: false, clientName: "cursor")
+            try await exerciseReconnectAndRestart(strict: false, clientName: "cursor", builtIn: true)
         }
 
         func testStrictModeIgnoresSavedNamesAndResetsOnRestart() async throws {
@@ -1692,14 +2330,23 @@ private final class ExecutionCounter: @unchecked Sendable {
             try await exerciseReconnectAndRestart(strict: true, clientName: "cursor")
         }
 
+        func testAntigravityIsAllowedByDefaultWithoutChangingSavedNames() async throws {
+            try await exerciseReconnectAndRestart(strict: false, clientName: "antigravity-client", builtIn: true)
+        }
+
+        func testAntigravityPromptsInStrictModeEvenWhenSaved() async throws {
+            try await exerciseReconnectAndRestart(strict: true, clientName: "antigravity-client", builtIn: true)
+        }
+
         private func exerciseReconnectAndRestart(
-            strict: Bool, clientName: String, autoApproveAll: Bool = false
+            strict: Bool, clientName: String, autoApproveAll: Bool = false, builtIn: Bool = false
         ) async throws {
             let suite = "MCPConnectionApprovalTransportTests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             // Strict runs start with a saved name that default mode would honor.
-            if strict { defaults.set([clientName], forKey: "mcp.alwaysAllowedClients") }
+            let savedNames = strict ? [clientName, "saved-custom-client"] : ["saved-custom-client"]
+            defaults.set(savedNames, forKey: "mcp.alwaysAllowedClients")
             defaults.set(autoApproveAll, forKey: "mcpAutoApproveAllClients")
             let events = ApprovalEvents()
             // New owners model a RepoPrompt restart: only the same defaults survive.
@@ -1728,9 +2375,10 @@ private final class ExecutionCounter: @unchecked Sendable {
                 await controller.setApprovalCallback { _, _, _ in }
                 await network.stop()
             }
-            let expectedPrompts = autoApproveAll ? 0 : (strict ? 2 : (clientName == "cursor" ? 0 : 1))
+            let expectedPrompts = autoApproveAll ? 0 : (strict ? 2 : (builtIn ? 0 : 1))
             XCTAssertEqual(events.generations.count, expectedPrompts)
-            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients") ?? [], clientName == "cursor" && !strict ? [] : [clientName])
+            let expectedSavedNames = !strict && !builtIn && !autoApproveAll ? savedNames + [clientName] : savedNames
+            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients")?.sorted(), expectedSavedNames.sorted())
         }
 
         func testAllowSurvivesSocketCloseBeforeClickAndAdmitsReconnectWithoutPrompt() async throws {
@@ -1745,23 +2393,29 @@ private final class ExecutionCounter: @unchecked Sendable {
             try await exerciseDecisionAfterSocketCloses(allow: true, strict: false, alwaysAllow: true)
         }
 
+        func testStrictDenialReleasesDefaultClientSlotAfterRelaxingApproval() async throws {
+            try await exerciseDecisionAfterSocketCloses(allow: false, relaxAfterDenial: true)
+        }
+
         private func exerciseDecisionAfterSocketCloses(
-            allow: Bool, strict: Bool = true, alwaysAllow: Bool = false
+            allow: Bool, strict: Bool = true, alwaysAllow: Bool = false, relaxAfterDenial: Bool = false
         ) async throws {
             let suite = "MCPConnectionApprovalTransportTests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             let network = ServerNetworkManager()
+            let clientName = relaxAfterDenial ? "antigravity-client" : "external-test-client"
+            let strictMode = AdmissionLiveness()
             let controller = ServerController(
                 networkManager: network, installNetworkCallbacks: false,
-                approvalDefaults: defaults, strictConnectionApprovalEnabled: { strict }
+                approvalDefaults: defaults, strictConnectionApprovalEnabled: { strict && strictMode.isLive }
             )
             let autoApprove = await controller.getAutoApproveAllClients()
             XCTAssertFalse(autoApprove, "This regression must exercise manual approval, not the global bypass")
             let prompted = expectation(description: "External initialize requests manual approval")
             let events = ApprovalEvents()
             await controller.setApprovalCallback { [weak controller] name, generation, path in
-                XCTAssertEqual(name, "external-test-client")
+                XCTAssertEqual(name, clientName)
                 XCTAssertEqual(path, MCPApprovalProcessIdentity.read(pid: getpid())?.executablePath)
                 events.prompt(generation)
                 if events.generations.count == 1 {
@@ -1771,7 +2425,7 @@ private final class ExecutionCounter: @unchecked Sendable {
                     await controller?.resolvePendingApproval(allow: false, generation: generation)
                 }
             }
-            let first = try await makeConnection(network: network, controller: controller)
+            let first = try await makeConnection(network: network, controller: controller, clientName: clientName)
             let initialize = Task { try await first.client.connect(transport: first.transport) }
             await fulfillment(of: [prompted], timeout: 5)
             guard let generation = events.generations.first else {
@@ -1792,7 +2446,8 @@ private final class ExecutionCounter: @unchecked Sendable {
             let removed = await network.debugDirectAdmissionStateForTesting(connectionID: first.id)
             XCTAssertNil(removed.pendingClientID)
 
-            let second = try await makeConnection(network: network, controller: controller)
+            if relaxAfterDenial { strictMode.close() }
+            let second = try await makeConnection(network: network, controller: controller, clientName: clientName)
             do {
                 do {
                     _ = try await second.client.connect(transport: second.transport)
@@ -1802,9 +2457,15 @@ private final class ExecutionCounter: @unchecked Sendable {
                 }
                 XCTAssertEqual(events.generations.count, 1, "Replacement sockets from the same process must not prompt again")
                 if !allow {
+                    let rejectedID = second.id
+                    try await AsyncTestWait.waitUntil("denied socket released its lifecycle") {
+                        await network.debugDirectAdmissionStateForTesting(connectionID: rejectedID).connectionLifecycleGeneration == nil
+                    }
                     let deniedIsLive = await network.isConnectionLiveForApproval(second.id)
                     let denied = await network.debugDirectAdmissionStateForTesting(connectionID: second.id)
                     XCTAssertFalse(deniedIsLive)
+                    XCTAssertNil(denied.indexedClientID)
+                    XCTAssertTrue(denied.activeClientIDs.isEmpty)
                     XCTAssertNil(denied.pendingClientID, "Cooldown rejection must release the reserved admission slot")
                 }
             } catch {
@@ -1922,3 +2583,456 @@ private final class ExecutionCounter: @unchecked Sendable {
         }
     }
 #endif
+
+/// Records what each provider body observed and optionally parks it until released or cancelled.
+private actor IndependentRouteProviderProbe {
+    struct Entry {
+        let waitOrigin: DomainAgentSessionLinkWaitInput?
+        let selfOrigin: AgentSelfMCPCallOrigin?
+    }
+
+    private let autoRelease: Bool
+    private var entries: [String: Entry] = [:]
+    private var released: Set<String> = []
+    private var cancelled: Set<String> = []
+    private var entryWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var releaseWaiters: [String: [UUID: CheckedContinuation<Void, Error>]] = [:]
+
+    init(autoRelease: Bool) {
+        self.autoRelease = autoRelease
+    }
+
+    func enter(_ key: String, entry: Entry) async throws {
+        entries[key] = entry
+        entryWaiters.removeValue(forKey: key)?.forEach { $0.resume() }
+        guard !autoRelease, !released.contains(key) else {
+            try Task.checkCancellation()
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cancelled.insert(key)
+                    continuation.resume(throwing: CancellationError())
+                } else if released.contains(key) {
+                    continuation.resume()
+                } else {
+                    releaseWaiters[key, default: [:]][waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(key: key, waiterID: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(key: String, waiterID: UUID) {
+        cancelled.insert(key)
+        if let continuation = releaseWaiters[key]?.removeValue(forKey: waiterID) {
+            continuation.resume(throwing: CancellationError())
+        }
+        if releaseWaiters[key]?.isEmpty == true {
+            releaseWaiters.removeValue(forKey: key)
+        }
+    }
+
+    func waitUntilEntered(_ key: String) async {
+        guard entries[key] == nil else { return }
+        await withCheckedContinuation { entryWaiters[key, default: []].append($0) }
+    }
+
+    func release(_ key: String) {
+        released.insert(key)
+        releaseWaiters.removeValue(forKey: key)?.values.forEach { $0.resume() }
+    }
+
+    func entry(_ key: String) -> Entry? {
+        entries[key]
+    }
+
+    func wasCancelled(_ key: String) -> Bool {
+        cancelled.contains(key)
+    }
+}
+
+/// Accepts one local composer input after the route's synchronous origin snapshot, so a provider
+/// body can prove it received the generation frozen at admission instead of a later one.
+@MainActor
+private final class LocalInputAfterAdmission {
+    private let endpoint: DomainAgentSessionLinkEndpointIdentity
+    private(set) var release: Task<Void, Never>?
+
+    init(endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        self.endpoint = endpoint
+    }
+
+    func acceptOnce() {
+        guard release == nil else { return }
+        release = AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint)
+    }
+}
+
+/// Regression coverage for #1896: the independent Agent session route must apply the same
+/// run-indexing, receipt-cancellation ownership, and `agent_session_link` wait-origin contract
+/// as the physical-window route.
+final class MCPIndependentRouteToolExecutionTests: XCTestCase {
+    /// Synthetic binder allowlist for generic independent-route filtering coverage. Production
+    /// `AgentHostMCPComposition` currently exposes `agent_run` and `agent_manage` (not
+    /// `agent_explore`); including `agent_explore` here exercises `.agentExploreControl` filtering
+    /// if admitted by a binder.
+    private static let hostTools: Set<String> = [
+        MCPWindowToolName.agentRun, MCPWindowToolName.agentManage, MCPWindowToolName.agentExplore,
+        MCPWindowToolName.agentSessionLink, MCPWindowToolName.git
+    ]
+
+    func testRunOwnedPredicateExcludesOnlyExternalControlPlaneTools() {
+        for name in [MCPWindowToolName.agentRun, MCPWindowToolName.agentManage, MCPWindowToolName.agentExplore] {
+            XCTAssertFalse(MCPToolCapabilities.registersRunOwnedToolExecution(toolName: name), name)
+        }
+        for name in [MCPWindowToolName.git, MCPWindowToolName.readFile, MCPWindowToolName.agentSessionLink, MCPWindowToolName.history] {
+            XCTAssertTrue(MCPToolCapabilities.registersRunOwnedToolExecution(toolName: name), name)
+        }
+    }
+
+    @MainActor
+    func testExternalControlToolsDoNotIndexUnderTheCallerRun() async throws {
+        let runtime = try await makeRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let probe = IndependentRouteProviderProbe(autoRelease: false)
+            let route = try await registerRoute(
+                runtime: runtime, probe: probe, origin: makeOrigin(), validateInvocation: { _, _, _ in true }
+            )
+            let connectionID = UUID(), runID = UUID()
+            let installed = await ServerNetworkManager.shared.installClientConnectionPolicy(
+                for: "independent-index-\(UUID())", windowID: route.identity.routeID,
+                restrictedTools: [], runID: runID, purpose: .agentModeRun, routingOwner: route
+            )
+            let cleanup = try XCTUnwrap(installed)
+            XCTAssertEqual(route.runRouteBindings.register(
+                connectionID: connectionID, runID: runID, windowID: route.identity.routeID, cleanupReceipt: cleanup
+            ), .registered(displacedConnectionID: nil))
+
+            let expectations: [(name: String, indexesRun: Bool)] = [
+                (MCPWindowToolName.agentRun, false),
+                (MCPWindowToolName.agentManage, false),
+                (MCPWindowToolName.agentExplore, false),
+                (MCPWindowToolName.git, true),
+                (MCPWindowToolName.agentSessionLink, true)
+            ]
+            for (name, indexesRun) in expectations {
+                let pending = Task { try await self.invoke(name, route: route, runtime: runtime, connectionID: connectionID) }
+                await probe.waitUntilEntered(name)
+                XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 1, name)
+                XCTAssertEqual(
+                    route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID), indexesRun,
+                    "\(name) run indexing must match the physical-window route"
+                )
+                await probe.release(name)
+                let value = try await pending.value
+                XCTAssertEqual(value, .string(name))
+                XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 0, name)
+                XCTAssertFalse(route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID), name)
+            }
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: cleanup)
+        }
+    }
+
+    @MainActor
+    func testAgentSessionLinkReceivesWaitOriginCapturedBeforeAdmissionAwaits() async throws {
+        let runtime = try await makeRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let probe = IndependentRouteProviderProbe(autoRelease: true)
+            let origin = makeOrigin()
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+            // Establish a non-zero generation before dispatch so the provider proves it received
+            // the live bridge snapshot rather than a default zero or a post-await generation.
+            await bridge.acceptLocalInput(for: origin.endpoint).value
+            let admitted = bridge.captureWaitInput(for: origin.endpoint)
+            XCTAssertGreaterThan(admitted.generation, 0)
+
+            let laterInput = LocalInputAfterAdmission(endpoint: origin.endpoint)
+            let route = try await registerRoute(
+                runtime: runtime, probe: probe, origin: origin, validateInvocation: { _, _, _ in
+                    await laterInput.acceptOnce()
+                    return true
+                }
+            )
+
+            let value = try await invoke(MCPWindowToolName.agentSessionLink, route: route, runtime: runtime, connectionID: UUID())
+            XCTAssertEqual(value, .string(MCPWindowToolName.agentSessionLink))
+            XCTAssertNotNil(laterInput.release, "Local input must be accepted after the synchronous snapshot")
+            XCTAssertEqual(bridge.captureWaitInput(for: origin.endpoint).generation, admitted.generation + 1)
+            let linkEntry = await probe.entry(MCPWindowToolName.agentSessionLink)
+            let entry = try XCTUnwrap(linkEntry)
+            XCTAssertEqual(entry.waitOrigin, admitted, "The provider must observe the generation frozen at admission")
+            XCTAssertEqual(entry.selfOrigin, origin)
+
+            _ = try await invoke(MCPWindowToolName.git, route: route, runtime: runtime, connectionID: UUID())
+            let gitEntry = await probe.entry(MCPWindowToolName.git)
+            XCTAssertNil(try XCTUnwrap(gitEntry).waitOrigin, "Only agent_session_link carries a wait origin")
+            await laterInput.release?.value
+        }
+    }
+
+    @MainActor
+    func testRetiringOriginatingReceiptCancelsUnindexedControlToolWithoutAffectingSuccessor() async throws {
+        let runtime = try await makeRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let probe = IndependentRouteProviderProbe(autoRelease: false)
+            let route = try await registerRoute(
+                runtime: runtime, probe: probe, origin: makeOrigin(), validateInvocation: { _, _, _ in true }
+            )
+            let otherRoute = MCPHostRouteResources(
+                identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+            )
+            addTeardownBlock { await otherRoute.close() }
+
+            let handle = try XCTUnwrap(route.catalogHandle)
+            let capturedDispatch = await ServerNetworkManager.shared.captureWindowToolDispatchIdentity(
+                windowID: route.identity.routeID, catalogRegistrationHandle: handle
+            )
+            let dispatch = try XCTUnwrap(capturedDispatch)
+            let connectionID = UUID(), runID = UUID()
+            let connectionAnchor = NSObject()
+            let connectionIdentity = ObjectIdentifier(connectionAnchor)
+
+            let installedA = await ServerNetworkManager.shared.installClientConnectionPolicy(
+                for: "independent-receipt-a-\(UUID())", windowID: route.identity.routeID,
+                restrictedTools: [], runID: runID, purpose: .agentModeRun, routingOwner: route
+            )
+            let receiptA = try XCTUnwrap(installedA)
+            addTeardownBlock { await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptA) }
+            XCTAssertEqual(route.runRouteBindings.register(
+                connectionID: connectionID, runID: runID, windowID: route.identity.routeID, cleanupReceipt: receiptA
+            ), .registered(displacedConnectionID: nil))
+
+            let predecessorArgs: [String: Value] = [
+                "probe_key": .string("predecessor"),
+                "wait_scope_parent_run_id": .string(runID.uuidString)
+            ]
+            let predecessorTask = Task {
+                try await self.invokeNetwork(
+                    MCPWindowToolName.agentRun, route: route, runtime: runtime, connectionID: connectionID,
+                    connectionIdentity: connectionIdentity, dispatch: dispatch, runRoutingRegistrationID: receiptA.policyID,
+                    arguments: predecessorArgs
+                )
+            }
+            defer { predecessorTask.cancel() }
+            await probe.waitUntilEntered("predecessor")
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 1)
+            XCTAssertFalse(route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID))
+            XCTAssertTrue(route.toolExecutionRuntime.hasActiveChildAgentRunWaits(runID: runID))
+            #if DEBUG
+                XCTAssertEqual(route.toolExecutionRuntime.waitScopeCount(parentRunID: runID), 1)
+            #endif
+
+            // Install a successor registration reusing the same (runID, connectionID, route),
+            // matching ACP process-refresh ownership transfer.
+            let installedB = await ServerNetworkManager.shared.installClientConnectionPolicy(
+                for: "independent-receipt-b-\(UUID())", windowID: route.identity.routeID,
+                restrictedTools: [], runID: runID, purpose: .agentModeRun, routingOwner: route
+            )
+            let receiptB = try XCTUnwrap(installedB)
+            addTeardownBlock { await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptB) }
+            XCTAssertNotEqual(receiptA.policyID, receiptB.policyID)
+            XCTAssertTrue(route.runRouteBindings.transferProcessConnection(connectionID, from: receiptA, to: receiptB))
+
+            let successorArgs: [String: Value] = [
+                "probe_key": .string("successor"),
+                "wait_scope_parent_run_id": .string(runID.uuidString)
+            ]
+            let successorTask = Task {
+                try await self.invokeNetwork(
+                    MCPWindowToolName.agentRun, route: route, runtime: runtime, connectionID: connectionID,
+                    connectionIdentity: connectionIdentity, dispatch: dispatch, runRoutingRegistrationID: receiptB.policyID,
+                    arguments: successorArgs
+                )
+            }
+            defer { successorTask.cancel() }
+            await probe.waitUntilEntered("successor")
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 2)
+            XCTAssertFalse(route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID))
+            #if DEBUG
+                XCTAssertEqual(route.toolExecutionRuntime.waitScopeCount(parentRunID: runID), 2)
+            #endif
+
+            // Run-wide idle/cancel queries stay strictly keyed on indexedRunID, and a mismatched
+            // route owner must never cancel executions on another route's runtime.
+            XCTAssertEqual(route.toolExecutionRuntime.cancelActiveToolsForRun(runID: runID, reason: "run_cancel"), 0)
+            XCTAssertEqual(otherRoute.toolExecutionRuntime.cancelActiveTools(ownedBy: receiptA, reason: "wrong_route"), 0)
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 2)
+
+            // Retiring receiptA (twice for idempotency) must cancel only predecessor and settle
+            // its wait scope, leaving the successor sharing (runID, connectionID) intact.
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptA)
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptA)
+            do {
+                _ = try await predecessorTask.value
+                XCTFail("Retiring the originating receipt must cancel its in-flight control tool")
+            } catch is MCPToolExecutionCancelledError {}
+            let predecessorWasCancelled = await probe.wasCancelled("predecessor")
+            XCTAssertTrue(predecessorWasCancelled, "Provider task must observe cancellation, not merely unregister bookkeeping")
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 1)
+            XCTAssertFalse(route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID))
+            XCTAssertTrue(route.toolExecutionRuntime.hasActiveChildAgentRunWaits(runID: runID))
+            #if DEBUG
+                XCTAssertEqual(route.toolExecutionRuntime.waitScopeCount(parentRunID: runID), 1)
+            #endif
+            let successorWasCancelled = await probe.wasCancelled("successor")
+            XCTAssertFalse(successorWasCancelled, "Predecessor cleanup must not cancel the successor registration")
+
+            await probe.release("successor")
+            let successorResult = try await successorTask.value
+            XCTAssertEqual(successorResult, .string(MCPWindowToolName.agentRun))
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 0)
+            XCTAssertFalse(route.toolExecutionRuntime.hasActiveChildAgentRunWaits(runID: runID))
+            #if DEBUG
+                XCTAssertEqual(route.toolExecutionRuntime.waitScopeCount(parentRunID: runID), 0)
+            #endif
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptB)
+        }
+    }
+
+    // MARK: - Fixture
+
+    private func makeOrigin() -> AgentSelfMCPCallOrigin {
+        AgentSelfMCPCallOrigin(
+            endpoint: DomainAgentSessionLinkEndpointIdentity(
+                windowID: Int.random(in: 1_000_000 ... 9_000_000), workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            ),
+            runID: UUID(), runAttemptID: UUID()
+        )
+    }
+
+    private func makeRuntime() async throws -> MCPDomainRuntime {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("independent-route-\(UUID())")
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: UUID().uuidString, storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return runtime
+    }
+
+    /// Registers a complete canonical catalog whose provider bodies are probes, bound through the
+    /// production independent-route binder the Agent host composition uses.
+    @MainActor
+    private func registerRoute(
+        runtime: MCPDomainRuntime, probe: IndependentRouteProviderProbe, origin: AgentSelfMCPCallOrigin,
+        validateInvocation: @escaping MCPToolInvocationValidator
+    ) async throws -> MCPHostRouteResources {
+        let route = MCPHostRouteResources(
+            identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+        )
+        addTeardownBlock { await route.close() }
+        let service = MCPService(hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {})
+        let binder = route.makeToolBinder(
+            service: service, validateInvocation: validateInvocation, independentHostTools: Self.hostTools,
+            captureIndependentOrigin: { _ in origin },
+            captureIndependentWaitInput: { AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: $0) },
+            windowExecution: { _, _, _, _ in throw MCPError.invalidRequest("This Agent route has no presenter") }
+        )
+        let bindings = try MCPAppToolGroup.orderedToolNames.map { name in
+            let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
+            return MCPDomainToolBinding(definition: definition) { [weak route] args in
+                let key = args["probe_key"]?.stringValue ?? name
+                let scope: AgentRunWaitScopeRegistration? = if let route,
+                                                               let parentRunIDString = args["wait_scope_parent_run_id"]?.stringValue,
+                                                               let parentRunID = UUID(uuidString: parentRunIDString)
+                {
+                    await MainActor.run {
+                        route.toolExecutionRuntime.beginAgentRunWaitScope(
+                            parentRunID: parentRunID,
+                            metadata: .init(connectionID: nil, clientName: nil, windowID: route.identity.routeID),
+                            sessionIDs: [UUID()],
+                            timeoutSeconds: 60
+                        )
+                    }
+                } else {
+                    nil
+                }
+                do {
+                    try await probe.enter(key, entry: .init(
+                        waitOrigin: AgentSessionLinkWaitCallOrigin.current, selfOrigin: AgentSelfMCPCallOrigin.current
+                    ))
+                    if let route, let scope {
+                        await MainActor.run {
+                            route.toolExecutionRuntime.endAgentRunWaitScope(
+                                scope.token,
+                                completion: .init(
+                                    reason: .snapshotReady, result: "ok", winnerSessionID: nil,
+                                    pendingSessionIDs: [], errorDescription: nil
+                                )
+                            )
+                        }
+                    }
+                    return .string(name)
+                } catch {
+                    if let route, let scope {
+                        let reason: AgentRunWaitScopeCompletion.Reason = error is CancellationError ? .cancelled : .error
+                        await MainActor.run {
+                            route.toolExecutionRuntime.endAgentRunWaitScope(
+                                scope.token,
+                                completion: .init(
+                                    reason: reason, result: reason.rawValue, winnerSessionID: nil,
+                                    pendingSessionIDs: [], errorDescription: String(describing: error)
+                                )
+                            )
+                        }
+                    }
+                    throw error
+                }
+            }
+        }
+        _ = await route.ensureRegistered(workspaceID: nil, contextID: nil, revision: 0)
+        _ = try await route.registerCatalog(MCPAppToolCatalogRegistration(
+            windowID: route.identity.routeID, providers: [], sharedBindings: bindings, runtime: binder
+        ))
+        return route
+    }
+
+    @MainActor
+    private func invoke(
+        _ name: String, route: MCPHostRouteResources, runtime: MCPDomainRuntime, connectionID: UUID,
+        arguments: [String: Value] = [:]
+    ) async throws -> Value {
+        let resolved = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: route.identity.routeID))
+        let tool = try XCTUnwrap(resolved, "\(name) must resolve from the route's registered catalog")
+        let invocation = ToolInvocationContext.trustedLocal(
+            toolName: name, metadata: .init(connectionID: connectionID, clientName: nil, windowID: route.identity.routeID)
+        )
+        return try await MCPInvocationContextBridge.withInvocation(invocation) {
+            try await tool.binding(arguments)
+        }
+    }
+
+    @MainActor
+    private func invokeNetwork(
+        _ name: String, route: MCPHostRouteResources, runtime: MCPDomainRuntime, connectionID: UUID,
+        connectionIdentity: ObjectIdentifier, dispatch: MCPWindowToolDispatchIdentity,
+        runRoutingRegistrationID: UUID?, arguments: [String: Value] = [:]
+    ) async throws -> Value {
+        let resolved = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: route.identity.routeID))
+        let tool = try XCTUnwrap(resolved, "\(name) must resolve from the route's registered catalog")
+        let invocationID = UUID()
+        let invocation = ToolInvocationContext(
+            origin: .network, invocationID: invocationID, requestID: nil, toolName: name,
+            metadata: .init(connectionID: connectionID, clientName: nil, windowID: route.identity.routeID, invocationID: invocationID),
+            dispatchAuthorization: .init(
+                connectionID: connectionID, connectionIdentity: connectionIdentity,
+                lifecycleGeneration: 1, windowIdentity: dispatch,
+                runRoutingRegistrationID: runRoutingRegistrationID
+            )
+        )
+        return try await MCPInvocationContextBridge.withInvocation(invocation) {
+            try await tool.binding(arguments)
+        }
+    }
+}

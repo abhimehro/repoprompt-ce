@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -313,16 +314,19 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
     private let recorder: LifecycleRecorder
     private let resumeGate: TestReleaseFence?
     private let snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus?
+    private let shutdownDelay: Duration?
     private(set) var hasActiveThread = false
 
     init(
         recorder: LifecycleRecorder,
         resumeGate: TestReleaseFence? = nil,
-        snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus? = nil
+        snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus? = nil,
+        shutdownDelay: Duration? = nil
     ) {
         self.recorder = recorder
         self.resumeGate = resumeGate
         self.snapshotLatestTurnStatus = snapshotLatestTurnStatus
+        self.shutdownDelay = shutdownDelay
     }
 
     var events: AsyncStream<CodexNativeSessionController.Event> {
@@ -444,6 +448,10 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
     }
 
     func shutdown() async {
+        if let shutdownDelay {
+            recorder.record("codex:shutdown-start")
+            try? await Task.sleep(for: shutdownDelay)
+        }
         recorder.record("codex:shutdown")
     }
 

@@ -104,6 +104,8 @@ struct PromptContextPreAssemblyResult {
     let gitDiff: String?
     let gitDiffResolution: PromptGitDiffResolution
     let selectedGitArtifactDispositions: [SelectedGitArtifactDisposition]
+    var artifactDisplayAliases: [String: String] = [:]
+    var rejectedArtifactDiagnostics: [String] = []
     let lookupContext: WorkspaceLookupContext
     let filePathDisplay: FilePathDisplay
     let roots: [WorkspaceRootRef]
@@ -360,6 +362,8 @@ enum PromptContextPreAssemblyService {
             gitDiff: gitDiffResolution.text,
             gitDiffResolution: gitDiffResolution,
             selectedGitArtifactDispositions: prepared.artifactAuthorization.dispositions,
+            artifactDisplayAliases: prepared.artifactAuthorization.displayAliasesByAbsolutePath,
+            rejectedArtifactDiagnostics: prepared.artifactAuthorization.rejectedDisplayDiagnostics,
             lookupContext: request.lookupContext,
             filePathDisplay: request.filePathDisplay,
             roots: roots,
@@ -681,5 +685,20 @@ extension WorkspaceLookupRootScope {
         case .allLoaded, .allLoadedExcludingGitData:
             .allLoadedExcludingGitData
         }
+    }
+}
+
+extension PromptPackagingService {
+    /// Preserves the selected-artifact-first lazy boundary while retaining structured fallback
+    /// details for diagnostics and tests. The fallback is never evaluated when a readable selected
+    /// patch is present.
+    static func resolveGitDiffResolution(
+        fromDiffEntries diffEntries: [ResolvedPromptFileEntry],
+        fallback: @Sendable () async -> PromptGitDiffResolution
+    ) async -> PromptGitDiffResolution {
+        if let selected = selectedGitDiffText(fromDiffEntries: diffEntries) {
+            return .selectedArtifact(selected)
+        }
+        return await fallback()
     }
 }

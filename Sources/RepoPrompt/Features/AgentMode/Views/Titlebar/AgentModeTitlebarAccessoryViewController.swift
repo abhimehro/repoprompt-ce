@@ -7,6 +7,7 @@
 //
 
 import Cocoa
+import RepoPromptDesignSystem
 import SwiftUI
 
 // MARK: - SwiftUI Views for Titlebar Buttons
@@ -67,9 +68,17 @@ private struct AgentModeTitlebarSidebarToggleButton: View {
     }
 }
 
-/// Everything beside the traffic lights. The toggle comes first so it never moves when the sidebar
-/// collapses. Compose normally sits at the sidebar's trailing edge; that cluster goes away with the
-/// sidebar, so compose appears here while it is hidden.
+/// Compose joins the sidebar toggle only when its usual sidebar toolbar is hidden.
+enum AgentModeTitlebarLeadingItem: Hashable {
+    case sidebarToggle
+    case newSession
+
+    static func items(isSidebarCollapsed: Bool) -> [Self] {
+        isSidebarCollapsed ? [.sidebarToggle, .newSession] : [.sidebarToggle]
+    }
+}
+
+/// Everything beside the traffic lights, in `AgentModeTitlebarLeadingItem` order.
 private struct AgentModeTitlebarLeadingView: View {
     let isSidebarCollapsed: Bool
     let onToggleSidebar: () -> Void
@@ -77,12 +86,16 @@ private struct AgentModeTitlebarLeadingView: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            AgentModeTitlebarSidebarToggleButton(
-                isSidebarCollapsed: isSidebarCollapsed,
-                action: onToggleSidebar
-            )
-            if isSidebarCollapsed {
-                AgentModeTitlebarNewSessionButton(action: onNewSession)
+            ForEach(AgentModeTitlebarLeadingItem.items(isSidebarCollapsed: isSidebarCollapsed), id: \.self) { item in
+                switch item {
+                case .sidebarToggle:
+                    AgentModeTitlebarSidebarToggleButton(
+                        isSidebarCollapsed: isSidebarCollapsed,
+                        action: onToggleSidebar
+                    )
+                case .newSession:
+                    AgentModeTitlebarNewSessionButton(action: onNewSession)
+                }
             }
         }
     }
@@ -131,7 +144,7 @@ final class AgentModeTitlebarAccessoryViewController: NSTitlebarAccessoryViewCon
         onToggleSidebar: @escaping () -> Void,
         onNewSession: @escaping () -> Void
     ) {
-        rootView = AgentModeTitlebarLeadingView(
+        rootView = Self.makeRootView(
             isSidebarCollapsed: isSidebarCollapsed,
             onToggleSidebar: onToggleSidebar,
             onNewSession: onNewSession
@@ -158,14 +171,25 @@ final class AgentModeTitlebarAccessoryViewController: NSTitlebarAccessoryViewCon
         onToggleSidebar: @escaping () -> Void,
         onNewSession: @escaping () -> Void
     ) {
-        rootView = AgentModeTitlebarLeadingView(
+        rootView = Self.makeRootView(
             isSidebarCollapsed: isSidebarCollapsed,
             onToggleSidebar: onToggleSidebar,
             onNewSession: onNewSession
         )
         guard let hostingView else { return }
         hostingView.rootView = rootView
-        // The accessory's width follows its content: compose comes and goes with the sidebar.
         hostingView.frame.size = hostingView.fittingSize
+    }
+
+    private static func makeRootView(
+        isSidebarCollapsed: Bool,
+        onToggleSidebar: @escaping () -> Void,
+        onNewSession: @escaping () -> Void
+    ) -> AgentModeTitlebarLeadingView {
+        AgentModeTitlebarLeadingView(
+            isSidebarCollapsed: isSidebarCollapsed,
+            onToggleSidebar: onToggleSidebar,
+            onNewSession: onNewSession
+        )
     }
 }

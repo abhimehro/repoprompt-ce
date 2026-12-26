@@ -377,6 +377,77 @@ final class DomainWorkspaceActivationTests: XCTestCase {
         }
     #endif
 
+    func testSavingWorkspaceColorPreservesExecutionRevisionUntilRootsChange() async throws {
+        let fixture = try ActivationFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let original = try fixture.document(name: "Workspace", repoPaths: [fixture.root.path])
+        let created = await authority.execute(.init(
+            operationID: UUID(), origin: .appPresentation(windowID: 1), command: .createWorkspace(original)
+        ))
+        XCTAssertEqual(created.disposition, .applied)
+        let baseline = try XCTUnwrap(created.workspace)
+
+        let colored = try fixture.document(name: "Workspace", repoPaths: [fixture.root.path], color: "blue")
+        let appliedColor = await authority.execute(.init(
+            operationID: UUID(), expectedWorkspaceRevision: baseline.revisions.workingRevision,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+            command: .replaceWorkingDocument(colored)
+        ))
+        XCTAssertEqual(appliedColor.disposition, .applied)
+        let savedColor = await authority.execute(.init(
+            operationID: UUID(), expectedWorkspaceRevision: appliedColor.after?.workingRevision,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+            command: .saveWorkspaceDocument(workspaceID: fixture.workspaceID)
+        ))
+        XCTAssertEqual(savedColor.disposition, .applied)
+        let saved = try XCTUnwrap(savedColor.workspace)
+        XCTAssertNil(saved.revisions.dirtyRevision)
+        XCTAssertGreaterThan(saved.revisions.workingRevision, baseline.revisions.workingRevision)
+        XCTAssertEqual(try Data(contentsOf: original.fileURL), colored.documentBytes)
+        XCTAssertNotEqual(saved.document.contentDigest, baseline.document.contentDigest)
+        XCTAssertEqual(saved.document.executionContentDigest, baseline.document.executionContentDigest)
+        XCTAssertEqual(saved.executionRevision, baseline.executionRevision)
+
+        let withoutRoots = try fixture.document(name: "Workspace", color: "blue")
+        let removedRoots = await authority.execute(.init(
+            operationID: UUID(), expectedWorkspaceRevision: saved.revisions.workingRevision,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+            command: .replaceWorkingDocument(withoutRoots)
+        ))
+        XCTAssertEqual(removedRoots.disposition, .applied)
+        let edited = try XCTUnwrap(removedRoots.workspace)
+        XCTAssertNotEqual(edited.document.executionContentDigest, saved.document.executionContentDigest)
+        XCTAssertGreaterThan(edited.executionRevision, saved.executionRevision)
+    }
+
+    func testActiveAndStashedTabColorsDoNotChangeExecutionContent() throws {
+        let url = URL(fileURLWithPath: "/tmp/session-colors.json")
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let stashID = UUID()
+        let archivedID = UUID()
+        func document(active: String? = nil, stashed: String? = nil, prompt: String = "Saved") throws -> DomainWorkspaceDocument {
+            var tab: [String: Any] = ["id": tabID.uuidString, "promptText": "Active"]
+            var archived: [String: Any] = ["id": archivedID.uuidString, "promptText": prompt]
+            if let active { tab["color"] = active }
+            if let stashed { archived["color"] = stashed }
+            let object: [String: Any] = [
+                "id": workspaceID.uuidString, "name": "Colors", "repoPaths": [],
+                "composeTabs": [tab], "stashedTabs": [["id": stashID.uuidString, "tab": archived]]
+            ]
+            let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+            return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: url)
+        }
+
+        let baseline = try document()
+        for colored in try [document(active: "blue"), document(stashed: "future-id")] {
+            XCTAssertNotEqual(colored.contentDigest, baseline.contentDigest)
+            XCTAssertEqual(colored.executionContentDigest, baseline.executionContentDigest)
+        }
+        XCTAssertNotEqual(try document(stashed: "teal", prompt: "Changed").executionContentDigest, baseline.executionContentDigest)
+    }
+
     func testMetadataDecodeUsesDeterministicLegacyRecencyAndPreservesDocumentBytes() throws {
         let workspaceID = UUID()
         let fileURL = URL(fileURLWithPath: "/tmp/legacy-workspace.json")
@@ -443,7 +514,8 @@ private struct ActivationFixture {
         retiredInto: UUID? = nil,
         repoPaths: [String] = [],
         workspaceID: UUID? = nil,
-        fileURL: URL? = nil
+        fileURL: URL? = nil,
+        color: String? = nil
     ) throws -> DomainWorkspaceDocument {
         let workspaceID = workspaceID ?? self.workspaceID
         var object: [String: Any] = [
@@ -453,6 +525,7 @@ private struct ActivationFixture {
             "activeComposeTabID": contextID.uuidString
         ]
         if let retiredInto { object["consolidatedIntoWorkspaceID"] = retiredInto.uuidString }
+        if let color { object["color"] = color }
         return try DomainWorkspaceDocument.decode(
             documentBytes: JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
             fileURL: fileURL ?? root.appendingPathComponent("Workspaces/\(workspaceID.uuidString)/workspace.json")

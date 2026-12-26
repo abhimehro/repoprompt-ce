@@ -1,4 +1,5 @@
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 
 //
@@ -248,6 +249,18 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         )
     }
 
+    var contextBuilderSavedSelectionWarning: String? {
+        let agentRaw = profileSnapshot.contextBuilderAgentRaw
+        let modelRaw = agentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
+        guard let issue = AutoRecommendationEngine.contextBuilderSavedSelectionIssue(
+            agentRaw: agentRaw,
+            modelRaw: modelRaw,
+            availability: apiSettingsVM.contextBuilderRestorationAvailabilityContext
+        ) else { return nil }
+        let saved = [agentRaw, modelRaw].compactMap(\.self).joined(separator: " · ")
+        return "Saved choice: \(saved). \(issue) Context Builder can use a fallback without replacing the saved choice."
+    }
+
     var selectedContextBuilderSelection: AgentModelCatalog.NormalizedAgentSelection {
         let selectedAgentRaw = profileSnapshot.contextBuilderAgentRaw
         let selectedModelRaw = selectedAgentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
@@ -255,7 +268,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             agentRaw: selectedAgentRaw,
             modelRaw: selectedModelRaw,
             availability: availability,
-            surface: .headless
+            surface: .contextBuilder
         )
     }
 
@@ -328,7 +341,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         AgentRepromptModelPolicy.resolve(
             selection: repromptModelDraft.isEmpty ? nil : repromptModelDraft,
             currentProvider: repromptCurrentProvider(),
-            configured: apiSettingsVM.availableModels.filter { AgentRepromptModelPolicy.supportsSideCall($0) && $0.canStream }
+            configured: apiSettingsVM.availableModels
         )
     }
 
@@ -471,7 +484,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         settingsManager.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: mode)
         reloadScopedState()
         refresh()
-        postShouldRefresh(reason: "agent_models.inheritance_mode")
+        postShouldRefresh(reason: "agent_models.inheritance_mode", scope: .workspace(workspaceID))
     }
 
     // MARK: - Refresh
@@ -601,7 +614,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         settingsManager.copyAgentModelsProfile(from: .global, to: .workspace(workspaceID))
         reloadScopedState()
         refresh()
-        postShouldRefresh(reason: "agent_models.copy_global_to_workspace")
+        postShouldRefresh(reason: "agent_models.copy_global_to_workspace", scope: .workspace(workspaceID))
     }
 
     func copyWorkspaceSettingsToGlobal() {
@@ -609,7 +622,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         settingsManager.copyAgentModelsProfile(from: .workspace(workspaceID), to: .global)
         reloadScopedState()
         refresh()
-        postShouldRefresh(reason: "agent_models.copy_workspace_to_global")
+        postShouldRefresh(reason: "agent_models.copy_workspace_to_global", scope: .global)
     }
 
     // MARK: - Row-level Apply
@@ -741,7 +754,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         )
         reloadScopedState()
         refresh()
-        postShouldRefresh(reason: "agent_models.context_builder_model_parameter")
+        postShouldRefresh(reason: "agent_models.context_builder_model_parameter", scope: expectedScope)
     }
 
     /// The saved `.thinking` pin value for the current Context Builder selection, if any.
@@ -779,7 +792,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     func applyAllRecommendations(includePresetExposure: Bool = false) {
         guard showsRecommendationActions else { return }
-        guard workspaceID != nil else { return }
+        guard let workspaceID else { return }
+        let scope = editingScope
         isApplyingAll = true
 
         // Resolve every recommendation up front, then apply them to the live base inside one
@@ -828,10 +842,18 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             refresh()
         }
 
-        if includePresetExposure, let presetExposure = recommendations.mcpPresetExposure {
+        // Use the global preset state refreshed by the guarded write, even after a workspace edit.
+        let presetExposure = includePresetExposure ? recommendations.mcpPresetExposure : nil
+        if let presetExposure {
             engine.applyMCPPresetExposure(presetExposure)
         }
-        postRecommendationsDidApply(reason: "agent_models.apply_all_recommendations")
+        RecommendationApplyNotification.post(
+            sourceWorkspaceID: workspaceID,
+            agentModelsScope: mutatesProfile ? scope : nil,
+            includesPresetExposure: presetExposure != nil,
+            reason: "agent_models.apply_all_recommendations",
+            notificationCenter: notificationCenter
+        )
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             self?.isApplyingAll = false
         }
@@ -842,10 +864,10 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     func contextBuilderAgentModelMenuItems(windowID: Int) -> [StableMenuItem] {
         let selection = selectedContextBuilderSelection
         let expectedScope = editingScope
-        var items = AgentModelCatalog.selectableAgents(availability: availability, surface: .headless).map { agent in
+        var items = AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder).map { agent in
             AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
-                options: AgentModelCatalog.options(for: agent, availability: availability),
+                options: AgentModelCatalog.options(for: agent, availability: availability, surface: .contextBuilder),
                 selectedAgent: selection.agent,
                 selectedModelRaw: selection.modelRaw,
                 cursorSelections: contextBuilderModelParameters,
@@ -862,7 +884,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                     )
                     reloadScopedState()
                     refresh()
-                    postShouldRefresh(reason: "agent_models.context_builder_model_parameter")
+                    postShouldRefresh(reason: "agent_models.context_builder_model_parameter", scope: expectedScope)
                 },
                 onClearCursorParameter: { [weak self] option, identity in
                     guard let self else { return }
@@ -877,7 +899,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                     )
                     reloadScopedState()
                     refresh()
-                    postShouldRefresh(reason: "agent_models.context_builder_model_parameter")
+                    postShouldRefresh(reason: "agent_models.context_builder_model_parameter", scope: expectedScope)
                 }
             ) { [weak self] selectedAgent, selectedOption in
                 self?.setContextBuilderSelection(agent: selectedAgent, modelRaw: selectedOption.rawValue)
@@ -886,7 +908,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         AgentProviderSettingsMenuAction.appendStableMenuItem(
             to: &items,
             windowID: windowID,
-            availableAgents: AgentModelCatalog.selectableAgents(availability: availability, surface: .headless)
+            availableAgents: AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder)
         )
         return items
     }
@@ -1077,8 +1099,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// - adding a whole-profile write path that bypasses this method — which is why the old
     ///   `persistSelectedProfile` was deleted rather than given a scope parameter.
     ///
-    /// - Returns: `true` when the profile was written. Callers with follow-up side effects
-    ///   (notifications, preset exposure) must gate them on this.
+    /// - Returns: `true` when the live profile edit was accepted. Global UI edits are saved
+    ///   off the main actor. Callers with follow-up side effects must gate them on admission.
     @discardableResult
     private func updateSelectedProfile(
         reason: String,
@@ -1116,16 +1138,16 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
         switch liveScope {
         case .global:
-            settingsManager.setGlobalAgentModelsProfile(
+            guard settingsManager.globalSettingsStore.setGlobalAgentModelsProfileWithDeferredSave(
                 profile,
                 contextBuilderWriteIntent: contextBuilderWriteIntent
-            )
+            ) else { return false }
         case let .workspace(workspaceID):
             settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
         }
         reloadScopedState()
         refresh()
-        postShouldRefresh(reason: reason)
+        postShouldRefresh(reason: reason, scope: liveScope)
         return true
     }
 
@@ -1158,13 +1180,16 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         }
     }
 
-    private func postShouldRefresh(reason: String) {
+    private func postShouldRefresh(reason: String, scope: AgentModelsEditingScope) {
+        // A workspace switch before delivery must not redirect the accepted edit.
+        let sourceWorkspaceID = workspaceID
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            var userInfo: [String: Any] = ["reason": reason]
-            if let workspaceID {
-                userInfo["workspaceID"] = workspaceID
-            }
+            var userInfo = AgentModelsSettingsNotification.userInfo(
+                scope: scope,
+                sourceWorkspaceID: sourceWorkspaceID
+            )
+            userInfo["reason"] = reason
             notificationCenter.post(
                 name: .recommendationsShouldRefresh,
                 object: nil,

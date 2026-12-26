@@ -1,11 +1,13 @@
 import AppKit
 import KeyboardShortcuts
+import RepoPromptAgentRuntime
+import RepoPromptWorkspaceCore
 
 struct AgentChatOptionsMenuTarget: Equatable {
     let windowID: Int
     let workspaceID: UUID
     let tabID: UUID
-    let agentSessionID: UUID
+    let agentSessionID: UUID?
     let tabName: String
 }
 
@@ -27,6 +29,7 @@ enum AgentSessionHandoffPrompt {
 
     static func render(
         target: AgentChatOptionsMenuTarget,
+        agentSessionID: UUID,
         cliCommandName: String,
         instructions: String = ""
     ) -> String {
@@ -37,20 +40,34 @@ enum AgentSessionHandoffPrompt {
         Window ID: \(target.windowID)
         Workspace ID: \(target.workspaceID.uuidString)
         Context ID (compose tab): \(target.tabID.uuidString)
-        Agent session ID: \(target.agentSessionID.uuidString)
+        Agent session ID: \(agentSessionID.uuidString)
 
         MCP:
         1. Call `bind_context` with `{"op":"bind","window_id":\(target.windowID),"context_id":"\(target.tabID.uuidString)"}`.
-        2. Call `agent_manage` with `{"op":"extract_handoff","session_id":"\(target.agentSessionID.uuidString)"}`.
+        2. Call `agent_manage` with `{"op":"extract_handoff","session_id":"\(agentSessionID.uuidString)"}`.
         3. Consume the returned `<forked_session>` XML before continuing.
 
         CLI equivalent (`\(cliCommandName)`):
-        `\(cliCommandName) -w \(target.windowID) --context-id \(target.tabID.uuidString) -c agent_manage -j '{"op":"extract_handoff","session_id":"\(target.agentSessionID.uuidString)"}'`
+        `\(cliCommandName) -w \(target.windowID) --context-id \(target.tabID.uuidString) -c agent_manage -j '{"op":"extract_handoff","session_id":"\(agentSessionID.uuidString)"}'`
         """
         guard !instructions.isEmpty else {
             return prompt
         }
         return prompt + "\n\nAdditional instructions:\n" + instructions
+    }
+
+    static func render(
+        target: AgentChatOptionsMenuTarget,
+        cliCommandName: String,
+        instructions: String = ""
+    ) -> String? {
+        guard let agentSessionID = target.agentSessionID else { return nil }
+        return render(
+            target: target,
+            agentSessionID: agentSessionID,
+            cliCommandName: cliCommandName,
+            instructions: instructions
+        )
     }
 }
 
@@ -94,8 +111,10 @@ enum AgentChatShortcutAction: CaseIterable {
         switch self {
         case .pin: actions.togglePin(snapshot.target)
         case .rename: actions.rename(snapshot.target)
-        case .stash: actions.stash(snapshot.target)
-        case .handoff: actions.copyHandoffPrompt(snapshot.target)
+        case .stash:
+            if snapshot.target.agentSessionID != nil { actions.stash(snapshot.target) }
+        case .handoff:
+            if snapshot.target.agentSessionID != nil { actions.copyHandoffPrompt(snapshot.target) }
         case .copySessionID:
             if let target = snapshot.copySessionIDTarget { actions.copySessionID(target) }
         case .delete: actions.delete(snapshot.target)
@@ -110,6 +129,38 @@ struct AgentChatOptionsMenuActions {
     let copyHandoffPrompt: (AgentChatOptionsMenuTarget) -> Void
     let copySessionID: (AgentSessionCopyIDTarget) -> Void
     let delete: (AgentChatOptionsMenuTarget) -> Void
+    /// Toolbar actions outlive a workspace activation. Capture the checked colour and
+    /// its activation-bound setter together when building each menu.
+    var windowColorMenu: ((UUID) -> WindowColorMenu?)?
+
+    struct WindowColorMenu {
+        let current: WorkspaceColor?
+        let select: (WorkspaceColor?) -> Void
+    }
+}
+
+/// A plain closure-backed menu item for the `Color` submenu (no keyboard shortcut).
+private final class AgentChatColorMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    @MainActor
+    init(title: String, image: NSImage?, isSelected: Bool, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(performHandler(_:)), keyEquivalent: "")
+        target = self
+        self.image = image
+        state = isSelected ? .on : .off
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func performHandler(_ sender: NSMenuItem) {
+        _ = sender
+        handler()
+    }
 }
 
 private final class AgentChatOptionsMenuItem: NSMenuItem {
@@ -161,18 +212,23 @@ enum AgentChatOptionsMenuPresenter {
             shortcutName: .renameAgentSession,
             handler: { actions.rename(target) }
         ))
-        menu.addItem(AgentChatOptionsMenuItem(
-            title: "Stash",
-            symbolName: "tray.and.arrow.down",
-            shortcutName: .stashAgentSession,
-            handler: { actions.stash(target) }
-        ))
-        menu.addItem(AgentChatOptionsMenuItem(
-            title: "Handoff",
-            symbolName: "arrow.right.doc.on.clipboard",
-            shortcutName: .handoffAgentSession,
-            handler: { actions.copyHandoffPrompt(target) }
-        ))
+        if let colors = actions.windowColorMenu?(target.workspaceID) {
+            menu.addItem(colorMenuItem(title: "Window Color", current: colors.current, select: colors.select))
+        }
+        if target.agentSessionID != nil {
+            menu.addItem(AgentChatOptionsMenuItem(
+                title: "Stash",
+                symbolName: "tray.and.arrow.down",
+                shortcutName: .stashAgentSession,
+                handler: { actions.stash(target) }
+            ))
+            menu.addItem(AgentChatOptionsMenuItem(
+                title: "Handoff",
+                symbolName: "arrow.right.doc.on.clipboard",
+                shortcutName: .handoffAgentSession,
+                handler: { actions.copyHandoffPrompt(target) }
+            ))
+        }
         if let copySessionIDTarget = snapshot.copySessionIDTarget {
             menu.addItem(AgentChatOptionsMenuItem(
                 title: "Copy Session ID",
@@ -189,6 +245,36 @@ enum AgentChatOptionsMenuPresenter {
             handler: { actions.delete(target) }
         ))
         return menu
+    }
+
+    /// `Color ▸` with None and the Apple palette, a checkmark on the current choice.
+    private static func colorMenuItem(
+        title: String,
+        current: WorkspaceColor?,
+        select: @escaping (WorkspaceColor?) -> Void
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.image = current?.menuSwatchImage
+            ?? NSImage(systemSymbolName: "circle", accessibilityDescription: title)
+        let submenu = NSMenu(title: title)
+        submenu.autoenablesItems = false
+        submenu.addItem(AgentChatColorMenuItem(
+            title: "None",
+            image: NSImage(systemSymbolName: "circle", accessibilityDescription: "None"),
+            isSelected: current == nil,
+            handler: { select(nil) }
+        ))
+        submenu.addItem(.separator())
+        for color in WorkspaceColor.pickerColors(including: current) {
+            submenu.addItem(AgentChatColorMenuItem(
+                title: color.displayName,
+                image: color.menuSwatchImage,
+                isSelected: color == current,
+                handler: { select(color) }
+            ))
+        }
+        item.submenu = submenu
+        return item
     }
 
     static func popUp(

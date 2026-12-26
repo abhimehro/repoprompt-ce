@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 
@@ -36,7 +37,8 @@ final class AgentModeProviderBindingService {
             claudeEffortLevel: claudeEffortLevel,
             permissionProfile: permissionProfile,
             isSubagent: isSubagent,
-            externallyManagedReason: externallyManagedReason
+            externallyManagedReason: externallyManagedReason,
+            forPresentation: true
         )
     }
 
@@ -50,16 +52,13 @@ final class AgentModeProviderBindingService {
     /// Snapshots human-owned Codex capability preferences for a direct Agent Mode launch.
     /// MCP-related sessions remain restricted for their lifetime regardless of preference state.
     func codexCapabilitiesForLaunch(isMCPRelated: Bool) -> CodexCapabilitySettings {
-        guard !isMCPRelated,
-              let tools = preferences
-              .topLevelSettingsControlsBinding(providerID: .codex)
-              .codexTools
-        else { return .disabled }
+        guard !isMCPRelated else { return .disabled }
+        let defaults = preferences.defaults
         return CodexCapabilitySettings(
-            appsEnabled: tools.appsEnabled,
-            pluginsEnabled: tools.pluginsEnabled,
-            mcpElicitationEnabled: tools.mcpElicitationEnabled,
-            toolSuggestionsEnabled: tools.toolSuggestionsEnabled
+            appsEnabled: CodexAgentModeBooleanPreference.apps.isEnabled(defaults: defaults),
+            pluginsEnabled: CodexAgentModeBooleanPreference.plugins.isEnabled(defaults: defaults),
+            mcpElicitationEnabled: CodexAgentModeBooleanPreference.mcpElicitation.isEnabled(defaults: defaults),
+            toolSuggestionsEnabled: CodexAgentModeBooleanPreference.toolSuggestions.isEnabled(defaults: defaults)
         )
     }
 
@@ -154,7 +153,14 @@ final class AgentModeProviderBindingService {
         guard autoEditEnabled == false else { return nil }
 
         if agent == .codexExec {
-            guard CodexAgentToolPreferences.permissionLevel(defaults: preferences.defaults, secureStore: preferences.securePermissions) != .readOnly else { return nil }
+            let level: CodexAgentToolPreferences.PermissionLevel
+            if let store = preferences.securePermissions {
+                guard let document = store.presentationDocuments(for: .codex).codex else { return nil }
+                level = document.permissionLevel()
+            } else {
+                level = CodexAgentToolPreferences.permissionLevel(defaults: preferences.defaults)
+            }
+            guard level != .readOnly else { return nil }
             return AgentModeViewModel.AutoEditPermissionGuidance(
                 provider: .codex,
                 message: "Codex sandbox allows file edits — set Read Only",
@@ -164,7 +170,14 @@ final class AgentModeProviderBindingService {
         }
 
         if agent.usesClaudeTooling {
-            guard ClaudeAgentToolPreferences.permissionLevel(defaults: preferences.defaults, secureStore: preferences.securePermissions) != .requireApproval else { return nil }
+            let level: ClaudeAgentToolPreferences.PermissionLevel
+            if let store = preferences.securePermissions {
+                guard let document = store.presentationDocuments(for: .claude).claude else { return nil }
+                level = document.permissionLevel()
+            } else {
+                level = ClaudeAgentToolPreferences.permissionLevel(defaults: preferences.defaults)
+            }
+            guard level != .requireApproval else { return nil }
             return AgentModeViewModel.AutoEditPermissionGuidance(
                 provider: .claude,
                 message: "Claude sandbox allows file edits — set Require Approval",
@@ -210,43 +223,13 @@ final class AgentModeProviderBindingService {
             switch providerID {
             case .codex:
                 codexCoordinator.handleToolPreferencesChanged(for: session)
-            case .claude:
-                // Claude launch settings are revalidated immediately before dispatch.
-                // Avoid an eager untracked shutdown that could race a newly started run.
+            case .claude, .antigravity:
+                // The execution host observes live permission changes for these providers.
                 break
-            case .openCode, .antigravity:
-                let runtime = runtimePermission(for: session.selectedAgent, profile: session.permissionProfile)
-                guard let sessionModeID = runtime.acpSessionModeID,
-                      session.runState.isActive,
-                      let controller = session.acpController else { continue }
-                Task { @MainActor in
-                    let providerName = session.selectedAgent.displayName
-                    if AgentRuntimeProviderService.enableDebugLogging { print("[ACP-Runner] tab=\(session.tabID) applying \(providerName) session mode=\(sessionModeID)") }
-                    do {
-                        await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
-                        try await controller.setSessionMode(sessionModeID)
-                        if runtime.acceptsPendingACPApprovalWhenActivated, let pendingApproval = session.pendingApproval {
-                            await controller.respondToPermissionRequest(id: pendingApproval.requestID.displayValue, decision: .acceptForSession)
-                        }
-                    } catch {
-                        if AgentRuntimeProviderService.enableDebugLogging { print("[ACP-Runner] tab=\(session.tabID) failed to apply \(providerName) session mode=\(sessionModeID) error=\(error.localizedDescription)") }
-                    }
-                    if session.tabID == currentTabID {
-                        updateActiveBindings(session)
-                    }
-                }
-            case .cursor:
-                let runtime = runtimePermission(for: session.selectedAgent, profile: session.permissionProfile)
-                guard session.runState.isActive, let controller = session.acpController else { continue }
-                Task { @MainActor in
-                    await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
-                    if runtime.autoApproveAllACPToolPermissions, let pendingApproval = session.pendingApproval {
-                        await controller.respondToPendingPermissionRequestForFullAccess(id: pendingApproval.requestID.displayValue)
-                    }
-                    if session.tabID == currentTabID {
-                        updateActiveBindings(session)
-                    }
-                }
+            case .openCode, .cursor:
+                applyLiveACPPermissionPreferences(
+                    to: session, currentTabID: currentTabID, updateActiveBindings: updateActiveBindings
+                )
             case .grokBuild, .devin:
                 // These providers take their permission level as a launch-time CLI flag
                 // (`--always-approve` / `--permission-mode`); it applies to newly launched
@@ -260,6 +243,115 @@ final class AgentModeProviderBindingService {
             updateActiveBindings(active)
         } else if shouldRefreshGuidance {
             refreshGuidance()
+        }
+    }
+
+    private func applyLiveACPPermissionPreferences(
+        to session: AgentTabSession, currentTabID: UUID?,
+        updateActiveBindings: @escaping (AgentTabSession) -> Void
+    ) {
+        guard session.runState.isActive, let controller = session.acpController else { return }
+        let agent = session.selectedAgent
+        let profile = session.permissionProfile
+        let runtime = runtimePermission(for: agent, profile: profile)
+        let attempt = session.activeRunAttemptID
+        let binding = session.bindingTransitionGeneration
+        let runID = session.runID
+        let ownsRun: @MainActor @Sendable () -> Bool = { [weak session, weak controller] in
+            guard let session, let controller else { return false }
+            return session.runState.isActive && session.acpController === controller
+                && session.activeRunAttemptID == attempt && session.runID == runID
+                && session.bindingTransitionGeneration == binding && session.selectedAgent == agent
+        }
+        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak session] in
+            guard let self, let session, !Task.isCancelled, ownsRun() else { return false }
+            return session.permissionProfile == profile && runtimePermission(for: agent, profile: profile) == runtime
+        }
+        Task { @MainActor in
+            guard isCurrent() else { return }
+            do {
+                if agent == .openCode {
+                    guard let mode = runtime.acpSessionModeID else { return }
+                    await controller.setAutoApproveAllToolPermissions(false)
+                    guard isCurrent() else { return }
+                    try await controller.setSessionMode(mode)
+                } else {
+                    await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
+                }
+                guard isCurrent() else { return }
+                if runtime.acceptsPendingACPApprovalWhenActivated {
+                    for request in session.pendingApprovals {
+                        guard isCurrent() else { return }
+                        guard case .acp = request.requestID else { continue }
+                        let replied = await controller.respondToPendingPermissionAfterModeChange(
+                            id: request.requestID.displayValue, expectedID: request.id
+                        ) {
+                            await MainActor.run { isCurrent() && session.pendingApprovals.contains(request) }
+                        }
+                        guard ownsRun() else { return }
+                        if replied, session.pendingApprovals.contains(request), session.removePendingApproval(id: request.id) != nil {
+                            AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                        }
+                    }
+                }
+            } catch {
+                if AgentRuntimeProviderService.enableDebugLogging {
+                    print("[ACP-Runner] Failed to update \(agent.displayName) permissions: \(error.localizedDescription)")
+                }
+            }
+            if isCurrent(), session.tabID == currentTabID { updateActiveBindings(session) }
+        }
+    }
+
+    func antigravityFullAccessAuthority(for profile: AgentProviderPermissionProfile) -> @Sendable () -> Bool {
+        if profile == .userConfigured, let secureStore = preferences.securePermissions {
+            return { secureStore.cachedAntigravityAllowsFullAccess() }
+        }
+        let allows = runtimePermission(for: .antigravity, profile: profile).autoApproveAllACPToolPermissions
+        return { allows }
+    }
+
+    func applyAntigravityPermissionPreferences(
+        to session: AgentTabSession,
+        scope: AgentSessionRuntimeStore.Scope,
+        membership: AgentSessionRuntimeStore.MembershipIdentity,
+        allowPrivilegeIncrease: Bool
+    ) {
+        guard let controller = session.acpController else { return }
+        let profile = session.permissionProfile
+        let runtime = runtimePermission(for: .antigravity, profile: profile)
+        guard let sessionModeID = runtime.acpSessionModeID else { return }
+        controller.updateAntigravityFullAccessAuthority(
+            antigravityFullAccessAuthority(for: profile), allowPrivilegeIncrease: allowPrivilegeIncrease
+        )
+        let updateID = UUID()
+        session.antigravityPermissionUpdateID = updateID
+        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak scope, weak session, weak controller] in
+            guard let self, let scope, let session, let controller,
+                  scope.holds(membership, for: session),
+                  session.antigravityPermissionUpdateID == updateID,
+                  session.selectedAgent == .antigravity, session.acpController === controller,
+                  session.permissionProfile == profile,
+                  runtimePermission(for: .antigravity, profile: profile) == runtime
+            else { return false }
+            if allowPrivilegeIncrease, runtime.autoApproveAllACPToolPermissions {
+                guard session.runState.isActive, scope.membership(of: session)?.permitsBindingPreparation == true,
+                      scope.executableHost?.route.isClosing == false
+                else { return false }
+            }
+            return true
+        }
+        Task { @MainActor in
+            do {
+                try await controller.applyAntigravityPermissionMode(
+                    sessionModeID, yolo: runtime.autoApproveAllACPToolPermissions,
+                    allowPrivilegeIncrease: allowPrivilegeIncrease, isCurrent: isCurrent
+                )
+            } catch {
+                if AgentRuntimeProviderService.enableDebugLogging {
+                    print("[ACP-Runner] Antigravity permission mode update failed: \(error.localizedDescription)")
+                }
+            }
         }
     }
 

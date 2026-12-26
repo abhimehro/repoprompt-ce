@@ -46,17 +46,21 @@ final class AgentChatTitleClusterModel: ObservableObject {
 
 struct AgentChatTitleClusterView: View {
     @ObservedObject var model: AgentChatTitleClusterModel
+    let workspaceAccent: WorkspaceAccentModel
     let menuSnapshot: () -> AgentChatOptionsMenuSnapshot?
     let menuActions: AgentChatOptionsMenuActions
 
     var body: some View {
         HStack(spacing: 4) {
+            WorkspaceTitleColorDot(model: workspaceAccent)
+
             Text(model.state.title)
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: 520)
                 .accessibilityIdentifier("AgentChatTitle")
+                .modifier(WorkspaceTitleColorMenu(model: workspaceAccent))
 
             if model.state.showsChatOptions {
                 AgentChatOptionsMenuButton(

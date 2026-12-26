@@ -2,7 +2,9 @@ import Cocoa
 import Combine
 import Darwin
 import Logging
+import RepoPromptAgentRuntime
 import RepoPromptProcess
+import RepoPromptSettingsCore
 import Sparkle
 import SwiftUI
 
@@ -29,6 +31,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             RunLoop.main.perform(inModes: [.common, .modalPanel]) { NSApp.terminate(nil) }
         }
     )
+    private var launchActivityToken: NSObjectProtocol?
+    private var launchActivityReleaseTask: Task<Void, Never>?
     private let dockMenuController = DockMenuController()
     /// The app delegate retains signal routing so its Dispatch sources remain active for the
     /// entire application lifetime.
@@ -128,25 +132,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         return task
     }
 
-    #if DEBUG
-        func setGlobalMCPRegistrationOperationForTesting(
-            _ operation: @escaping GlobalMCPRegistrationOperation
-        ) {
-            precondition(domainRuntimeStartupTask == nil, "Registration operation must be injected before startup")
-            globalMCPRegistrationOperation = operation
-        }
-
-        func setDomainRuntimeShutdownOperationForTesting(
-            _ operation: @escaping DomainRuntimeShutdownOperation
-        ) {
-            domainRuntimeShutdownOperation = operation
-        }
-
-        func shutdownDomainRuntimeForTerminationForTesting() async {
-            await shutdownDomainRuntimeForTermination()
-        }
-    #endif
-
     // MARK: - NSApplicationDelegate
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -169,9 +154,44 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+            FontScalePerfDiagnostics.installDesignSystemHook()
+            AgentTextDerivationPerfDiagnostics.installDesignSystemHook()
+        #endif
+        // Keep macOS App Nap / RunningBoard from throttling cold-launch window attachment,
+        // session restoration, and initial workspace catalog projection when launched
+        // unfocused or in the background. Release on termination or after 15 seconds.
+        beginColdLaunchActivity()
+
         // The notification delegate must be installed before launch finishes so a click that launched
         // the app is delivered. This does not prompt for authorization (that stays in didFinishLaunching).
         NotificationService.shared.installDelegate()
+    }
+
+    private func beginColdLaunchActivity() {
+        guard launchActivityToken == nil else { return }
+        launchActivityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "RepoPrompt cold-launch readiness"
+        )
+        launchActivityReleaseTask?.cancel()
+        launchActivityReleaseTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(15))
+            } catch {
+                return
+            }
+            self?.endColdLaunchActivity()
+        }
+    }
+
+    private func endColdLaunchActivity() {
+        launchActivityReleaseTask?.cancel()
+        launchActivityReleaseTask = nil
+        if let token = launchActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            launchActivityToken = nil
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -203,6 +223,15 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Start the runtime and publish both application-scoped MCP services before
         // any connection can report a complete catalog. Readiness is observation-only.
         startGlobalMCPServiceRegistration()
+        // Only initialize Remote Gateway on launch when the user has explicitly opted in,
+        // and defer it off the synchronous launch critical path so Keychain and
+        // ServiceManagement XPC never stall initial window readiness.
+        if RemoteGatewayController.isEnabledInDefaults() {
+            Task { @MainActor in
+                guard RemoteGatewayController.isEnabledInDefaults() else { return }
+                WindowStatesManager.shared.configureRemoteGateway()
+            }
+        }
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
             // Request notification authorization
             Task {
@@ -243,8 +272,21 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // Keep the app running if we intentionally backgrounded the last window.
-        !MCPBackgroundModeCoordinator.shared.isBackgrounded
+        Self.shouldTerminateAfterLastWindowClosed(isBackgrounded: MCPBackgroundModeCoordinator.shared.isBackgrounded)
+    }
+
+    static func shouldTerminateAfterLastWindowClosed(isBackgrounded: Bool) -> Bool {
+        !isBackgrounded && !hasUnsettledAgentExecution()
+    }
+
+    /// Closing the last presenter is not Quit. A terminal run state does not acknowledge
+    /// provider teardown, durable save, recovery, or release of the originating resources.
+    static func hasUnsettledAgentExecution(store: AgentSessionRuntimeStore? = nil) -> Bool {
+        let store = store ?? .shared
+        if store.retainedDrains.contains(where: { $0.outcome != .released }) { return true }
+        return store.retainedExecutionHosts.contains { host in
+            host.scope.hasPendingHostEffects || host.scope.sessions.values.contains { !host.scope.settlement(for: $0).isSettled }
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -266,15 +308,19 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // This stops SwiftUI from trying to update views with deallocated objects
         // during the shutdown sequence (fixes EXC_BAD_ACCESS in ObservationRegistrar).
         WindowStatesManager.shared.signalTermination()
+        GlobalSettingsStore.shared.freezeDeferredProfileSavesForTermination()
         ProcessTermination.beginAppTerminationFastPath()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
         // Synchronous oversight freeze, before any async teardown can run: quitting closes every
         // window, and an unfrozen bridge would treat that cascade as ordinary lifecycle and delete
         // exactly the saved oversight the next launch is supposed to restore.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        endColdLaunchActivity()
+        WindowStatesManager.shared.initializedRemoteGatewayController?.stop()
     }
 
     private func prepareForTermination() async {
+        async let profileSaveSettlement: Void = GlobalSettingsStore.shared.settleDeferredProfileSavesForTermination()
         if !AppLaunchConfiguration.current.suppressesWindowPersistence {
             await WindowStatesManager.shared.persistWindowSessionImmediately(reason: "appShouldTerminate")
         }
@@ -306,6 +352,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         await shutdownDomainRuntimeForTermination()
         guard !Task.isCancelled else { return }
         await NotificationService.shared.prepareForTermination()
+        await profileSaveSettlement
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -319,9 +366,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
-        if !AppLaunchConfiguration.current.suppressesWindowPersistence {
-            WindowStatesManager.shared.persistWindowSession(reason: "appWillTerminate")
-        }
+        endColdLaunchActivity()
+        WindowStatesManager.shared.initializedRemoteGatewayController?.stop()
     }
 
     // MARK: - App Teardown

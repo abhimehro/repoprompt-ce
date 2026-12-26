@@ -8,6 +8,16 @@ import PackageDescription
 // Sentry testing.
 let environment = ProcessInfo.processInfo.environment
 let sentryEnabled = environment["REPOPROMPT_ENABLE_SENTRY"] == "1"
+let remoteNetworkingLocalPath = environment["REPOPROMPT_REMOTE_NETWORKING_PATH"]
+let remoteNetworkingPackage = remoteNetworkingLocalPath == nil ? "repoprompt-remote" : "RepoPromptRemoteNetworking"
+let remoteNetworking: Package.Dependency = if let remoteNetworkingLocalPath {
+    .package(name: remoteNetworkingPackage, path: remoteNetworkingLocalPath)
+} else {
+    .package(
+        url: "https://github.com/repoprompt/repoprompt-remote.git",
+        revision: "d34e2f500890ede9e5447675aac176f402f50f8d"
+    )
+}
 
 var packageDependencies: [Package.Dependency] = [
     .package(url: "https://github.com/apple/swift-log.git", exact: "1.6.3"),
@@ -36,15 +46,17 @@ var packageDependencies: [Package.Dependency] = [
     .package(url: "https://github.com/tree-sitter/tree-sitter-php.git", exact: "0.24.2"),
     .package(url: "https://github.com/jamesrochabrun/SwiftAnthropic", revision: "b7d030cd7453f314c780f5492385f73d704cbd5d"),
     .package(url: "https://github.com/repoprompt/SwiftOpenAI", revision: "1211782eb337e7968124448a20d9260df1952012"),
-    .package(path: "Vendor/UniversalCharsetDetection"),
     .package(url: "https://github.com/loopwork-ai/JSONSchema.git", exact: "1.3.0"),
     .package(url: "https://github.com/loopwork-ai/ontology.git", exact: "0.6.0"),
     .package(url: "https://github.com/getsentry/sentry-cocoa", exact: "9.17.1"),
-    .package(path: "Packages/RepoPromptAgentProviders")
+    remoteNetworking
 ]
 
 var repoPromptAppDependencies: [Target.Dependency] = [
+    "RepoPromptSettingsUI",
+    "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
+    "RepoPromptMCPToolOutput",
     "RepoPromptClaudeProvider",
     "RepoPromptAgentProviderContracts",
     "RepoPromptHTTPProviders",
@@ -53,6 +65,7 @@ var repoPromptAppDependencies: [Target.Dependency] = [
     "RepoPromptAIContracts",
     "RepoPromptWorkspaceContext",
     "RepoPromptDomainRuntime",
+    "RepoPromptAgentRuntime",
     "RepoPromptFoundation",
     "RepoPromptProcess",
     "RepoPromptInstrumentation",
@@ -66,6 +79,7 @@ var repoPromptAppDependencies: [Target.Dependency] = [
     "RepoPromptRegexCore",
     "RepoPromptWorkspaceCore",
     "RepoPromptShared",
+    .product(name: "RepoPromptRemoteProtocol", package: remoteNetworkingPackage),
     "RepoPromptC", "CSwiftPCRE2",
     "Sparkle",
     .product(name: "Logging", package: "swift-log"),
@@ -75,11 +89,12 @@ var repoPromptAppDependencies: [Target.Dependency] = [
     .product(name: "MCP", package: "swift-sdk"),
     .product(name: "SwiftAnthropic", package: "SwiftAnthropic"),
     .product(name: "SwiftOpenAI", package: "SwiftOpenAI"),
-    .product(name: "UniversalCharsetDetection", package: "UniversalCharsetDetection"),
-    .product(name: "Cuchardet", package: "UniversalCharsetDetection"),
+    "UniversalCharsetDetection",
+    "Cuchardet",
     .product(name: "JSONSchema", package: "JSONSchema"),
     .product(name: "Ontology", package: "ontology"),
-    .product(name: "RepoPromptClaudeCompatibleProvider", package: "RepoPromptAgentProviders")
+    "RepoPromptClaudeCompatibleProvider",
+    .product(name: "RepoPromptRemoteNetworking", package: remoteNetworkingPackage)
 ]
 
 var repoPromptAppSwiftSettings: [SwiftSetting] = [
@@ -92,7 +107,10 @@ var repoPromptSettingsCoreSwiftSettings: [SwiftSetting] = [
 ]
 
 var repoPromptTestDependencies: [Target.Dependency] = [
+    "RepoPromptSettingsUI",
+    "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
+    "RepoPromptMCPToolOutput",
     "RepoPromptClaudeProvider",
     "RepoPromptAgentProviderContracts",
     "RepoPromptHTTPProviders",
@@ -100,6 +118,7 @@ var repoPromptTestDependencies: [Target.Dependency] = [
     "RepoPromptCodexProvider",
     "RepoPromptAIContracts",
     "RepoPromptApp",
+    .product(name: "RepoPromptRemoteProtocol", package: remoteNetworkingPackage),
     "RepoPromptWorkspaceContext",
     "RepoPromptWorkspaceContextTestSupport",
     "RepoPromptFoundation",
@@ -112,15 +131,25 @@ var repoPromptTestDependencies: [Target.Dependency] = [
     "RepoPromptSettingsCore",
     "RepoPromptProviderQuota",
     "RepoPromptDomainRuntime",
+    "RepoPromptAgentRuntime",
     "RepoPromptCodeMapCore",
     "RepoPromptMCPCore",
     "RepoPromptShared",
     "RepoPromptTestSupport",
+    "RepoPromptTestSandboxPreflight",
     "RepoPromptWorkspaceCore",
     .product(name: "Markdown", package: "swift-markdown")
 ]
 
 var repoPromptTestSwiftSettings: [SwiftSetting] = [
+    .define("DEBUG", .when(configuration: .debug))
+]
+
+var repoPromptSentryTestDependencies: [Target.Dependency] = [
+    "RepoPromptApp"
+]
+
+var repoPromptSentryTestSwiftSettings: [SwiftSetting] = [
     .define("DEBUG", .when(configuration: .debug))
 ]
 
@@ -133,8 +162,8 @@ if sentryEnabled {
     repoPromptAppDependencies.append(sentryDependency)
     repoPromptAppSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
     repoPromptSettingsCoreSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
-    repoPromptTestDependencies.append(sentryDependency)
-    repoPromptTestSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
+    repoPromptSentryTestDependencies.append(sentryDependency)
+    repoPromptSentryTestSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
 }
 
 let swift6LanguageMode: [SwiftSetting] = [
@@ -146,7 +175,10 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "RepoPrompt", targets: ["RepoPrompt"]),
-        .executable(name: "repoprompt-mcp", targets: ["RepoPromptMCP"])
+        .executable(name: "repoprompt-mcp", targets: ["RepoPromptMCP"]),
+        .executable(name: "repoprompt-iroh-spike", targets: ["RepoPromptIrohSpikeMac"]),
+        .library(name: "RepoPromptCodeMap", targets: ["RepoPromptCodeMapCore"]),
+        .library(name: "RepoPromptRegex", targets: ["RepoPromptRegexCore"])
     ],
     dependencies: packageDependencies,
     targets: [
@@ -154,6 +186,12 @@ let package = Package(
             name: "RepoPrompt",
             dependencies: ["RepoPromptApp"],
             path: "Sources/RepoPromptExecutable"
+        ),
+        // The app and nested provider package compile the same provider source.
+        .target(
+            name: "RepoPromptClaudeCompatibleProvider",
+            path: "Packages/RepoPromptAgentProviders/Sources/RepoPromptClaudeCompatibleProvider",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug)), .swiftLanguageMode(.v5)]
         ),
         .target(
             name: "RepoPromptClaudeProvider",
@@ -164,7 +202,7 @@ let package = Package(
                 "RepoPromptFoundation",
                 "RepoPromptProcess",
                 "RepoPromptProviderQuota",
-                .product(name: "RepoPromptClaudeCompatibleProvider", package: "RepoPromptAgentProviders")
+                "RepoPromptClaudeCompatibleProvider"
             ],
             path: "Sources/RepoPromptClaudeProvider"
         ),
@@ -176,12 +214,14 @@ let package = Package(
         .target(
             name: "RepoPromptAgentProviderContracts",
             dependencies: ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptProviderQuota"],
-            path: "Sources/RepoPromptAgentProviderContracts"
+            path: "Sources/RepoPromptAgentProviderContracts",
+            swiftSettings: swift6LanguageMode
         ),
         .testTarget(
             name: "RepoPromptAgentProviderContractsTests",
             dependencies: ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime"],
-            path: "Tests/RepoPromptAgentProviderContractsTests"
+            path: "Tests/RepoPromptAgentProviderContractsTests",
+            swiftSettings: swift6LanguageMode
         ),
         .target(
             name: "RepoPromptHTTPProviders",
@@ -203,7 +243,7 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptCodexProvider",
-            dependencies: ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
+            dependencies: ["CCodexZstdDecoder", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
             path: "Sources/RepoPromptCodexProvider",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
@@ -226,12 +266,14 @@ let package = Package(
         .target(
             name: "RepoPromptAIContracts",
             dependencies: [],
-            path: "Sources/RepoPromptAIContracts"
+            path: "Sources/RepoPromptAIContracts",
+            swiftSettings: swift6LanguageMode
         ),
         .testTarget(
             name: "RepoPromptAIContractsTests",
             dependencies: ["RepoPromptAIContracts"],
-            path: "Tests/RepoPromptAIContractsTests"
+            path: "Tests/RepoPromptAIContractsTests",
+            swiftSettings: swift6LanguageMode
         ),
         .target(
             name: "RepoPromptProviderQuota",
@@ -244,6 +286,41 @@ let package = Package(
             dependencies: ["RepoPromptProviderQuota"],
             path: "Tests/RepoPromptProviderQuotaTests",
             swiftSettings: swift6LanguageMode
+        ),
+        .target(
+            name: "RepoPromptAgentRuntime",
+            dependencies: [
+                "RepoPromptACPProviders",
+                "RepoPromptAgentProviderContracts",
+                "RepoPromptAIContracts",
+                "RepoPromptCodexProvider",
+                "RepoPromptDomainRuntime",
+                "RepoPromptFoundation",
+                "RepoPromptInstrumentation",
+                "RepoPromptPersistence",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptVCS"
+            ],
+            path: "Sources/RepoPromptAgentRuntime",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .testTarget(
+            name: "RepoPromptAgentRuntimeTests",
+            dependencies: [
+                "RepoPromptACPProviders",
+                "RepoPromptAgentProviderContracts",
+                "RepoPromptAgentRuntime",
+                "RepoPromptAIContracts",
+                "RepoPromptCodexProvider",
+                "RepoPromptDomainRuntime",
+                "RepoPromptInstrumentation",
+                "RepoPromptPersistence",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptVCS"
+            ],
+            path: "Tests/RepoPromptAgentRuntimeTests"
         ),
         .target(
             name: "RepoPromptDomainRuntime",
@@ -268,7 +345,7 @@ let package = Package(
                 "RepoPromptCodeMapCore"
             ],
             path: "Sources/RepoPromptFoundation",
-            swiftSettings: [
+            swiftSettings: swift6LanguageMode + [
                 .define("DEBUG", .when(configuration: .debug))
             ]
         ),
@@ -276,7 +353,7 @@ let package = Package(
             name: "RepoPromptProcess",
             dependencies: ["RepoPromptFoundation", "RepoPromptShared"],
             path: "Sources/RepoPromptProcess",
-            swiftSettings: [
+            swiftSettings: swift6LanguageMode + [
                 .define("DEBUG", .when(configuration: .debug))
             ]
         ),
@@ -287,20 +364,48 @@ let package = Package(
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
+            name: "Cuchardet",
+            path: "Vendor/UniversalCharsetDetection/Sources/Cuchardet",
+            publicHeadersPath: "include"
+        ),
+        .target(
+            name: "UniversalCharsetDetection",
+            dependencies: ["Cuchardet"],
+            path: "Vendor/UniversalCharsetDetection/Sources/UniversalCharsetDetection",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .target(
             name: "RepoPromptFileSystem",
-            dependencies: ["RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptWorkspaceCore", "RepoPromptC", .product(name: "UniversalCharsetDetection", package: "UniversalCharsetDetection"), .product(name: "Cuchardet", package: "UniversalCharsetDetection")],
+            dependencies: ["RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptWorkspaceCore", "RepoPromptC", "UniversalCharsetDetection", "Cuchardet"],
             path: "Sources/RepoPromptFileSystem",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .testTarget(
             name: "RepoPromptVCSTests",
-            dependencies: ["RepoPromptVCS"],
+            dependencies: [
+                "RepoPromptVCS",
+                "RepoPromptDomainRuntime",
+                "RepoPromptFileSystem",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptTestSupport",
+                "RepoPromptWorkspaceCore"
+            ],
             path: "Tests/RepoPromptVCSTests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
             name: "RepoPromptVCS",
-            dependencies: ["RepoPromptFoundation", "RepoPromptProcess", "RepoPromptInstrumentation", "RepoPromptDomainRuntime", "RepoPromptFileSystem", "RepoPromptWorkspaceCore"],
+            dependencies: [
+                "RepoPromptFoundation",
+                "RepoPromptProcess",
+                "RepoPromptInstrumentation",
+                "RepoPromptDomainRuntime",
+                "RepoPromptFileSystem",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptWorkspaceCore"
+            ],
             path: "Sources/RepoPromptVCS",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
@@ -331,7 +436,7 @@ let package = Package(
         .target(
             name: "RepoPromptSecureStorage",
             path: "Sources/RepoPromptSecureStorage",
-            swiftSettings: [
+            swiftSettings: swift6LanguageMode + [
                 .define("DEBUG", .when(configuration: .debug))
             ]
         ),
@@ -339,14 +444,15 @@ let package = Package(
             name: "RepoPromptInstrumentation",
             dependencies: ["RepoPromptFoundation", "RepoPromptShared"],
             path: "Sources/RepoPromptInstrumentation",
-            swiftSettings: [
+            swiftSettings: swift6LanguageMode + [
                 .define("DEBUG", .when(configuration: .debug))
             ]
         ),
         .target(
             name: "RepoPromptWorkspaceCore",
             dependencies: [.product(name: "SystemPackage", package: "swift-system")],
-            path: "Sources/RepoPromptWorkspaceCore"
+            path: "Sources/RepoPromptWorkspaceCore",
+            swiftSettings: swift6LanguageMode
         ),
         .target(
             name: "RepoPromptRegexCore",
@@ -405,8 +511,8 @@ let package = Package(
             name: "RepoPromptWorkspaceContextTests",
             dependencies: [
                 "RepoPromptWorkspaceContext", "RepoPromptWorkspaceContextTestSupport",
-                "RepoPromptCodeMapCore", "RepoPromptFileSystem", "RepoPromptFoundation",
-                "RepoPromptPersistence", "RepoPromptWorkspaceCore"
+                "RepoPromptCodeMapCore", "RepoPromptDomainRuntime", "RepoPromptFileSystem", "RepoPromptFoundation",
+                "RepoPromptPersistence", "RepoPromptTestSupport", "RepoPromptVCS", "RepoPromptWorkspaceCore"
             ],
             path: "Tests/RepoPromptWorkspaceContextTests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
@@ -419,13 +525,82 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log")
             ],
             path: "Sources/RepoPromptMCPServer",
-            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+            swiftSettings: swift6LanguageMode + [.define("DEBUG", .when(configuration: .debug))]
         ),
         .testTarget(
             name: "RepoPromptMCPServerTests",
             dependencies: ["RepoPromptMCPServer", "RepoPromptDomainRuntime", "RepoPromptShared", "RepoPromptInstrumentation", .product(name: "MCP", package: "swift-sdk"), .product(name: "Logging", package: "swift-log")],
             path: "Tests/RepoPromptMCPServerTests",
+            swiftSettings: swift6LanguageMode + [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .target(name: "CCodexZstdDecoder", path: "Vendor/Zstandard"),
+        .target(
+            name: "RepoPromptDesignSystem",
+            dependencies: [
+                "RepoPromptC",
+                "RepoPromptInstrumentation",
+                "RepoPromptSettingsCore",
+                .product(name: "Markdown", package: "swift-markdown")
+            ],
+            path: "Sources/RepoPromptDesignSystem",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .testTarget(
+            name: "RepoPromptDesignSystemTests",
+            dependencies: [
+                "RepoPromptDesignSystem",
+                .product(name: "Markdown", package: "swift-markdown")
+            ],
+            path: "Tests/RepoPromptDesignSystemTests",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .target(
+            name: "RepoPromptSettingsUI",
+            dependencies: [
+                "RepoPromptDesignSystem",
+                "RepoPromptSettingsCore",
+                "RepoPromptSecureStorage"
+            ],
+            path: "Sources/RepoPromptSettingsUI",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .testTarget(
+            name: "RepoPromptSettingsUITests",
+            dependencies: [
+                "RepoPromptSettingsUI",
+                "RepoPromptSecureStorage"
+            ],
+            path: "Tests/RepoPromptSettingsUITests",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .target(
+            name: "RepoPromptMCPToolOutput",
+            dependencies: [
+                "RepoPromptACPProviders",
+                "RepoPromptAIContracts",
+                "RepoPromptDomainRuntime",
+                "RepoPromptFileSystem",
+                "RepoPromptFoundation",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptWorkspaceContext",
+                .product(name: "MCP", package: "swift-sdk")
+            ],
+            path: "Sources/RepoPromptMCPToolOutput",
+            swiftSettings: swift6LanguageMode + [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .testTarget(
+            name: "RepoPromptMCPToolOutputTests",
+            dependencies: [
+                "RepoPromptMCPToolOutput",
+                "RepoPromptDomainRuntime",
+                "RepoPromptFileSystem",
+                "RepoPromptFoundation",
+                "RepoPromptWorkspaceContext",
+                .product(name: "MCP", package: "swift-sdk")
+            ],
+            path: "Tests/RepoPromptMCPToolOutputTests",
+            swiftSettings: swift6LanguageMode + [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
             name: "RepoPromptApp",
@@ -439,6 +614,13 @@ let package = Package(
             path: "Sources/RepoPromptMCP",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
+        .executableTarget(
+            name: "RepoPromptIrohSpikeMac",
+            dependencies: [
+                .product(name: "RepoPromptRemoteNetworking", package: remoteNetworkingPackage)
+            ],
+            path: "Spikes/IrohTransportSpikeMac"
+        ),
         .target(
             name: "RepoPromptMCPCore",
             dependencies: ["RepoPromptShared", "RepoPromptDomainRuntime", "RepoPromptCodeMapCore", "RepoPromptProcess", "RepoPromptVCS", "RepoPromptC", .product(name: "Logging", package: "swift-log"), .product(name: "MCP", package: "swift-sdk"), .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"), .product(name: "SystemPackage", package: "swift-system")],
@@ -447,6 +629,7 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptShared",
+            dependencies: [.product(name: "RepoPromptRemoteProtocol", package: remoteNetworkingPackage)],
             path: "Sources/RepoPromptShared",
             swiftSettings: swift6LanguageMode + [
                 .define("DEBUG", .when(configuration: .debug))
@@ -471,6 +654,7 @@ let package = Package(
         .testTarget(
             name: "RepoPromptMCPCoreTests",
             dependencies: [
+                "RepoPromptTestSandboxPreflight",
                 "RepoPromptMCPCore",
                 "RepoPromptDomainRuntime",
                 "RepoPromptShared",
@@ -479,6 +663,12 @@ let package = Package(
                 .product(name: "MCP", package: "swift-sdk")
             ],
             path: "Tests/RepoPromptMCPCoreTests"
+        ),
+        .target(
+            name: "RepoPromptTestSandboxPreflight",
+            path: "Tests/RepoPromptTestSandboxPreflight",
+            publicHeadersPath: "include",
+            linkerSettings: [.linkedFramework("Foundation")]
         ),
         // Test-only helpers shared across test targets. Production targets must never depend on it.
         .target(
@@ -489,7 +679,7 @@ let package = Package(
             name: "RepoPromptFoundationTests",
             dependencies: ["RepoPromptFoundation"],
             path: "Tests/RepoPromptFoundationTests",
-            swiftSettings: [
+            swiftSettings: swift6LanguageMode + [
                 .define("DEBUG", .when(configuration: .debug))
             ]
         ),
@@ -497,7 +687,7 @@ let package = Package(
             name: "RepoPromptProcessTests",
             dependencies: ["RepoPromptProcess"],
             path: "Tests/RepoPromptProcessTests",
-            swiftSettings: [
+            swiftSettings: swift6LanguageMode + [
                 .define("DEBUG", .when(configuration: .debug))
             ]
         ),
@@ -505,7 +695,7 @@ let package = Package(
             name: "RepoPromptSecureStorageTests",
             dependencies: ["RepoPromptSecureStorage", "RepoPromptTestSupport"],
             path: "Tests/RepoPromptSecureStorageTests",
-            swiftSettings: [
+            swiftSettings: swift6LanguageMode + [
                 .define("DEBUG", .when(configuration: .debug))
             ]
         ),
@@ -513,19 +703,32 @@ let package = Package(
             name: "RepoPromptInstrumentationTests",
             dependencies: ["RepoPromptInstrumentation", "RepoPromptTestSupport"],
             path: "Tests/RepoPromptInstrumentationTests",
-            swiftSettings: [
+            swiftSettings: swift6LanguageMode + [
                 .define("DEBUG", .when(configuration: .debug))
             ]
         ),
         .testTarget(
             name: "RepoPromptWorkspaceCoreTests",
             dependencies: ["RepoPromptWorkspaceCore"],
-            path: "Tests/RepoPromptWorkspaceCoreTests"
+            path: "Tests/RepoPromptWorkspaceCoreTests",
+            swiftSettings: swift6LanguageMode
+        ),
+        .testTarget(
+            name: "RepoPromptRemoteProtocolTests",
+            dependencies: [.product(name: "RepoPromptRemoteProtocol", package: remoteNetworkingPackage)],
+            path: "Tests/RepoPromptRemoteProtocolTests",
+            resources: [.process("Fixtures")]
         ),
         .testTarget(
             name: "RepoPromptRegexCoreTests",
             dependencies: ["RepoPromptRegexCore"],
             path: "Tests/RepoPromptRegexCoreTests",
+            swiftSettings: swift6LanguageMode
+        ),
+        .testTarget(
+            name: "RepoPromptRegexPublicAPITests",
+            dependencies: ["RepoPromptRegexCore"],
+            path: "Tests/RepoPromptRegexPublicAPITests",
             swiftSettings: swift6LanguageMode
         ),
         .testTarget(
@@ -539,9 +742,24 @@ let package = Package(
             swiftSettings: swift6LanguageMode + repoPromptCodeMapTestSwiftSettings
         ),
         .testTarget(
+            name: "RepoPromptCodeMapPublicAPITests",
+            dependencies: ["RepoPromptCodeMapCore"],
+            path: "Tests/RepoPromptCodeMapPublicAPITests",
+            swiftSettings: swift6LanguageMode
+        ),
+        .testTarget(
+            name: "RepoPromptSentryTests",
+            dependencies: repoPromptSentryTestDependencies,
+            path: "Tests/RepoPromptSentryTests",
+            swiftSettings: repoPromptSentryTestSwiftSettings
+        ),
+        .testTarget(
             name: "RepoPromptTests",
             dependencies: repoPromptTestDependencies,
             path: "Tests/RepoPromptTests",
+            resources: [
+                .copy("Fixtures/CodexNativeDeveloperNote.txt")
+            ],
             swiftSettings: repoPromptTestSwiftSettings
         )
     ],

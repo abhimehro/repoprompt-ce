@@ -27,7 +27,7 @@ struct ContentRootShellView: View {
 
     private var isBlockingOverlayVisible: Bool {
         showWorkspaceSwitchOverlay
-            || (viewModel.state.mcpServer.pendingClientID != nil && viewModel.state.mcpServer.isApprovalOverlayVisible)
+            || viewModel.isMCPApprovalPresentedHere
             || presentedWorkspaceApprovalRequest != nil
     }
 
@@ -55,24 +55,25 @@ struct ContentRootShellView: View {
 
             if showWorkspaceSwitchOverlay {
                 WorkspaceSwitchLoadingOverlay {
-                    await viewModel.workspaceManager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+                    await viewModel.workspaceManager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
                 }
                 .zIndex(999)
             }
 
             // MCP Client Approval Overlay
-            if let clientID = viewModel.state.mcpServer.pendingClientID,
-               let generation = viewModel.state.mcpServer.pendingApprovalGeneration,
-               viewModel.state.mcpServer.isApprovalOverlayVisible
+            if viewModel.isMCPApprovalPresentedHere,
+               let clientID = viewModel.state.mcpServer.pendingClientID,
+               let generation = viewModel.state.mcpServer.pendingApprovalGeneration
             {
                 MCPApprovalOverlayView(
                     clientID: clientID,
                     generation: generation,
-                    executablePath: viewModel.state.mcpServer.pendingApprovalExecutablePath
+                    executablePath: viewModel.state.mcpServer.pendingApprovalExecutablePath,
+                    windowStatesManager: viewModel.windowStatesManager
                 )
                 .id(generation)
                 .environmentObject(viewModel.state.mcpServer)
-                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                .transition(.identity)
                 .zIndex(1000)
             }
 
@@ -88,6 +89,10 @@ struct ContentRootShellView: View {
                 .zIndex(1001)
             }
         }
+        .modifier(AgentRunningSessionTranscriptSheet(
+            store: viewModel.state.agentModeViewModel.ui.runningSessionTranscript,
+            windowID: viewModel.state.windowID
+        ))
         .animation(hudAnimation, value: agentNavigationHUD.isPresented)
         .onReceive(NotificationCenter.default.publisher(for: .showAgentNavigationHUD)) { note in
             guard noteTargetsCurrentWindow(note) else { return }
@@ -174,24 +179,30 @@ struct ContentRootShellView: View {
         return true
     }
 
-    @ViewBuilder
-    private var routedContent: some View {
+    /// Type-erased at the single top-level route boundary so AttributeGraph does not
+    /// eagerly walk `AgentModeView`'s full generic layout metadata while showing the
+    /// workspace entry chooser on cold launch.
+    private var routedContent: AnyView {
         if viewModel.rootRoute == .workspaceEntry {
-            WorkspaceEntryRootView(
-                workspaceManager: viewModel.workspaceManager,
-                windowState: viewModel.state,
-                tab: $viewModel.workspaceEntryTab,
-                onboardingViewModel: viewModel.onboardingViewModel,
-                onCreateOnboardingViewModelIfNeeded: { viewModel.ensureOnboardingViewModel() },
-                onContinueToMain: {
-                    viewModel.continueFromOnboarding()
-                }
+            AnyView(
+                WorkspaceEntryRootView(
+                    workspaceManager: viewModel.workspaceManager,
+                    windowID: viewModel.state.windowID,
+                    tab: $viewModel.workspaceEntryTab,
+                    onboardingViewModel: viewModel.onboardingViewModel,
+                    onCreateOnboardingViewModelIfNeeded: { viewModel.ensureOnboardingViewModel() },
+                    onContinueToMain: {
+                        viewModel.continueFromOnboarding()
+                    }
+                )
             )
         } else {
-            AgentModeView(
-                windowState: viewModel.state,
-                agentModeVM: viewModel.state.agentModeViewModel,
-                promptManager: viewModel.promptManager
+            AnyView(
+                AgentModeView(
+                    windowState: viewModel.state,
+                    agentModeVM: viewModel.state.agentModeViewModel,
+                    promptManager: viewModel.promptManager
+                )
             )
         }
     }

@@ -1,9 +1,105 @@
 import AppKit
+import RepoPromptAgentRuntime
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
 import SwiftUI
 
-/// Compact oversight pill, placed between Workflow and Interview.
+private let automaticWakePauseMessage = "Automatic wakes are paused in Settings."
+
+struct AgentKeepAlivePill: View {
+    let props: AgentKeepAlivePillProps?
+    @ObservedObject private var settings = GlobalSettingsStore.shared
+    @ObservedObject private var fontScale = FontScaleManager.shared
+    @State private var showPopover = false
+    @State private var refused = false
+
+    private typealias Copy = AgentMonitorPeriodicWakeCopy
+
+    var body: some View {
+        let paused = settings.automaticWakesPaused()
+        let enabled = !paused && props?.enabled == true
+        Button { showPopover.toggle() } label: {
+            Image(systemName: enabled ? "clock.fill" : "clock")
+                .font(fontScale.preset.swiftUIFont(sizeAtNormal: 13))
+                .foregroundStyle(enabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                .padding(.horizontal, AgentPillMetrics.horizontalPadding())
+                .frame(height: AgentPillMetrics.height())
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius()))
+        }
+        .buttonStyle(.plain)
+        .disabled(!paused && props == nil)
+        .hoverTooltip(paused ? automaticWakePauseMessage : (props == nil ? Copy.unavailable : Copy.title), .top)
+        .accessibilityLabel(Copy.title)
+        .accessibilityValue(paused ? automaticWakePauseMessage : accessibilityStatus)
+        .accessibilityHint(props == nil ? Copy.unavailable : "")
+        .popover(isPresented: $showPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+                if settings.automaticWakesPaused() {
+                    Text(automaticWakePauseMessage).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(Copy.title).font(.headline)
+                    if let props {
+                        controls(props)
+                        if props.requiresOversight {
+                            Button(Copy.enableStandalone) { apply(.enabled(true), at: props.endpoint) }
+                                .accessibilityHint(Copy.oversightOnly)
+                        }
+                    }
+                    Text(Copy.spend).font(.caption).foregroundStyle(.secondary)
+                    if refused || props == nil {
+                        Text(Copy.unavailable).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(12)
+        }
+        .onChange(of: props?.endpoint) { _, _ in
+            showPopover = false
+            refused = false
+        }
+        .onChange(of: showPopover) { _, _ in refused = false }
+    }
+
+    private var accessibilityStatus: String {
+        guard let props else { return "" }
+        if props.requiresOversight { return Copy.oversightOnly }
+        return props.enabled ? "On" : "Off"
+    }
+
+    private func controls(_ props: AgentKeepAlivePillProps) -> some View {
+        HStack(spacing: 8) {
+            Toggle(Copy.label, isOn: Binding(
+                get: { props.enabled },
+                set: { apply(.enabled($0), at: props.endpoint) }
+            ))
+            .toggleStyle(.checkbox)
+            .fixedSize()
+
+            Picker(Copy.intervalLabel, selection: Binding(
+                get: { props.intervalSeconds },
+                set: { apply(.intervalSeconds($0), at: props.endpoint) }
+            )) {
+                ForEach(AgentSessionLinkPeriodicWakeInterval.optionsSeconds, id: \.self) { seconds in
+                    Text(Copy.optionLabel(seconds: seconds)).tag(seconds)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            .disabled(!props.enabled)
+            .accessibilityLabel(Copy.intervalLabel)
+        }
+        .font(fontScale.preset.swiftUIFont(sizeAtNormal: 10))
+    }
+
+    private func apply(_ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange, at endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        refused = !AgentSessionLinkRuntimeBridge.shared.setPeriodicIdleWake(change, observerEndpoint: endpoint)
+    }
+}
+
+/// Compact oversight pill, placed between Workflow and Keep-alive.
 ///
 /// It opens a management popover rather than acting as a one-shot toggle: oversight is
 /// session-scoped and survives until explicit or lifecycle revocation, so the user needs a surface
@@ -91,7 +187,7 @@ struct AgentMonitorPill: View {
         .accessibilityValue(props.accessibilityValue)
         .accessibilityHint("Opens cross-window session oversight")
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
-            AgentMonitorPopoverView(props: props)
+            AgentMonitorPopoverView(statusPillsUI: statusPillsUI)
         }
     }
 }
@@ -99,7 +195,11 @@ struct AgentMonitorPill: View {
 // MARK: - Popover
 
 struct AgentMonitorPopoverView: View {
-    let props: AgentMonitorPillProps
+    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    @ObservedObject private var settings = GlobalSettingsStore.shared
+    private var props: AgentMonitorPillProps {
+        statusPillsUI.snapshot.monitor
+    }
 
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
@@ -216,16 +316,23 @@ struct AgentMonitorPopoverView: View {
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
                         .hoverTooltip("Off by default; applies only to one-time command approvals on managed lanes until this session is rebound or the app closes. Allowlist: git --no-pager status/log/diff (log/diff need --no-ext-diff --no-textconv), gh run view, grep. Conductor commands require manual approval because they run workspace-controlled code. Only simple commands without quoting, shell expansion, redirects, or unknown options qualify. Repository tools and configuration must be trusted. Turn off here to revoke immediately; other approvals remain manual.")
                     }
-                    if props.isOverseer {
+                    if settings.automaticWakesPaused() {
+                        Divider()
+                        Text(automaticWakePauseMessage).font(.caption).foregroundStyle(.secondary)
+                    } else if props.isOverseer {
                         Divider()
                         // Scoped to the controls so the Add field is not re-rendered every minute.
                         TimelineView(.periodic(from: freshnessTickAnchor, by: 60)) { timeline in
                             observerControlsSection(now: timeline.date)
                         }
-                        if let pending = props.pendingUpdates, !pending.isEmpty {
-                            Divider()
-                            pendingUpdatesSection
-                        }
+                    }
+                    // Wake now and per-lane choices are still available while paused.
+                    if props.isOverseer, let autoWakeFailureMessage {
+                        messageText(autoWakeFailureMessage)
+                    }
+                    if props.isOverseer, let pending = props.pendingUpdates, !pending.isEmpty {
+                        Divider()
+                        pendingUpdatesSection
                     }
                     if hasPersistenceContent {
                         Divider()
@@ -259,7 +366,10 @@ struct AgentMonitorPopoverView: View {
             refreshPreview()
         }
         .onChange(of: props.sessionID) { _, _ in refreshPreview() }
-        .onChange(of: props.endpoint) { _, endpoint in overseerEnableState.rebind(to: endpoint) }
+        .onChange(of: props.endpoint) { _, endpoint in
+            overseerEnableState.rebind(to: endpoint)
+            autoWakeFailureMessage = nil
+        }
         .onChange(of: existingOutboundTargetIDs) { _, _ in refreshPreview() }
         .onDisappear {
             // Presentation only. The revocation itself already committed and stays committed.
@@ -625,12 +735,8 @@ struct AgentMonitorPopoverView: View {
                 }
             }
             routineWakeIntervalRow(now: now)
-            periodicIdleWakeRow
             if let reason = props.autoWakeUnavailableReason {
                 messageText(reason)
-            }
-            if let autoWakeFailureMessage {
-                messageText(autoWakeFailureMessage)
             }
         }
     }
@@ -705,39 +811,6 @@ struct AgentMonitorPopoverView: View {
         }
     }
 
-    private var periodicIdleWakeRow: some View {
-        let controlsDisabled = isChangingAutoWake || props.autoWakeUnavailableReason != nil
-        return HStack(spacing: 8) {
-            Toggle(AgentMonitorPeriodicWakeCopy.label, isOn: Binding(
-                get: { props.periodicIdleWakeEnabled },
-                set: {
-                    setPeriodicIdleWake(enabled: $0, seconds: props.periodicIdleWakeIntervalSeconds)
-                }
-            ))
-            .toggleStyle(.checkbox)
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-            .fixedSize()
-            .disabled(controlsDisabled)
-            .hoverTooltip(AgentMonitorPeriodicWakeCopy.tooltip, .top)
-
-            Picker(AgentMonitorPeriodicWakeCopy.intervalLabel, selection: Binding(
-                get: { props.periodicIdleWakeIntervalSeconds },
-                set: { setPeriodicIdleWake(enabled: props.periodicIdleWakeEnabled, seconds: $0) }
-            )) {
-                ForEach(AgentSessionLinkPeriodicWakeInterval.optionsSeconds, id: \.self) { seconds in
-                    Text(AgentMonitorPeriodicWakeCopy.optionLabel(seconds: seconds)).tag(seconds)
-                }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-            .fixedSize()
-            .disabled(controlsDisabled || !props.periodicIdleWakeEnabled)
-            .accessibilityLabel(AgentMonitorPeriodicWakeCopy.intervalLabel)
-            Spacer(minLength: 0)
-        }
-    }
-
     /// The compact pending-updates block: what is queued, and the one-shot that processes it.
     ///
     /// Counts come from the runtime projection rather than these rows, so the section says exactly
@@ -759,6 +832,11 @@ struct AgentMonitorPopoverView: View {
             .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
             .foregroundStyle(.secondary)
             .lineLimit(2)
+            if pending.wakeNowRefusal == .claudeSizeFailure {
+                Text(AgentMonitorWakeNowRefusal.claudeSizeFailure.message)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+                    .foregroundStyle(.secondary)
+            }
             if !pending.groups.isEmpty {
                 DisclosureGroup(
                     AgentMonitorPendingUpdatesCopy.detailsLabel,
@@ -977,6 +1055,19 @@ struct AgentMonitorPopoverView: View {
             }
             ForEach(props.persistence.warnings) { warning in
                 messageText(warning.message)
+                if warning.canRetrySessionSettlement {
+                    Button("Retry session settlement") {
+                        guard !isRetryingSave else { return }
+                        isRetryingSave = true
+                        Task {
+                            await AgentSessionLinkRuntimeBridge.shared.retrySessionSettlement(warningID: warning.id)
+                            isRetryingSave = false
+                        }
+                    }
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
+                    .disabled(isRetryingSave)
+                    .accessibilityHint("Retries saving and releasing the original Agent session resources")
+                }
             }
             if props.persistence.hasPendingCleanupRetry {
                 Button("Retry saving") {
@@ -1227,7 +1318,7 @@ struct AgentMonitorPopoverView: View {
         }
         let rowKey = beginRowAction(rowKey)
         Task {
-            let result = await AppDeepLinkRouter.shared.route(agentSession: route)
+            let result = await AppDeepLinkRouter.shared.route(agentSession: route, canReadRunningTranscript: true)
             busyRowKeys.remove(rowKey)
             switch result {
             case .routed:
@@ -1262,6 +1353,7 @@ struct AgentMonitorPopoverView: View {
     ) {
         guard !busyRowKeys.contains(row.rowKey) else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .snoozeMutate, reason: .uiMissingEndpoint)
             setRowFeedback(
                 row.rowKey,
                 .failure(AgentMonitorAutoWakeSnoozeCopy.unavailableMessage)
@@ -1336,6 +1428,7 @@ struct AgentMonitorPopoverView: View {
     private func setAutoWakeOnUpdates(_ enabled: Bool) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .automaticUpdates, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1357,24 +1450,11 @@ struct AgentMonitorPopoverView: View {
     private func setRoutineWakeInterval(enabled: Bool, seconds: Int) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .routineInterval, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
         let applied = AgentSessionLinkRuntimeBridge.shared.setRoutineWakeInterval(
-            enabled: enabled,
-            seconds: seconds,
-            observerEndpoint: observerEndpoint
-        )
-        autoWakeFailureMessage = applied ? nil : AgentMonitorAutoWakeCopy.unavailableMessage
-    }
-
-    private func setPeriodicIdleWake(enabled: Bool, seconds: Int) {
-        guard !isChangingAutoWake else { return }
-        guard let observerEndpoint = props.endpoint else {
-            autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
-            return
-        }
-        let applied = AgentSessionLinkRuntimeBridge.shared.setPeriodicIdleWake(
             enabled: enabled,
             seconds: seconds,
             observerEndpoint: observerEndpoint
@@ -1388,6 +1468,7 @@ struct AgentMonitorPopoverView: View {
     /// because the pending section is about to show it.
     private func wakeNowForPendingUpdates() {
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .wakeNow, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1420,6 +1501,7 @@ struct AgentMonitorPopoverView: View {
     private func setAutoWakeTargets(_ targetSessionIDs: Set<UUID>) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .selectedTargets, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }

@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAIContracts
 import RepoPromptInstrumentation
 
 private func acpLeaseLog(_ message: @autoclosure () -> String) {
@@ -170,6 +171,8 @@ actor MCPBootstrapLease {
     private let mcpServerEnabler: (() async -> Bool)?
     private let policyInstaller: (MCPBootstrapLeaseSpec) async -> Void
     private let routingOwner: MCPHostRouteResources?
+    private let originatingContextSource: MCPHostRouteResources.ProviderContextSource?
+    private let acquisitionDeadline: ContinuousClock.Instant?
     private let processRegistrationProvider: (@MainActor @Sendable () async -> MCPRunRoutingProcessRegistration?)?
     private var routingWaitGeneration: UUID?
     private var cleanupReceipts: [MCPRunRoutingCleanupReceipt] = []
@@ -191,6 +194,8 @@ actor MCPBootstrapLease {
     /// lease is permanently scoped to one immutable run and releaseRouting is one-shot, this cache
     /// cannot confer routing authority on a successor run.
     private var routingTerminalOutcome: MCPRoutingWaitOutcome?
+    /// Explicit run-owned route binding state machine for the active policy generation.
+    private var routeSession: MCPRunRouteSession?
     // Memoized in-flight cleanup operations backing the joinable clear/teardown (see clearPolicyOnce()).
     private var ownedAcquisitionOperation: Task<Bool, Never>?
     private var policyClearOperation: Task<Void, Never>?
@@ -228,6 +233,8 @@ actor MCPBootstrapLease {
         routingStateOwner: (@MainActor @Sendable () -> Bool)? = nil,
         routeAuthorityResolver: ((MCPBootstrapLeaseSpec) async -> MCPRunRouteAuthorityDecision)? = nil,
         routingOwner: MCPHostRouteResources? = nil,
+        originatingContextSource: MCPHostRouteResources.ProviderContextSource? = nil,
+        acquisitionDeadline: ContinuousClock.Instant? = nil,
         processRegistrationProvider: (@MainActor @Sendable () async -> MCPRunRoutingProcessRegistration?)? = nil
     ) {
         self.spec = spec
@@ -236,6 +243,8 @@ actor MCPBootstrapLease {
         self.mcpServerEnabler = mcpServerEnabler
         self.policyInstaller = policyInstaller ?? Self.defaultPolicyInstaller
         self.routingOwner = routingOwner
+        self.originatingContextSource = originatingContextSource
+        self.acquisitionDeadline = acquisitionDeadline
         self.processRegistrationProvider = processRegistrationProvider
         self.expectedPIDPolicyArmer = expectedPIDPolicyArmer ?? Self.defaultExpectedPIDPolicyArmer
         self.policyClearer = policyClearer ?? Self.defaultPolicyClearer
@@ -247,23 +256,48 @@ actor MCPBootstrapLease {
     /// existing lease. A stale command can lose admission without losing its cleanup obligations.
     private func installPolicy(reusingProcess: Bool = true) async -> Bool {
         guard let routingOwner else {
+            guard originatingContextSource == nil else { return false }
             await policyInstaller(spec)
             return true
         }
-        let process = reusingProcess ? await processRegistrationProvider?() : nil
+        let process = reusingProcess ? await existingProcessRegistration(on: routingOwner) : nil
         guard let generation = routingWaitGeneration,
-              let receipt = await Self.installPolicy(spec, routingOwner: routingOwner, routingWaitGeneration: generation, reusingProcess: process)
+              let receipt = await Self.installPolicy(
+                  spec, routingOwner: routingOwner, originatingContextSource: originatingContextSource,
+                  routingWaitGeneration: generation, reusingProcess: process
+              )
         else { return false }
         cleanupReceipts.append(receipt)
+        routeSession = MCPRunRouteSession(
+            runID: spec.runID,
+            policyID: receipt.policyID,
+            runBindingTicket: receipt.runBindingTicket
+        )
+        routingTerminalOutcome = nil
         return true
     }
 
+    private func existingProcessRegistration(on routingOwner: MCPHostRouteResources) async -> MCPRunRoutingProcessRegistration? {
+        if let explicit = await processRegistrationProvider?() { return explicit }
+        #if DEBUG
+            if let fixture = await routingOwner.test_existingProcessForBootstrap { return await fixture(spec) }
+        #endif
+        return nil
+    }
+
     private func armExpectedPIDPolicy() async -> Bool {
-        guard routingOwner != nil else { return await expectedPIDPolicyArmer(spec) }
+        guard let routingOwner else { return await expectedPIDPolicyArmer(spec) }
         guard let receipt = cleanupReceipts.last, let client = spec.clientName else { return false }
-        return await ServerNetworkManager.shared.requireExpectedAgentPIDForPendingPolicy(
-            for: client, runID: spec.runID, windowID: spec.windowID, registration: receipt
+        let armed = await ServerNetworkManager.shared.requireExpectedAgentPIDForPendingPolicy(
+            for: client, runID: spec.runID, windowID: spec.windowID, registration: receipt,
+            onDeferredReservation: { await self.releaseOwnedGate(reason: "deferred_transport_reserved") }
         )
+        #if DEBUG
+            if armed, let onArmed = await routingOwner.test_afterExpectedPIDPolicyArmed {
+                return await onArmed(spec, receipt)
+            }
+        #endif
+        return armed
     }
 
     private func resolveRouteAuthority() async -> MCPRunRouteAuthorityDecision {
@@ -283,6 +317,30 @@ actor MCPBootstrapLease {
         }
     }
 
+    /// Explicit run-owned route session for the active policy generation.
+    func currentRouteSession() -> MCPRunRouteSession? {
+        routeSession
+    }
+
+    /// Records that the run's route committed on a verified connection (including when the
+    /// child socket later detached cleanly via `peer_eof` before stream teardown).
+    func recordCommittedRoute(connectionID: UUID) {
+        if let routeSession {
+            _ = routeSession.recordAdmitted(connectionID: connectionID)
+        } else {
+            let session = MCPRunRouteSession(
+                runID: spec.runID,
+                policyID: cleanupReceipts.last?.policyID,
+                runBindingTicket: cleanupReceipts.last?.runBindingTicket
+            )
+            _ = session.recordAdmitted(connectionID: connectionID)
+            routeSession = session
+        }
+        if routingTerminalOutcome == nil {
+            routingTerminalOutcome = .routed
+        }
+    }
+
     /// Snapshot of this lease's installed registrations for the originating provider resource.
     /// Nil is the legacy adapter; an empty owned snapshot is not a successful handoff.
     func originatingRoutingCleanupReceipts() -> [MCPRunRoutingCleanupReceipt]? {
@@ -291,9 +349,9 @@ actor MCPBootstrapLease {
         return cleanupReceipts.filter { !$0.isConsumed }
     }
 
-    private func clearOwnedPolicies() async {
+    private func clearOwnedPolicies(completedDeferredTurn: Bool) async {
         for receipt in cleanupReceipts {
-            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt)
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: completedDeferredTurn)
         }
     }
 
@@ -309,6 +367,11 @@ actor MCPBootstrapLease {
     /// PID-owned policies release the gate after their unique pending policy is confirmed armed.
     /// Returns `false` if cancelled, the gate could not be acquired, or PID ownership could not be armed.
     func acquire() async -> Bool {
+        if originatingContextSource != nil, routingOwner?.identity.routeID != spec.windowID {
+            hasReleased = true
+            routingTerminalOutcome = .failed(.notRegistered)
+            return false
+        }
         guard routingOwner != nil else { return await performAcquire() }
         guard !hasReleased else { return false }
         let operation: Task<Bool, Never>
@@ -356,6 +419,20 @@ actor MCPBootstrapLease {
             }
         }
 
+        // A deferred controller can outlive the attempt. Wait outside the global gate
+        // and before replacing the previous waiter. Installation samples the controller again.
+        if let routingOwner, spec.purpose == .agentModeRun,
+           MCPClientIdentity.sameFamily(spec.clientName, AgentProviderKind.antigravity.mcpClientNameHint),
+           let origin = await existingProcessRegistration(on: routingOwner),
+           origin.receipt.routeOwner === routingOwner, origin.receipt.runID == runID
+        {
+            await ServerNetworkManager.shared.joinDeferredCleanup(origin.receipt)
+            guard !shouldAbortAcquire else {
+                await cancelAndCleanup()
+                return false
+            }
+        }
+
         // Register routing state before gate acquisition
         acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) registering routing waiter")
         if routingOwner != nil {
@@ -393,7 +470,7 @@ actor MCPBootstrapLease {
                 ]
             )
             acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) waiting to acquire global MCP gate")
-            let gateAcquisition = await HeadlessAgentConnectionGate.acquireWithDiagnostics(spec.gateID)
+            let gateAcquisition = await HeadlessAgentConnectionGate.acquireWithDiagnostics(spec.gateID, until: acquisitionDeadline)
             lastAcquireWasTimeout = gateAcquisition.timedOut
             if gateAcquisition.acquired {
                 ownsGate = true
@@ -494,6 +571,7 @@ actor MCPBootstrapLease {
         acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) reinstalling connection policy for a replacement provider process")
         let previousReceipt = cleanupReceipts.last
         let operation = Task {
+            defer { self.policyReinstallOperation = nil }
             if self.routingOwner != nil {
                 // The old process retains its original registration, including its waiter.
                 // A replacement must never borrow that generation after old-process shutdown.
@@ -504,7 +582,6 @@ actor MCPBootstrapLease {
         }
         policyReinstallOperation = operation
         await operation.value
-        policyReinstallOperation = nil
         guard routingOwner == nil || cleanupReceipts.last != previousReceipt else { return false }
         policyInstalled = true
         guard !shouldAbortAcquire else { return false }
@@ -528,6 +605,7 @@ actor MCPBootstrapLease {
         guard routingOwner != nil else { return }
         cleanupRequested = true
         hasReleased = true
+        routeSession?.close()
         let acquisition = ownedAcquisitionOperation
         acquisition?.cancel()
         _ = await acquisition?.value
@@ -569,6 +647,35 @@ actor MCPBootstrapLease {
         )
     }
 
+    /// Window discovery consumes the provider stream while waiting for a route. Keep the
+    /// lease available for a provider retry until the stream and its final context settle.
+    /// A replaced generation wakes as cleaned up. Only the new registration may settle it.
+    func observeDiscoveryRoute(
+        progressReporter: @escaping MCPBootstrapRoutingProgressReporter
+    ) async -> MCPRoutingWaitOutcome {
+        guard routingOwner != nil, spec.purpose == .discoverRun else {
+            return await releaseWhenRoutedIndefinitely(progressReporter: progressReporter)
+        }
+        await releaseGateForDeferredRouting()
+        while !Task.isCancelled, !cleanupRequested, let generation = routingWaitGeneration {
+            let progress = MCPBootstrapRoutingProgressLifecycle(reporter: progressReporter)
+            let outcome = await MCPRoutingWaiter.waitForRoutingOutcome(
+                runID: spec.runID, timeoutSeconds: 0, progressLifecycle: progress, expectedGeneration: generation
+            )
+            await policyReinstallOperation?.value
+            guard !Task.isCancelled, !cleanupRequested else { return .cancelled }
+            guard generation == routingWaitGeneration else { continue }
+            await progress.finish(with: outcome)
+            guard generation == routingWaitGeneration else { continue }
+            #if DEBUG
+                await recordDiagnosticEvent("route_wait_completed", fields: ["outcome": String(describing: outcome)])
+                guard generation == routingWaitGeneration else { continue }
+            #endif
+            return outcome
+        }
+        return .cancelled
+    }
+
     /// Waits until routing commits, ownership is lost, or the caller cancels. Elapsed time is not terminal.
     func releaseWhenRoutedIndefinitely(
         progressReporter: MCPBootstrapRoutingProgressReporter? = nil
@@ -584,24 +691,63 @@ actor MCPBootstrapLease {
         if let routingTerminalOutcome {
             return routingTerminalOutcome
         }
+        if routeSession?.hasCommittedRoute == true {
+            return .routed
+        }
         if routingOwner != nil, routingWaitGeneration == nil { return .failed(.notRegistered) }
         return await MCPRoutingWaiter.currentTerminalOutcome(
             runID: spec.runID, expectedGeneration: routingOwner == nil ? nil : routingWaitGeneration
         )
     }
 
+    /// A stream can outlive its first routed helper. If the provider retried,
+    /// the first helper's terminal event cannot authorize a later attempt.
+    func confirmDiscoveryCompletion() async -> Bool {
+        guard !cleanupRequested, !Task.isCancelled, spec.purpose == .discoverRun else { return false }
+        await policyReinstallOperation?.value
+        guard !cleanupRequested, !Task.isCancelled, policyReinstallOperation == nil else { return false }
+        guard routingOwner != nil else { return true }
+        guard let current = cleanupReceipts.last, ownsCurrentRegistration(current) else { return false }
+        guard cleanupReceipts.count > 1 else { return true }
+        let routed = await currentRoutingTerminalOutcome()?.routed == true
+        guard ownsCurrentRegistration(current) else { return false }
+        if !routed {
+            guard await resolveRouteAuthorityAtProviderCompletion() == .committed else { return false }
+        }
+        return ownsCurrentRegistration(current) && !Task.isCancelled
+    }
+
     /// Resolves a provider-boundary race through the same route authority used by bounded waits.
     /// Re-signaling a confirmed route prevents notification lag from parking the indefinite waiter.
     func resolveRouteAuthorityAtProviderCompletion() async -> MCPRunRouteAuthorityDecision {
-        let decision = await resolveRouteAuthority()
-        if decision == .committed {
-            if routingOwner == nil { await MCPRoutingWaiter.notifyRouted(runID: spec.runID) }
-            else if let generation = routingWaitGeneration {
-                await MCPRoutingWaiter.notifyRouted(runID: spec.runID, generation: generation)
-            }
+        guard routingOwner != nil else {
+            let decision = await resolveRouteAuthority()
+            if decision == .committed { await MCPRoutingWaiter.notifyRouted(runID: spec.runID) }
+            return decision
         }
-        return decision
+        guard let current = cleanupReceipts.last, ownsCurrentRegistration(current),
+              await resolveRouteAuthority() == .committed else { return .revocationFenced }
+        return await acknowledgeCommittedRoute(current)
     }
+
+    private func ownsCurrentRegistration(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
+        !cleanupRequested && policyReinstallOperation == nil && !receipt.isConsumed
+            && cleanupReceipts.last == receipt && receipt.routingWaitGeneration == routingWaitGeneration
+    }
+
+    /// The network decision belongs to the registration sampled before the actor
+    /// hop. Never borrow the waiter assigned to a later installation.
+    private func acknowledgeCommittedRoute(_ receipt: MCPRunRoutingCleanupReceipt) async -> MCPRunRouteAuthorityDecision {
+        guard ownsCurrentRegistration(receipt), let generation = receipt.routingWaitGeneration else { return .revocationFenced }
+        await MCPRoutingWaiter.notifyRouted(runID: spec.runID, generation: generation)
+        return ownsCurrentRegistration(receipt) ? .committed : .revocationFenced
+    }
+
+    #if DEBUG
+        func debugAcknowledgeCommittedRoute(_ receipt: MCPRunRoutingCleanupReceipt) async -> MCPRunRouteAuthorityDecision {
+            await acknowledgeCommittedRoute(receipt)
+        }
+    #endif
 
     private func releaseRouting(
         selection: RoutingWaitSelection,
@@ -646,6 +792,32 @@ actor MCPBootstrapLease {
         let ownedGateBeforeWait = ownsGate
         let progressLifecycle = progressReporter.map {
             MCPBootstrapRoutingProgressLifecycle(reporter: $0)
+        }
+        if routeSession?.hasCommittedRoute == true {
+            var outcome: MCPRoutingWaitOutcome = .routed
+            if outcome == .routed,
+               let beforeRoutingCleanup,
+               await !beforeRoutingCleanup()
+            {
+                if Task.isCancelled {
+                    outcome = .cancelled
+                    await cancelAndCleanup()
+                } else {
+                    outcome = .failed(.signalled)
+                    await failAndCleanup()
+                }
+            }
+            routingTerminalOutcome = outcome
+            await releaseOwnedGate(reason: outcome.routed ? "routing_completed" : "routing_failed")
+            if !outcome.routed, policyInstalled {
+                await clearPolicyOnce()
+            }
+            if routingRegistered {
+                await cleanupRoutingOnce()
+            }
+            routeSession?.close()
+            await progressLifecycle?.finish(with: outcome)
+            return outcome
         }
         async let pendingReleaseResult = AgentRunCoordinator.shared.releaseGateWhenRouted(
             runID: spec.runID,
@@ -732,6 +904,7 @@ actor MCPBootstrapLease {
         if routingRegistered {
             await cleanupRoutingOnce()
         }
+        routeSession?.close()
 
         await progressLifecycle?.finish(with: outcome)
 
@@ -775,8 +948,14 @@ actor MCPBootstrapLease {
     /// the same in-flight clear: such a caller never returns before a clear started on another path
     /// (e.g. a racing ``cancelAndCleanup()``) has completed. Fast-path exits that skip this helper —
     /// e.g. a repeated call on an already-released lease — are outside that barrier.
-    private func clearPolicyOnce() async {
+    private func clearPolicyOnce(completedDeferredTurn: Bool = false) async {
         if let existing = policyClearOperation {
+            // A cancellation joining completion still revokes that exact handoff.
+            if !completedDeferredTurn, routingOwner != nil {
+                for receipt in cleanupReceipts {
+                    await ServerNetworkManager.shared.discardDeferredTransport(receipt)
+                }
+            }
             #if DEBUG
                 debugPolicyClearJoinerCount += 1
                 for waiter in debugPolicyClearJoinWaiters {
@@ -797,7 +976,7 @@ actor MCPBootstrapLease {
         let reinstall = policyReinstallOperation
         let operation = Task {
             await reinstall?.value
-            if self.routingOwner != nil { await self.clearOwnedPolicies() }
+            if self.routingOwner != nil { await self.clearOwnedPolicies(completedDeferredTurn: completedDeferredTurn) }
             else { await self.policyClearer(self.spec) }
         }
         policyClearOperation = operation
@@ -880,7 +1059,9 @@ actor MCPBootstrapLease {
 
     /// Cleans up deferred routing state after a prompt-deferred provider reaches a terminal state
     /// without needing to report a bootstrap failure.
-    func cleanupDeferredRouting() async {
+    /// A retained controller can also reach this path after a failed control command.
+    /// Only a completed turn may supply evidence for the next policy.
+    func cleanupDeferredRouting(completedTurn: Bool) async {
         if hasReleased {
             acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) cleanupDeferredRouting() ignored because lease already released")
             return
@@ -888,7 +1069,7 @@ actor MCPBootstrapLease {
         cleanupRequested = true
         hasReleased = true
         acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) cleaning up deferred routing state")
-        await performDeferredRoutingCleanup(reason: "deferred_terminal")
+        await performDeferredRoutingCleanup(reason: "deferred_terminal", completedTurn: completedTurn)
     }
 
     // MARK: - Failure & Cancellation
@@ -1060,6 +1241,7 @@ actor MCPBootstrapLease {
         if routingRegistered {
             await cleanupRoutingOnce()
         }
+        routeSession?.close()
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: spec.runID,
@@ -1091,7 +1273,7 @@ actor MCPBootstrapLease {
         return decision == .committed && policyClearOperation == nil
     }
 
-    private func performDeferredRoutingCleanup(reason: String) async {
+    private func performDeferredRoutingCleanup(reason: String, completedTurn: Bool) async {
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: spec.runID,
@@ -1105,11 +1287,12 @@ actor MCPBootstrapLease {
         #endif
         await releaseOwnedGate(reason: reason)
         if policyInstalled {
-            await clearPolicyOnce()
+            await clearPolicyOnce(completedDeferredTurn: completedTurn)
         }
         if routingRegistered {
             await cleanupRoutingOnce()
         }
+        routeSession?.close()
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: spec.runID,
@@ -1145,7 +1328,8 @@ actor MCPBootstrapLease {
     }
 
     private static func installPolicy(
-        _ spec: MCPBootstrapLeaseSpec, routingOwner: MCPHostRouteResources?, routingWaitGeneration: UUID?,
+        _ spec: MCPBootstrapLeaseSpec, routingOwner: MCPHostRouteResources?,
+        originatingContextSource: MCPHostRouteResources.ProviderContextSource? = nil, routingWaitGeneration: UUID?,
         reusingProcess: MCPRunRoutingProcessRegistration? = nil
     ) async -> MCPRunRoutingCleanupReceipt? {
         guard let clientName = spec.clientName else { return nil }
@@ -1164,7 +1348,8 @@ actor MCPBootstrapLease {
             allowsAgentExternalControlTools: spec.allowsAgentExternalControlTools,
             requiresExpectedAgentPID: spec.requiresExpectedAgentPID,
             prunesOnlyAfterSettlement: spec.purpose == .discoverRun,
-            routingOwner: routingOwner, routingWaitGeneration: routingWaitGeneration, reusingProcess: reusingProcess
+            routingOwner: routingOwner, originatingContextSource: originatingContextSource,
+            routingWaitGeneration: routingWaitGeneration, reusingProcess: reusingProcess
         )
     }
 

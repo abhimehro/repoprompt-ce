@@ -8,17 +8,39 @@ import ci_release_cache as cache
 
 
 class ReleaseCacheTests(unittest.TestCase):
-    def test_root_cache_excludes_cleaned_products_and_attempt_evidence(self):
-        ci = (Path(__file__).resolve().parent.parent / '.github/workflows/ci.yml').read_text()
-        for marker in ('Restore SwiftPM dependencies and provider support cache',
-                       'Save SwiftPM dependencies and provider support cache (main only)'):
-            step = ci.split('      - name: ' + marker, 1)[1].split('\n      - name:', 1)[0]
-            self.assertNotIn('            .build\n', step)
-            self.assertNotIn('.build/modularization', step)
-            self.assertNotIn('.build/ci-test-results', step)
-            self.assertNotIn('github.sha', step)
-            self.assertNotIn('restore-keys:', step)
-            self.assertNotIn('.build/swiftbuild', step)
+    def test_ci_reuses_the_same_git_only_support_cache(self):
+        workflows = Path(__file__).resolve().parent.parent / '.github/workflows'
+        ci = (workflows / 'ci.yml').read_text()
+        sentry = (workflows / 'ci-integration-products.yml').read_text()
+        git_paths = (
+            '.build/checkouts',
+            '.build/repositories',
+            'Packages/RepoPromptAgentProviders/.build/checkouts',
+            'Packages/RepoPromptAgentProviders/.build/repositories',
+        )
+        restore_keys = []
+        for workflow, marker, is_save in (
+            (ci, 'Restore SwiftPM dependencies and provider support cache', False),
+            (ci, 'Save SwiftPM dependencies and provider support cache (main only)', True),
+            (sentry, 'Restore SwiftPM dependency repositories', False),
+        ):
+            with self.subTest(step=marker):
+                step = workflow.split('      - name: ' + marker, 1)[1].split('\n      - name:', 1)[0]
+                path_block = step.split('          path: |\n', 1)[1].split('          key: ', 1)[0]
+                paths = tuple(line.strip() for line in path_block.splitlines() if line.startswith('            '))
+                self.assertEqual(paths, git_paths)
+                self.assertNotIn('github.sha', step)
+                if is_save:
+                    self.assertNotIn('restore-keys:', step)
+                    self.assertIn('steps.rootbundles-cache.outputs.cache-primary-key', step)
+                else:
+                    key_line = step.split('          key: ', 1)[1].splitlines()[0]
+                    self.assertIn('support-repositories-v2-', key_line)
+                    self.assertIn("'Package.resolved'", key_line)
+                    self.assertNotIn("'Package.swift'", key_line)
+                    self.assertIn('restore-keys:', step)
+                    restore_keys.append(key_line)
+        self.assertEqual(len(set(restore_keys)), 1)
 
     def test_cache_key_failures_are_not_masked_and_signed_releases_stay_clean(self):
         workflows = Path(__file__).resolve().parent.parent / '.github/workflows'

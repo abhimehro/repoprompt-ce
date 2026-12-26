@@ -1,10 +1,9 @@
 import Foundation
-import JSONSchema
 import MCP
-import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptRegexCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
@@ -32,6 +31,38 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         var lookupContext: WorkspaceLookupContext {
             frozen.lookupContext
         }
+    }
+
+    /// Request-local authority shared by physical and independently composed read routes.
+    struct ContentReadAuthority {
+        let metadata: MCPRequestMetadata
+        let lookupContext: WorkspaceLookupContext
+        let store: WorkspaceFileContextStore
+        let isRunlessOneShotHint: Bool
+        let validate: @MainActor () async throws -> Void
+        let readFile: MCPAppPhysicalCapabilityAdapters.ReadFile
+        let readArtifact: MCPAppPhysicalCapabilityAdapters.ReadSelectedAuthorizedGitArtifact
+        let search: MCPAppPhysicalCapabilityAdapters.WorkspaceSearch
+        let selectRead: @MainActor @Sendable (ToolResultDTOs.ReadFileReply, String, String) async throws -> Void
+        let selectSearch: @MainActor @Sendable (SearchMode, Int, ToolResultDTOs.SearchResultDTO, [String]) async throws -> Void
+    }
+
+    private func contentAuthority(_ authority: ReadAuthority) throws -> ContentReadAuthority {
+        let dependencies = authority.dependencies
+        return try .init(
+            metadata: authority.metadata, lookupContext: authority.lookupContext,
+            store: dependencies.context.requirePromptVM().workspaceFileContextStore,
+            isRunlessOneShotHint: authority.isRunlessOneShotHint,
+            validate: { try await self.validate(authority) },
+            readFile: dependencies.files.readFile,
+            readArtifact: dependencies.files.readSelectedAuthorizedGitArtifact,
+            search: dependencies.selection.workspaceSearch,
+            selectRead: { reply, path, physicalPath in
+                _ = try await dependencies.files.enqueueReadFileAutoSelection(reply, path, physicalPath, authority.metadata, authority.frozen)
+            }, selectSearch: { mode, lines, reply, paths in
+                _ = try await dependencies.files.enqueueFileSearchAutoSelection(mode, lines, reply, paths, authority.metadata, authority.frozen)
+            }
+        )
     }
 
     init(runtime: MCPAppToolBinder, context: MCPAppPhysicalCapabilityAdapters.Context, selection: MCPAppPhysicalCapabilityAdapters.Selection, files: MCPAppPhysicalCapabilityAdapters.Files) {
@@ -71,10 +102,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                     },
                     build: authority.dependencies.files.buildStoreBackedFileTreeResult
                 ))
-            case MCPWindowToolName.readFile:
-                try await executeReadFile(args: args, authority: authority, sideEffects: sideEffects)
-            case MCPWindowToolName.search:
-                try await executeFileSearchToolValue(args: args, authority: authority, sideEffects: sideEffects)
+            case MCPWindowToolName.readFile, MCPWindowToolName.search:
+                try await Self.executeContentRead(toolName: toolName, args: args, authority: contentAuthority(authority), sideEffects: sideEffects)
             default:
                 throw MCPError.invalidParams("Unsupported file read tool: \(toolName)")
             }
@@ -220,83 +249,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
     }
 
     private func fileActionsTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.fileActions,
-            freshnessPolicy: .providerManaged,
-            description: """
-            Create, delete, or move files.
-
-            **Always use absolute paths** for every `path` / `new_path` argument.
-
-            **Actions**:
-            - `create`: Create file with `content`. New files are auto-selected.
-              - `if_exists`: "error" (default) | "overwrite"
-            - `delete`: Move file or folder to the macOS Trash. Recoverable from Finder Trash until emptied.
-            - `move`: Rename/move to `new_path`. Fails if destination exists. Selection state transfers with file.
-
-            **Path handling**:
-            - Absolute paths only for `path` and `new_path`.
-            - Missing parent directories are created automatically.
-
-            **Examples**:
-            - Create: `{"action":"create","path":"/Users/me/project/src/new.swift","content":"// code"}`
-            - Overwrite: `{"action":"create","path":"/Users/me/project/src/file.swift","content":"// new","if_exists":"overwrite"}`
-            - Delete: `{"action":"delete","path":"/Users/me/project/old.swift"}` moves the item to Trash.
-            - Move: `{"action":"move","path":"/Users/me/project/old.swift","new_path":"/Users/me/project/renamed.swift"}`
-            """,
-            annotations: .repoPromptLocalDestructive,
-            inputSchema: .object(
-                properties: [
-                    "action": .string(description: "Operation to perform", enum: ["create", "delete", "move"]),
-                    "operation_id": .string(description: "Optional caller-stable correlation ID echoed in the mutation acknowledgement; not a deduplication or status lookup key"),
-                    "path": .string(description: "File path"),
-                    "content": .string(description: "File content (for create)"),
-                    "new_path": .string(description: "New path (for move)"),
-                    "if_exists": .string(description: "Behavior if the file already exists (for create)", enum: ["error", "overwrite"])
-                ],
-                required: ["action", "path"]
-            )
-        ) { [self] _, args in
-            try Task.checkCancellation()
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsPreMutationChecks)
-            guard let action = args["action"]?.stringValue,
-                  let path = args["path"]?.stringValue
-            else { throw MCPError.invalidParams("missing required fields") }
-
-            let content = args["content"]?.stringValue
-            let newPath = args["new_path"]?.stringValue
-            let ifExists = args["if_exists"]?.stringValue?.lowercased() ?? "error"
-            let suppliedOperationID = args["operation_id"]?.stringValue?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let operationID = suppliedOperationID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsPreMutationChecks, transition: .completed)
-            try Task.checkCancellation()
-
-            let reply: ToolResultDTOs.FileActionReply
-            do {
-                let acknowledgement = try await dependencies.files.performFileAction(action, path, content, newPath, ifExists, operationID)
-                reply = ToolResultDTOs.FileActionReply(
-                    status: "ok",
-                    action: action,
-                    path: path,
-                    newPath: newPath,
-                    warning: acknowledgement.warning,
-                    operationID: acknowledgement.operationID,
-                    mutationState: acknowledgement.mutationState,
-                    freshness: acknowledgement.freshness
-                )
-            } catch let failure as MCPMutationRetryableFailure {
-                reply = ToolResultDTOs.FileActionReply.retryableFailure(
-                    action: action,
-                    path: path,
-                    newPath: newPath,
-                    failure: failure
-                )
-            }
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsReplyConstruction)
-            let value = try Value(reply)
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsReplyConstruction, transition: .completed)
-            return value
+        runtime.canonicalTool(name: MCPWindowToolName.fileActions, freshnessPolicy: .providerManaged) { [self] _, args in
+            try await MCPFileActionExecution.reply(args: args, perform: dependencies.files.performFileAction)
         }
     }
 
@@ -305,83 +259,111 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         authority: ReadAuthority
     ) async throws -> Value {
         let dependencies = authority.dependencies
-        return try await Self.withActiveWorktreeStartupBenchmarkTag(lookupContext: authority.lookupContext) {
-            try await MCPToolWorkCountDiagnostics.withGitInvocation(
-                operation: MCPWindowToolName.getCodeStructure
-            ) {
+        return try await Self.executeGetCodeStructure(args: args, authority: .init(
+            store: dependencies.context.requirePromptVM().workspaceFileContextStore,
+            lookupContext: authority.lookupContext,
+            validate: { try await self.validate(authority) },
+            resolveExplicit: dependencies.files.resolveFilesForCodeStructure,
+            resolveSelected: { lookupContext, limit in
+                if !authority.isRunlessOneShotHint {
+                    try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
+                        try await dependencies.files.drainReadFileAutoSelection(authority.metadata, .canonicalSelection)
+                    }
+                }
+                return try await dependencies.context.resolveSelectedFilesForCodeStructure(authority.metadata, lookupContext, limit)
+            },
+            buildReply: dependencies.files.buildCodeStructureDTO
+        ))
+    }
+
+    struct CodeStructureAuthority {
+        let store: WorkspaceFileContextStore
+        let lookupContext: WorkspaceLookupContext
+        let validate: @MainActor () async throws -> Void
+        let resolveExplicit: MCPAppPhysicalCapabilityAdapters.ResolveFilesForCodeStructure
+        let resolveSelected: @MainActor (WorkspaceLookupContext, Int) async throws -> [WorkspaceFileRecord]
+        let buildReply: MCPAppPhysicalCapabilityAdapters.BuildCodeStructureDTO
+    }
+
+    nonisolated static func codeStructureRequest(_ args: [String: Value]) throws -> WorkspaceCodemapStructureRequest {
+        let allowedKeys: Set = ["paths", "expand", "depth", "signatures", "size"]
+        guard Set(args.keys).isSubset(of: allowedKeys) else {
+            throw MCPError.invalidParams("unknown get_code_structure parameter")
+        }
+
+        let direction: WorkspaceCodemapStructureTraversalDirection?
+        if let value = args["expand"] {
+            guard let raw = value.stringValue else {
+                throw MCPError.invalidParams("expand must be 'uses', 'used_by', or 'both'")
+            }
+            direction = switch raw {
+            case "uses": .referencedDefinitions
+            case "used_by": .referrers
+            case "both": .both
+            default: throw MCPError.invalidParams("expand must be 'uses', 'used_by', or 'both'")
+            }
+        } else {
+            direction = nil
+        }
+
+        let suppliedDepth: Int
+        if let value = args["depth"] {
+            guard let depth = value.intValue else {
+                throw MCPError.invalidParams("depth must be an integer")
+            }
+            suppliedDepth = depth
+        } else {
+            suppliedDepth = 1
+        }
+        guard (1 ... 4).contains(suppliedDepth) else {
+            throw MCPError.invalidParams("depth must be between 1 and 4")
+        }
+
+        let includesSignatures: Bool
+        if let value = args["signatures"] {
+            guard let signatures = value.boolValue else {
+                throw MCPError.invalidParams("signatures must be a boolean")
+            }
+            includesSignatures = signatures
+        } else {
+            includesSignatures = true
+        }
+
+        let size: WorkspaceCodemapGraphOutputSize
+        if let value = args["size"] {
+            guard let rawSize = value.stringValue,
+                  let parsedSize = WorkspaceCodemapGraphOutputSize(rawValue: rawSize)
+            else {
+                throw MCPError.invalidParams("size must be 'small', 'medium', or 'large'")
+            }
+            size = parsedSize
+        } else {
+            size = .medium
+        }
+        let budget = WorkspaceCodemapGraphPolicy.initial.queryBudget(
+            size: size,
+            includesSignatures: includesSignatures
+        )
+        return WorkspaceCodemapStructureRequest(
+            direction: direction,
+            maximumDepth: direction == nil ? 0 : suppliedDepth,
+            includesSignatures: includesSignatures,
+            size: size,
+            budget: budget
+        )
+    }
+
+    static func executeGetCodeStructure(args: [String: Value], authority: CodeStructureAuthority) async throws -> Value {
+        try await withActiveWorktreeStartupBenchmarkTag(lookupContext: authority.lookupContext) {
+            try await MCPToolWorkCountDiagnostics.withGitInvocation(operation: MCPWindowToolName.getCodeStructure) {
                 try Task.checkCancellation()
-                let allowedKeys: Set = ["paths", "expand", "depth", "signatures", "size"]
-                guard Set(args.keys).isSubset(of: allowedKeys) else {
-                    throw MCPError.invalidParams("unknown get_code_structure parameter")
-                }
-
-                let direction: WorkspaceCodemapStructureTraversalDirection?
-                if let value = args["expand"] {
-                    guard let raw = value.stringValue else {
-                        throw MCPError.invalidParams("expand must be 'uses', 'used_by', or 'both'")
-                    }
-                    direction = switch raw {
-                    case "uses": .referencedDefinitions
-                    case "used_by": .referrers
-                    case "both": .both
-                    default: throw MCPError.invalidParams("expand must be 'uses', 'used_by', or 'both'")
-                    }
-                } else {
-                    direction = nil
-                }
-
-                let suppliedDepth: Int
-                if let value = args["depth"] {
-                    guard let depth = value.intValue else {
-                        throw MCPError.invalidParams("depth must be an integer")
-                    }
-                    suppliedDepth = depth
-                } else {
-                    suppliedDepth = 1
-                }
-                guard (1 ... 4).contains(suppliedDepth) else {
-                    throw MCPError.invalidParams("depth must be between 1 and 4")
-                }
-
-                let includesSignatures: Bool
-                if let value = args["signatures"] {
-                    guard let signatures = value.boolValue else {
-                        throw MCPError.invalidParams("signatures must be a boolean")
-                    }
-                    includesSignatures = signatures
-                } else {
-                    includesSignatures = true
-                }
-
-                let size: WorkspaceCodemapGraphOutputSize
-                if let value = args["size"] {
-                    guard let rawSize = value.stringValue,
-                          let parsedSize = WorkspaceCodemapGraphOutputSize(rawValue: rawSize)
-                    else {
-                        throw MCPError.invalidParams("size must be 'small', 'medium', or 'large'")
-                    }
-                    size = parsedSize
-                } else {
-                    size = .medium
-                }
-                let budget = WorkspaceCodemapGraphPolicy.initial.queryBudget(
-                    size: size,
-                    includesSignatures: includesSignatures
-                )
-                let request = WorkspaceCodemapStructureRequest(
-                    direction: direction,
-                    maximumDepth: direction == nil ? 0 : suppliedDepth,
-                    includesSignatures: includesSignatures,
-                    size: size,
-                    budget: budget
-                )
+                let request = try codeStructureRequest(args)
 
                 await MCPToolExecutionHandlerPhaseContext.report(.getCodeStructureSeedResolution)
-                let metadata = authority.metadata
                 try Task.checkCancellation()
                 let lookupContext = authority.lookupContext
                 try Task.checkCancellation()
-                _ = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.awaitAppliedIngress(
+                _ = await authority.store.awaitAppliedIngress(
                     rootScope: lookupContext.rootScope
                 )
                 try Task.checkCancellation()
@@ -400,7 +382,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                     requestedPaths = translated
                     for path in translated {
                         try Task.checkCancellation()
-                        if let issue = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore
+                        if let issue = await authority.store
                             .exactPathResolutionIssue(
                                 for: path,
                                 kind: .either,
@@ -410,25 +392,16 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                             throw MCPError.invalidParams(PathResolutionIssueRenderer.message(for: issue))
                         }
                     }
-                    files = try await dependencies.files.resolveFilesForCodeStructure(
+                    files = try await authority.resolveExplicit(
                         translated,
                         lookupContext.rootScope,
-                        MCPServerViewModel.codeStructureSeedLimit(for: request)
+                        MCPCodeStructureRead.maximumSeedCount
                     )
                 } else {
-                    if !authority.isRunlessOneShotHint {
-                        try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                            try await dependencies.files.drainReadFileAutoSelection(metadata, .canonicalSelection)
-                        }
-                    }
-                    files = try await dependencies.context.resolveSelectedFilesForCodeStructure(
-                        metadata,
-                        lookupContext,
-                        MCPServerViewModel.codeStructureSeedLimit(for: request)
-                    )
+                    files = try await authority.resolveSelected(lookupContext, MCPCodeStructureRead.maximumSeedCount)
                 }
                 try Task.checkCancellation()
-                let reply = try await dependencies.files.buildCodeStructureDTO(
+                let reply = try await authority.buildReply(
                     files,
                     request,
                     true,
@@ -436,7 +409,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                     lookupContext
                 )
                 try Task.checkCancellation()
-                try await validate(authority)
+                try await authority.validate()
                 return try Value(reply)
             }
         }
@@ -457,10 +430,13 @@ final class MCPFileToolProvider: MCPAppToolProviding {
     static func executeDomainRead(args: [String: Value], tree authority: FileTreeAuthority) async throws -> Value {
         do {
             try await authority.validate()
-            return try await executeGetFileTree(args: args, authority: authority)
+            let result = try await executeGetFileTree(args: args, authority: authority)
+            try Task.checkCancellation()
+            return result
         } catch is CancellationError {
             throw CancellationError()
         } catch let failure as MCPFileToolAuthorityFailure {
+            try Task.checkCancellation()
             return try authorityFailureValue(toolName: MCPWindowToolName.getFileTree, args: args, failure: failure)
         }
     }
@@ -551,20 +527,25 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
     }
 
-    private func executeReadFile(
-        args: [String: Value],
-        authority: ReadAuthority,
+    static func executeContentRead(
+        toolName: String, args: [String: Value], authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
     ) async throws -> Value {
-        try await executeReadFileBody(args: args, authority: authority, sideEffects: sideEffects)
+        switch toolName {
+        case MCPWindowToolName.readFile:
+            try await executeReadFileBody(args: args, authority: authority, sideEffects: sideEffects)
+        case MCPWindowToolName.search:
+            try await executeFileSearchToolValue(args: args, authority: authority, sideEffects: sideEffects)
+        default:
+            throw MCPError.invalidParams("Unsupported content read tool: \(toolName)")
+        }
     }
 
-    private func executeReadFileBody(
+    private static func executeReadFileBody(
         args: [String: Value],
-        authority: ReadAuthority,
+        authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
     ) async throws -> Value {
-        let dependencies = authority.dependencies
         try Task.checkCancellation()
         await MCPToolExecutionHandlerPhaseContext.report(.readFileRequestResolution)
         EditFlowPerf.lifecycleEvent(EditFlowPerf.Lifecycle.ReadFile.providerEntered)
@@ -600,24 +581,26 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         await MCPToolExecutionHandlerPhaseContext.report(.readFileRequestResolution, transition: .completed)
         try Task.checkCancellation()
         await MCPToolExecutionHandlerPhaseContext.report(.readFileContentRead)
-        let unprojectedReadResult: MCPAppFileReadResult
+        let readResult: MCPAppFileReadResult
         do {
-            unprojectedReadResult = try await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.providerReadEnvelope) {
-                if let artifactReply = try await dependencies.files.readSelectedAuthorizedGitArtifact(
+            readResult = try await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.providerReadEnvelope) {
+                if let artifactReply = try await authority.readArtifact(
                     path,
                     translatedArtifactPath,
                     startLine1Based,
                     limit,
                     metadata,
-                    lookupContext
+                    lookupContext,
+                    worktreeScope
                 ) {
                     return .nonSelecting(reply: artifactReply)
                 }
-                return try await dependencies.files.readFile(
+                return try await authority.readFile(
                     exactInput,
                     startLine1Based,
                     limit,
-                    lookupContext
+                    lookupContext,
+                    worktreeScope
                 )
             }
         } catch WorkspaceAppliedIngressWaitError.timedOut {
@@ -629,31 +612,12 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
         await MCPToolExecutionHandlerPhaseContext.report(.readFileContentRead, transition: .completed)
         try Task.checkCancellation()
-        let unprojectedReply = switch unprojectedReadResult {
-        case let .workspace(reply, _), let .nonSelecting(reply): reply
-        }
-        let readResult: MCPAppFileReadResult = try await EditFlowPerf.measure(
-            EditFlowPerf.Stage.ReadFile.providerReplyProjection
-        ) {
-            let reply = try await MCPReadFileToolProjection.projectReply(
-                unprojectedReply,
-                displayPath: unprojectedReply.displayPath,
-                worktreeScope: worktreeScope
-            )
-            return switch unprojectedReadResult {
-            case let .workspace(_, absolutePhysicalPath):
-                .workspace(reply: reply, absolutePhysicalPath: absolutePhysicalPath)
-            case .nonSelecting:
-                .nonSelecting(reply: reply)
-            }
-        }
-        try Task.checkCancellation()
         let autoSelectOutcome = switch readResult {
         case .workspace where !authority.isRunlessOneShotHint: "attempted"
         case .workspace: "skipped"
         case .nonSelecting: "skipped"
         }
-        try await validate(authority)
+        try await authority.validate()
         await MCPToolExecutionHandlerPhaseContext.report(.readFileAutoSelection)
         try await EditFlowPerf.measure(
             EditFlowPerf.Stage.ReadFile.providerAutoSelect,
@@ -662,16 +626,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             if case let .workspace(reply, absolutePhysicalPath) = readResult,
                !authority.isRunlessOneShotHint
             {
-                try await sideEffects.submitAndWait(fingerprint: "read_file_auto_selection") { [weak self] in
-                    guard let self else { throw CancellationError() }
-                    _ = try await applyReadFileSideEffect(
-                        reply: reply,
-                        requestedPath: path,
-                        absolutePhysicalPath: absolutePhysicalPath,
-                        metadata: metadata,
-                        authority: authority.frozen,
-                        files: dependencies.files
-                    )
+                try await sideEffects.submitAndWait(fingerprint: "read_file_auto_selection") { [select = authority.selectRead] in
+                    try await select(reply, path, absolutePhysicalPath)
                 }
             }
         }
@@ -680,7 +636,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         let projectedReply = switch readResult {
         case let .workspace(reply, _), let .nonSelecting(reply): reply
         }
-        try await validate(authority)
+        try await authority.validate()
         let value = try await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.providerValueEncoding) {
             try await MCPProviderProjectionWorker.encode(
                 projectedReply,
@@ -710,9 +666,9 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         )
     }
 
-    private func executeFileSearchToolValue(
+    private static func executeFileSearchToolValue(
         args: [String: Value],
-        authority: ReadAuthority,
+        authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
     ) async throws -> Value {
         EditFlowPerf.lifecycleEvent(EditFlowPerf.Lifecycle.Search.providerEntered)
@@ -725,7 +681,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         )
 
         try Task.checkCancellation()
-        try await validate(authority)
+        try await authority.validate()
         let value = try EditFlowPerf.measure(EditFlowPerf.Stage.Search.providerValueEncoding) {
             try Value(reply)
         }
@@ -733,12 +689,11 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         return value
     }
 
-    private func executeFileSearch(
+    private static func executeFileSearch(
         args: [String: Value],
-        authority: ReadAuthority,
+        authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
     ) async throws -> ToolResultDTOs.SearchResultDTO {
-        let dependencies = authority.dependencies
         try Task.checkCancellation()
         let rawPattern = args["pattern"]?.stringValue ?? ""
         let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -768,7 +723,6 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
 
         let mode = SearchMode(rawValue: modeRaw) ?? .auto
-        let metadata = authority.metadata
         try Task.checkCancellation()
         let lookupContext = EditFlowPerf.measure(
             EditFlowPerf.Stage.Search.providerLookupContextResolution,
@@ -790,7 +744,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 EditFlowPerf.Stage.Search.providerWorkspaceSearchAwait,
                 EditFlowPerf.Dimensions(searchMode: mode.rawValue, countOnly: countOnly)
             ) {
-                try await dependencies.selection.workspaceSearch(
+                try await authority.search(
                     pattern, mode, regex, true, maxResults, maxResults, limiters, includeExts, excludePatterns, contextLines, wholeWord, countOnly, pattern.contains(" "), lookupRootScope
                 )
             }
@@ -875,7 +829,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         defer { endDTOBuildIfNeeded() }
 
         try Task.checkCancellation()
-        let displayStore = try dependencies.context.requirePromptVM().workspaceFileContextStore
+        let displayStore = authority.store
         let displayRootRefsSnapshot = await EditFlowPerf.measure(
             EditFlowPerf.Stage.Search.dtoRootRefSnapshotLookup,
             dtoBuildDimensions()
@@ -1082,64 +1036,19 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             )
         )
         try Task.checkCancellation()
-        try await validate(authority)
+        try await authority.validate()
         try await EditFlowPerf.measure(
             EditFlowPerf.Stage.Search.providerAutoSelection,
             EditFlowPerf.Dimensions(searchMode: mode.rawValue, contextLines: contextLines)
         ) {
             if !authority.isRunlessOneShotHint {
-                try await sideEffects.submitAndWait(fingerprint: "file_search_auto_selection") { [weak self] in
-                    guard let self else { throw CancellationError() }
-                    _ = try await applyFileSearchSideEffect(
-                        mode: mode,
-                        contextLines: contextLines,
-                        reply: reply,
-                        resolvedPhysicalPaths: autoSelectionResolvedPhysicalPaths,
-                        metadata: metadata,
-                        authority: authority.frozen,
-                        files: dependencies.files
-                    )
+                try await sideEffects.submitAndWait(fingerprint: "file_search_auto_selection") { [select = authority.selectSearch] in
+                    try await select(mode, contextLines, reply, autoSelectionResolvedPhysicalPaths)
                 }
             }
         }
         EditFlowPerf.lifecycleEvent(EditFlowPerf.Lifecycle.Search.providerAutoSelectionReturned)
         return reply
-    }
-
-    private func applyReadFileSideEffect(
-        reply: ToolResultDTOs.ReadFileReply,
-        requestedPath: String,
-        absolutePhysicalPath: String,
-        metadata: MCPRequestMetadata,
-        authority: MCPFrozenFileToolAuthority,
-        files: MCPAppPhysicalCapabilityAdapters.Files
-    ) async throws -> Bool {
-        try await files.enqueueReadFileAutoSelection(
-            reply,
-            requestedPath,
-            absolutePhysicalPath,
-            metadata,
-            authority
-        )
-    }
-
-    private func applyFileSearchSideEffect(
-        mode: SearchMode,
-        contextLines: Int,
-        reply: ToolResultDTOs.SearchResultDTO,
-        resolvedPhysicalPaths: [String],
-        metadata: MCPRequestMetadata,
-        authority: MCPFrozenFileToolAuthority,
-        files: MCPAppPhysicalCapabilityAdapters.Files
-    ) async throws -> Bool {
-        try await files.enqueueFileSearchAutoSelection(
-            mode,
-            contextLines,
-            reply,
-            resolvedPhysicalPaths,
-            metadata,
-            authority
-        )
     }
 
     static func searchRetryableFailureDTO(

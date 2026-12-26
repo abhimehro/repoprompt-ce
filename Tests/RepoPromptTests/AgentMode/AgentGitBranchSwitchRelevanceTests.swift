@@ -1,4 +1,6 @@
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
+import RepoPromptVCS
 import XCTest
 
 @MainActor

@@ -79,11 +79,41 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(metrics["app_static_shared_declarations"], 1)
         self.assertEqual(metrics["app_shared_accessor_uses"], 1)  # only the real call site; comment excluded
         self.assertEqual(metrics["app_userdefaults_standard_uses"], 1)
+        self.assertEqual(metrics["tests_app_target_swift_files"], 1)
+        self.assertEqual(metrics["tests_app_target_swift_lines"], 2)
         self.assertEqual(metrics["tests_testable_import_app_files"], 1)
         self.assertEqual(metrics["tests_sleep_calls"], 1)
         self.assertEqual(metrics["app_wrong_way_file_edges"], 1)  # Utilities -> App; unranked Features/Chat ignored
         self.assertEqual(metrics["app_largest_cycle_components"], 2)
         self.assertEqual(details["top_wrong_way_targets"][0]["file"], "App/FontPresetValue.swift")
+
+    def test_testable_app_import_counts_swift_imports(self) -> None:
+        cases = (
+            ("leading SPI", "@_spi(TestSupport) @testable import RepoPromptApp\n", 1),
+            ("trailing SPI", "@testable @_spi(TestSupport) import RepoPromptApp\n", 1),
+            ("conditional", "#if DEBUG\n    @testable import RepoPromptApp\n#endif\n", 1),
+            ("scoped with a comment", "@testable /* comment */ import struct RepoPromptApp.Model\n", 1),
+            (
+                "comment delimiters inside strings",
+                'let opening = "/*"\n@testable import RepoPromptApp\nlet closing = "*/"\n',
+                1,
+            ),
+            (
+                "quoted strings within interpolation",
+                'let delimiters = "\\("/*") \\("*/")"\n@testable import RepoPromptApp\n',
+                1,
+            ),
+            ("multiple imports in one file", "@testable import RepoPromptApp\n@testable import RepoPromptApp\n", 1),
+            ("regular import", "import RepoPromptApp\n", 0),
+            ("nested comment", "/*\n/* nested */\n@testable import RepoPromptApp\n*/\n", 0),
+            ("raw multiline string", 'let fixture = #"""\n@testable import RepoPromptApp\n"""#\n', 0),
+        )
+        for name, code, expected in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write(root, "Tests/RepoPromptTests/FixtureTests.swift", code)
+                metrics, _ = mm.collect(root)
+                self.assertEqual(metrics["tests_testable_import_app_files"], expected)
 
 
 class RatchetCommandTests(unittest.TestCase):
@@ -180,6 +210,10 @@ class RatchetCommandTests(unittest.TestCase):
              "let value = 0\n" * 4999, "let value = 0\n" * 5001),
             ("app_files_over_2000_lines", "Sources/RepoPrompt/Features/Chat/Large.swift",
              "let value = 0\n" * 1999, "let value = 0\n" * 2001),
+            ("app_type_families_over_10000_lines", "Sources/RepoPrompt/Features/Chat/Huge+Part6.swift",
+             "let value = 0\n" * 1000, "let value = 0\n" * 1002),
+            ("app_type_families_over_5000_lines", "Sources/RepoPrompt/Features/Chat/Split+Part4.swift",
+             "let value = 0\n" * 500, "let value = 0\n" * 502),
             ("tests_testable_import_app_files", "Tests/RepoPromptTests/MoreTests.swift",
              "", "@testable import RepoPromptApp\n"),
             ("app_static_shared_declarations", "Sources/RepoPrompt/Features/Chat/More.swift",
@@ -189,6 +223,12 @@ class RatchetCommandTests(unittest.TestCase):
             with self.subTest(metric=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 make_fixture(root)
+                if name == "app_type_families_over_10000_lines":
+                    for part in range(1, 6):
+                        write(root, f"Sources/RepoPrompt/Features/Chat/Huge+Part{part}.swift", "let value = 0\n" * 1800)
+                elif name == "app_type_families_over_5000_lines":
+                    for part in range(1, 4):
+                        write(root, f"Sources/RepoPrompt/Features/Chat/Split+Part{part}.swift", "let value = 0\n" * 1500)
                 write(root, path, before_text)
                 baseline = root / "ratchets.json"
                 self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
@@ -201,11 +241,11 @@ class RatchetCommandTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("modularization advisory: app_target_swift_lines:", result.stdout)
                 self.assertIn("not gated", result.stdout)
-                self.assertEqual(
-                    result.stderr,
-                    f"modularization ratchets regressed:\n  - {name}: "
-                    f"{recorded[name] + 1} > baseline {recorded[name]}\n",
-                )
+                expected_line = f"  - {name}: {recorded[name] + 1} > baseline {recorded[name]}"
+                if name == "app_files_over_5000_lines":
+                    family = "app_type_families_over_5000_lines"
+                    expected_line += f"\n  - {family}: {recorded[family] + 1} > baseline {recorded[family]}"
+                self.assertEqual(result.stderr, f"modularization ratchets regressed:\n{expected_line}\n")
                 self.assertEqual(baseline.read_bytes(), original)
 
     def test_check_missing_baseline_keys_remain_cli_failures(self) -> None:
@@ -250,10 +290,65 @@ class RatchetCommandTests(unittest.TestCase):
         self.assertEqual(mm.baseline_raises(current, baseline), ["tests_sleep_calls: 5 -> 6"])
         self.assertEqual(mm.baseline_raises(dict(baseline, tests_sleep_calls=4), baseline), [])
 
+    def test_app_test_size_metrics_track_only_repo_prompt_tests_and_refuse_upward_update(self) -> None:
+        self.assertIn("tests_app_target_swift_files", mm.TRACKED_METRICS)
+        self.assertIn("tests_app_target_swift_lines", mm.TRACKED_METRICS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            write(root, "Tests/RepoPromptCodeMapCoreTests/CoreTests.swift", "let ignored = 1\n" * 10)
+            baseline = root / "ratchets.json"
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
+            recorded = json.loads(baseline.read_text(encoding="utf-8"))["metrics"]
+            self.assertEqual(recorded["tests_app_target_swift_files"], 1)
+            self.assertEqual(recorded["tests_app_target_swift_lines"], 2)
+
+            # Adding tests in an app-free module target must not grow RepoPromptTests size.
+            write(root, "Tests/RepoPromptCodeMapCoreTests/MoreCoreTests.swift", "let alsoIgnored = 2\n" * 5)
+            module_only = self.run_cli(root, baseline)
+            self.assertEqual(module_only.returncode, 0, module_only.stderr)
+            self.assertNotIn("tracked metrics grew", module_only.stdout)
+
+            # Growing Tests/RepoPromptTests reports tracked drift and refuses upward update without override.
+            write(root, "Tests/RepoPromptTests/ExtraTests.swift", "func testExtra() {}\n" * 3)
+            grown = self.run_cli(root, baseline)
+            self.assertEqual(grown.returncode, 0, grown.stderr)
+            self.assertIn("tests_app_target_swift_files: 1 -> 2", grown.stdout)
+            self.assertIn("tests_app_target_swift_lines: 2 -> 5", grown.stdout)
+            refused = self.run_cli(root, baseline, "update")
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("refusing to raise baseline", refused.stderr)
+            self.assertIn("tests_app_target_swift_files: 1 -> 2", refused.stderr)
+            self.assertIn("tests_app_target_swift_lines: 2 -> 5", refused.stderr)
+
+            # Shrinking Tests/RepoPromptTests reports improvement and allows plain downward update.
+            (root / "Tests/RepoPromptTests/ExtraTests.swift").unlink()
+            write(root, "Tests/RepoPromptTests/ChatTests.swift", "@testable import RepoPromptApp\n")
+            improved = self.run_cli(root, baseline)
+            self.assertEqual(improved.returncode, 0, improved.stderr)
+            self.assertIn("tests_app_target_swift_lines: 2 -> 1", improved.stdout)
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
+            updated = json.loads(baseline.read_text(encoding="utf-8"))["metrics"]
+            self.assertEqual(updated["tests_app_target_swift_lines"], 1)
+
     def test_check_fails_without_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             make_fixture(Path(tmp))
             self.assertEqual(self.run_main("check", "--root", tmp, "--baseline", str(Path(tmp) / "none.json")), 1)
+
+    def test_type_family_metrics_group_extension_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            write(root, "Sources/RepoPrompt/Features/Chat/GodClass.swift", "let a = 1\n" * 1800)
+            write(root, "Sources/RepoPrompt/Features/Chat/GodClass+One.swift", "let b = 1\n" * 1800)
+            write(root, "Sources/RepoPrompt/Features/Chat/GodClass+Two.swift", "let c = 1\n" * 1800)
+            metrics, details = mm.collect(root)
+        self.assertEqual(metrics["app_files_over_2000_lines"], 0)
+        self.assertEqual(metrics["app_type_families_over_5000_lines"], 1)
+        self.assertEqual(metrics["app_type_families_over_10000_lines"], 0)
+        self.assertEqual(metrics["app_largest_type_family_lines"], 5400)
+        self.assertEqual(details["largest_type_families"][0], {"family": "GodClass", "files": 3, "lines": 5400})
 
     def test_regressions_reports_missing_metric(self) -> None:
         problems = mm.regressions({name: 0 for name in mm.RATCHETED_METRICS}, {})

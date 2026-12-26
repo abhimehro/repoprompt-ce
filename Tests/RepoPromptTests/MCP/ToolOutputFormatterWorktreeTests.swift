@@ -1,6 +1,7 @@
 import MCP
 @testable import RepoPromptApp
 import RepoPromptFileSystem
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
@@ -483,6 +484,22 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
         }
     }
 
+    func testScopedReadProjectionPreservesLogicalPathRangeAndArtifactAlias() async throws {
+        let prepared = await WorkspaceInteractiveReadProcessor.prepareOffActor("first\nsecond\nthird")
+        for path in ["Project/file.swift", "git:HEAD:Project/file.swift"] {
+            let scoped = try await MCPReadFileToolProjection.makeReply(
+                preparedContent: prepared, startLine1Based: 2, lineCount: 1, displayPath: path, worktreeScope: Self.scope()
+            )
+            XCTAssertEqual(scoped.reply.worktreeScope, Self.scope())
+            XCTAssertEqual(scoped.reply.displayPath, path)
+            XCTAssertEqual(scoped.reply.firstLine, 2)
+            XCTAssertEqual(scoped.reply.lastLine, 2)
+            XCTAssertEqual(scoped.reply.totalLines, 3)
+            XCTAssertEqual(scoped.returnedLineCount, 1)
+            XCTAssertEqual(scoped.reply.content, "second\n")
+        }
+    }
+
     private static func scope() -> ToolResultDTOs.WorktreeScopeDTO {
         ToolResultDTOs.WorktreeScopeDTO(
             kind: "session_bound_worktree",
@@ -772,7 +789,22 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
                 result: value, emitResources: false
             ))
             XCTAssertEqual(try JSONDecoder().decode(Value.self, from: Data(raw.utf8)), value, scenario.label)
+            XCTAssertEqual(String(text[jsonStart ..< jsonEnd]), raw, scenario.label)
         }
+    }
+
+    func testSessionAdminNonInventoryResponseUsesCompactJSON() throws {
+        let value: Value = .object([
+            "result": .string("denied"),
+            "reason": .string("Review \n /tmp/example"),
+            "capabilities": .array([.string("observe"), .string("organize")])
+        ])
+        let text = try Self.onlyText(ToolOutputFormatter.buildContentBlocks(
+            toolName: "session_admin", args: ["op": .string("scope_status")], result: value, emitResources: false
+        ))
+
+        XCTAssertEqual(try JSONDecoder().decode(Value.self, from: Data(text.utf8)), value)
+        XCTAssertFalse(text.contains("\n"))
     }
 
     func testIncompleteHistoryScansNeverImplyAnEmptyWorkspace() throws {

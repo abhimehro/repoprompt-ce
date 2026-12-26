@@ -13,6 +13,14 @@ final class AgentRepromptHistoryTests: XCTestCase {
         XCTAssertFalse(message.conversationMessages[0].content.contains("recentChat"))
     }
 
+    func testExternalInputDoesNotBecomeRepromptHistory() {
+        let external: [AgentChatItem] = [.user("external task", externalInputMetadata: .init(origin: .externalClient, context: "reference")), .assistant("external answer")]
+        let items = sequenced(turn("one", "reply one") + external + turn("two", "reply two"))
+        let history = AgentRepromptHistory.make(items: items, compactedAt: nil, hasActiveTurn: false)
+        XCTAssertEqual(history.map(\.user), ["one", "two"])
+        XCTAssertEqual(history.map(\.assistant), ["reply one", "reply two"])
+    }
+
     func testCanonicalCompletionProofIsRequiredWhenProvided() {
         let first = turn("one", "reply one")
         let second = turn("two", "reply two")
@@ -183,7 +191,9 @@ final class AgentRepromptHistoryTests: XCTestCase {
 
     private func sequenced(_ items: [AgentChatItem]) -> [AgentChatItem] {
         items.enumerated().map { index, item in
-            .init(id: item.id, timestamp: item.timestamp, kind: item.kind, text: item.text, sequenceIndex: index)
+            var copy = item
+            copy.sequenceIndex = index
+            return copy
         }
     }
 }
@@ -216,7 +226,7 @@ final class AgentRepromptModelPolicyTests: XCTestCase {
         XCTAssertEqual(AgentRepromptModelPolicy.resolve(selection: AIModel.gpt61SolLow.rawValue, currentProvider: .codexExec, configured: [codex, .gpt61SolLow]), .gpt61SolLow)
     }
 
-    func testMenuSharesOneAvailabilityPassAndActionsResolveFreshPinnedDefault() async throws {
+    func testPillMenuSharesOneAvailabilityPassAndActionsResolveFreshPinnedDefault() async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
         let vm = fixture.viewModel
@@ -226,19 +236,49 @@ final class AgentRepromptModelPolicyTests: XCTestCase {
             checks[model, default: 0] += 1
             return model == claude || model == .gpt61SolLow
         }
-        let menu = vm.repromptMenuModels()
-        XCTAssertEqual(menu.resolved, claude)
-        XCTAssertTrue(menu.configured.contains(claude))
+        let menu = vm.repromptPillProps()
+        XCTAssertEqual(menu.resolvedModel, claude)
+        XCTAssertTrue(menu.configuredModels.contains(claude))
+        XCTAssertTrue(menu.isAvailable)
+        XCTAssertTrue(menu.dataDisclosure.contains { $0.contains(claude.displayName) })
+        XCTAssertTrue(menu.modelSelectionRaw.isEmpty)
         XCTAssertFalse(checks.isEmpty)
         XCTAssertTrue(checks.values.allSatisfy { $0 == 1 }, "Menu resolution must reuse its filtered list")
         XCTAssertNil(vm.repromptDefaultModel, "An off menu must not pin a billing route")
 
         vm.repromptEnabled = true
-        XCTAssertEqual(vm.repromptMenuModels().resolved, claude)
+        XCTAssertEqual(vm.repromptPillProps().resolvedModel, claude)
         XCTAssertEqual(vm.repromptDefaultModel?.model, claude)
         vm.repromptAvailability = { $0 == .gpt61SolLow }
         XCTAssertNil(vm.resolvedRepromptModel(), "Actions must not reuse the earlier menu's availability")
-        XCTAssertNil(vm.repromptMenuModels().resolved, "Losing a pinned route must not silently switch billing")
+        let refreshed = vm.repromptPillProps()
+        XCTAssertNil(refreshed.resolvedModel, "Losing a pinned route must not silently switch billing")
+        XCTAssertEqual(refreshed.configuredModels, [.gpt61SolLow])
+        XCTAssertFalse(refreshed.isAvailable)
+        XCTAssertTrue(refreshed.dataDisclosure.isEmpty)
+        vm.setRepromptModelRaw(AIModel.gpt61SolLow.rawValue)
+        XCTAssertEqual(vm.repromptPillProps().modelSelectionRaw, AIModel.gpt61SolLow.rawValue)
+    }
+
+    func testPillClickRejectsChangedRecipientAndPayloadUntilRedisclosed() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        let vm = fixture.viewModel
+        let claude = AgentRepromptModelPolicy.preferredClaude
+        vm.repromptAvailability = { $0 == .gpt61SolLow }
+        let shown = vm.repromptPillProps()
+        XCTAssertEqual(shown.resolvedModel, .gpt61SolLow)
+
+        vm.repromptAvailability = { $0 == claude || $0 == .gpt61SolLow }
+        XCTAssertFalse(vm.validateRepromptPillDisclosure(shown))
+        let redisclosed = vm.ui.statusPills.snapshot.reprompt
+        XCTAssertEqual(redisclosed.resolvedModel, claude)
+        XCTAssertTrue(vm.validateRepromptPillDisclosure(redisclosed))
+        XCTAssertNil(vm.repromptDefaultModel)
+
+        vm.setRepromptIncludesRecentChat(!vm.repromptIncludesRecentChat)
+        XCTAssertFalse(vm.validateRepromptPillDisclosure(redisclosed))
+        XCTAssertTrue(vm.validateRepromptPillDisclosure(vm.ui.statusPills.snapshot.reprompt))
     }
 
     func testResolvedDefaultDisappearingRequiresChoiceRatherThanBillingRouteSwitch() async throws {
@@ -355,6 +395,18 @@ final class AgentRepromptModelPolicyTests: XCTestCase {
     func testSideCallModelsIncludeDirectRoutes() {
         XCTAssertTrue(AgentRepromptModelPolicy.supportsSideCall(.gpt61SolLow))
         XCTAssertTrue(AgentRepromptModelPolicy.supportsSideCall(AgentRepromptModelPolicy.preferredClaude))
+    }
+
+    func testOpenCodeRepromptRequiresAnExplicitConnectedSelection() {
+        let model = AIModel.openCodeCustom(name: "google/gemini-test")
+        let automatic = AgentRepromptModelPolicy.preferredCodex
+        let selection = model.rawValue
+        XCTAssertTrue(model.canStream)
+        XCTAssertTrue(AgentRepromptModelPolicy.supportsSideCall(model))
+        XCTAssertEqual(AgentRepromptModelPolicy.resolve(selection: selection, currentProvider: .codexExec, configured: [automatic, model]), model)
+        XCTAssertNil(AgentRepromptModelPolicy.resolve(selection: selection, currentProvider: .codexExec, configured: [automatic]))
+        XCTAssertEqual(AgentRepromptModelPolicy.resolve(selection: nil, currentProvider: .codexExec, configured: [model, automatic]), automatic)
+        XCTAssertNil(AgentRepromptModelPolicy.resolve(selection: nil, currentProvider: .openCode, configured: [model]))
     }
 
     func testPreparationSendsDraftAttachmentsAndConversationButNoManifest() async throws {

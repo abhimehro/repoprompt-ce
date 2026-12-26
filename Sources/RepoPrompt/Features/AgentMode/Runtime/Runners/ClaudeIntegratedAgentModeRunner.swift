@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptProcess
 import RepoPromptProviderQuota
@@ -11,6 +12,7 @@ final class ClaudeIntegratedAgentModeRunner {
         case completed
         case cancelled
         case failed(errorText: String?, shouldShutdownSession: Bool)
+        case claudeSizeFailure(ClaudeTurnSizeFailure)
     }
 
     /// Claude's native stream reports terminal cancellation and failure as values,
@@ -71,10 +73,16 @@ final class ClaudeIntegratedAgentModeRunner {
         guard let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session),
               session.claudeController != nil, listener.pendingProviderTurnID == turnID,
               listener.subscription == nil, listener.isCurrent(),
-              let cleanup = listener.routingCleanup,
+              let cleanup = listener.routingCleanup as? AgentSessionRuntimeHost.RunRoutingCleanup,
               let subscription = listener.reserve()
         else { return false }
-        let owner = session.beginRunAttempt(source: "claudeNative.providerInitiated")
+        let attemptID = UUID()
+        if case .refused = claudeCoordinator.prepareAdoptedRunRoute(session: session, runID: runID, attemptID: attemptID, cleanup: cleanup) {
+            listener.close(subscription, returningTail: false)
+            listener.terminalPublished(for: subscription)
+            return false
+        }
+        let owner = session.beginRunAttempt(source: "claudeNative.providerInitiated", attemptID: attemptID)
         session.claudeTerminalAnchor = (owner, .none)
         session.beginProviderInitiatedTurnAccounting()
         session.activeReasoningItemID = nil
@@ -82,6 +90,7 @@ final class ClaudeIntegratedAgentModeRunner {
         session.codexReasoningSegmentsByKey.removeAll()
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
+        session.clearClaudeCooperativeSettlementHolds()
         session.claudeExpectedTurnIDs = [turnID]
         session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
         session.setRunningStatus("Thinking…", source: .transport)
@@ -112,10 +121,14 @@ final class ClaudeIntegratedAgentModeRunner {
             )
             let state: AgentSessionRunState
             let error: String?
+            var sizeFailure: ClaudeTurnSizeFailure?
             switch outcome {
             case .completed: (state, error) = (.completed, nil)
             case .cancelled: (state, error) = (.cancelled, nil)
             case let .failed(message, _): (state, error) = (.failed, message)
+            case let .claudeSizeFailure(failure):
+                (state, error) = (.failed, nil)
+                sizeFailure = failure
             }
             await finalize(
                 session: session,
@@ -125,7 +138,8 @@ final class ClaudeIntegratedAgentModeRunner {
                 terminalState: state,
                 errorText: error,
                 notifyTurnComplete: state == .completed,
-                shouldShutdownSession: state == .failed
+                shouldShutdownSession: state == .failed && sizeFailure == nil,
+                sizeFailure: sizeFailure
             )
         }
         return true
@@ -187,6 +201,10 @@ final class ClaudeIntegratedAgentModeRunner {
             }
         }
         guard stopFence?.permitsStart(of: session) ?? true else { return }
+        guard !session.pendingHandoff.awaitsLocalClaudeOverflowInput || localComposerCandidate != nil else {
+            startOutcome?.recordStartFailure(message: "The fresh Claude conversation is waiting for local composer input.")
+            return
+        }
         let runID = session.claudeController.flatMap { _ in
             AgentModeProcessRunIdentity.existingProcessRunID(for: session)
         } ?? AgentModeProcessRunIdentity.startFreshProcessRun(for: session)
@@ -199,7 +217,7 @@ final class ClaudeIntegratedAgentModeRunner {
         }
         if reservedEvents == nil { reservedEvents = claudeCoordinator.reserveEvents(for: session) }
         guard let (listener, subscription) = reservedEvents else {
-            let message = ClaudeAgentModeCoordinator.inputNotSentMessage
+            let message = ClaudeCoordinatorPolicy.inputNotSentMessage
             startOutcome?.recordStartFailure(message: message)
             if localComposerCandidate != nil {
                 session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
@@ -209,9 +227,12 @@ final class ClaudeIntegratedAgentModeRunner {
             }
             return
         }
+        // A direct submission carries its own row and prepared message. FIFO estimates
+        // belong to instructions that were accepted into a provider queue.
         let attachmentReservationID = hooks.prepareNonCodexTurnInputs(
             session: session, attachments: attachments,
-            initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun
+            initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun,
+            consumesQueuedEstimate: initialUserItemID == nil
         )
         session.activeReasoningItemID = nil
         session.reasoningItemIDsByGroupID.removeAll()
@@ -224,6 +245,7 @@ final class ClaudeIntegratedAgentModeRunner {
         }
         let qualifiesQuietProvider = session.selectedAgent == .claudeCode
         let ownership = session.beginRunAttempt(source: "claudeNative")
+        startOutcome?.recordNewAttempt(ownership)
         session.installRunAttemptTerminalResources(ownership: ownership) { [weak session] terminalState in
             {
                 switch terminalState {
@@ -259,6 +281,7 @@ final class ClaudeIntegratedAgentModeRunner {
         session.runState = .running
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
+        session.clearClaudeCooperativeSettlementHolds()
         session.claudeExpectedTurnIDs.removeAll()
         let parkedIDs = listener.providerTurnIDs.union(listener.pendingProviderTurnID.map { [$0] } ?? [])
         session.claudeExpectedTurnIDs.formUnion(parkedIDs)
@@ -274,7 +297,9 @@ final class ClaudeIntegratedAgentModeRunner {
         let rollbackUserItemID = providerControlCommand == nil && selfCompactDispatchID == nil && !isPeriodic
             ? initialUserItemID
             : nil
-        session.agentTask = Task { [weak self, weak session, hooks] in
+        session.agentTask = Task { [weak self, weak session, weak startOutcome, hooks] in
+            let dispatchObservation = providerLaunchInput?.dispatchObservation
+            defer { dispatchObservation?.finish() }
             guard let session else { return }
             defer {
                 if receipt.disposition(for: session) != .claimLost {
@@ -351,8 +376,12 @@ final class ClaudeIntegratedAgentModeRunner {
                 let providerName = session.selectedAgent.rawValue
                 var startupRefused = false
                 var didSendToProvider = false
+                var compactBoundaryVerified = false
                 var routeRefusalMessage: String?
                 var nativeFailureMetadata: (errorText: String?, shouldShutdownSession: Bool)?
+                var claudeSizeFailure: ClaudeTurnSizeFailure?
+                var overflowInput: ClaudeAgentModeCoordinator.OverflowInputEvidence?
+                var overflowTerminalInputID: UUID?
                 let report = await DomainAgentRunExecutionCore.execute(
                     failureText: { _ in nativeFailureMetadata?.errorText ?? "" }
                 ) {
@@ -386,9 +415,14 @@ final class ClaudeIntegratedAgentModeRunner {
                         // policy re-armed; the lease that installed it still owns it here.
                         reinstallRunRoutingPolicy: { await lease.reinstallPolicyForReplacementProcess() },
                         providerLaunchInput: providerLaunchInput,
-                        routingLease: lease
+                        routingLease: lease,
+                        overflowEvidence: (receipt, { overflowInput = $0 })
                     )
-                    if sendOutcome == .sent { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
+                    if sendOutcome == .sent {
+                        session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+                    } else {
+                        dispatchObservation?.finish()
+                    }
                     if let dedicatedNoteID, sendOutcome != .sent {
                         AgentSelfCompactParkedPrefix.reparkUnattemptedDedicatedNote(dedicatedNoteID, session: session) {
                             self.hooks.persistence.scheduleSave(session)
@@ -413,7 +447,7 @@ final class ClaudeIntegratedAgentModeRunner {
                         if !isPeriodic, providerControlCommand == nil, selfCompactDispatchID == nil { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, true) }
                     case let .failed(message):
                         nativeFailureMetadata = (errorText: nil, shouldShutdownSession: false)
-                        if ClaudeAgentModeCoordinator.isRouteVerificationFailure(message) {
+                        if ClaudeCoordinatorPolicy.isRouteVerificationFailure(message) {
                             routeRefusalMessage = message
                         }
                         throw NativeTerminalFailure()
@@ -426,12 +460,23 @@ final class ClaudeIntegratedAgentModeRunner {
                     _ = await lease.releaseWhenRouted()
 
                     session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
+                    let compactInputID = if providerControlCommand?.claudeWakeCompaction != nil,
+                                            session.claudeExpectedTurnIDs.count == 1
+                    {
+                        session.claudeExpectedTurnIDs.first
+                    } else {
+                        nil as UUID?
+                    }
                     switch await self.consumeEvents(
                         next: { await subscription.next() },
                         close: { listener.close(subscription, returningTail: true) },
                         session: session,
                         runID: runID,
-                        runAttemptID: runAttemptID
+                        runAttemptID: runAttemptID,
+                        compactInputID: compactInputID,
+                        onVerifiedCompact: { compactBoundaryVerified = true },
+                        overflowInputID: overflowInput?.inputID,
+                        onOverflowTerminal: { overflowTerminalInputID = $0 }
                     ) {
                     case .completed:
                         return .completed(assistantText: nil)
@@ -439,6 +484,9 @@ final class ClaudeIntegratedAgentModeRunner {
                         throw CancellationError()
                     case let .failed(errorText, shouldShutdownSession):
                         nativeFailureMetadata = (errorText, shouldShutdownSession)
+                        throw NativeTerminalFailure()
+                    case let .claudeSizeFailure(failure):
+                        claudeSizeFailure = failure
                         throw NativeTerminalFailure()
                     }
                 }
@@ -479,18 +527,24 @@ final class ClaudeIntegratedAgentModeRunner {
                     if !didSendToProvider {
                         if !isPeriodic, providerControlCommand == nil, selfCompactDispatchID == nil { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
                     }
-                    await self.finalize(
+                    let revision = await self.finalize(
                         session: session,
                         runID: runID,
                         ownership: ownership,
                         attachmentReservationID: attachmentReservationID,
                         terminalState: terminalState,
                         errorText: outcome.kind == .failed ? nativeFailureMetadata?.errorText : nil,
-                        notifyTurnComplete: outcome.kind == .completed,
+                        notifyTurnComplete: outcome.kind == .completed && providerControlCommand?.claudeWakeCompaction == nil,
                         classifiesQuietCheckIn: qualifiesQuietProvider && outcome.kind == .completed && providerControlCommand == nil && selfCompactDispatchID == nil,
                         shouldShutdownSession: outcome.kind == .failed
-                            && (nativeFailureMetadata?.shouldShutdownSession == true || listener.runtimeFailure != nil)
+                            && (nativeFailureMetadata?.shouldShutdownSession == true || listener.runtimeFailure != nil),
+                        sizeFailure: outcome.kind == .failed ? claudeSizeFailure : nil,
+                        overflowInput: overflowInput,
+                        overflowTerminalInputID: overflowTerminalInputID
                     )
+                    if compactBoundaryVerified, outcome.kind == .completed, revision != nil {
+                        startOutcome?.claudeWakeCompactionVerified = true
+                    }
                     // Route refusals happen before any provider write, so the user's message was never
                     // sent. Mirror Codex: withdraw the unsent row and hand the text back for a resend.
                     if outcome.kind == .failed, !didSendToProvider,
@@ -507,6 +561,9 @@ final class ClaudeIntegratedAgentModeRunner {
             } onCancel: {}
         }
         handedToRunTask = true
+        if providerControlCommand?.claudeWakeCompaction != nil {
+            startOutcome?.claudeWakeCompactionTask = session.agentTask
+        }
         startOutcome?.recordAccepted()
     }
 
@@ -556,6 +613,7 @@ final class ClaudeIntegratedAgentModeRunner {
             case .completed: return .completed
             case .cancelled: return .cancelled
             case .failed: return .failed
+            case let .claudeSizeFailure(failure): return .claudeSizeFailure(failure)
             }
         }
     #endif
@@ -575,9 +633,15 @@ final class ClaudeIntegratedAgentModeRunner {
         close: () -> Void,
         session: AgentTabSession,
         runID: UUID,
-        runAttemptID: UUID
+        runAttemptID: UUID,
+        compactInputID: UUID? = nil,
+        onVerifiedCompact: () -> Void = {},
+        overflowInputID: UUID? = nil,
+        onOverflowTerminal: (UUID) -> Void = { _ in }
     ) async -> ConsumeEventsOutcome {
         defer { close() }
+        var eligibleOverflowInputID = overflowInputID
+        var observedCompactBoundary = false
         var exitedDueToAttemptMismatch = false
         // Keyed answers may settle several unprotected inputs across separate events.
         // Keep their strongest outcome until the existing settlement boundary is terminal.
@@ -609,6 +673,9 @@ final class ClaudeIntegratedAgentModeRunner {
 
         func strongest(_ current: NativeAgentRuntimeTurnStatus, _ next: NativeAgentRuntimeTurnStatus) -> NativeAgentRuntimeTurnStatus {
             switch (current, next) {
+            case (.cancelled, .claudeSizeFailure), (.claudeSizeFailure, .cancelled): .cancelled
+            case (_, .claudeSizeFailure): next
+            case (.claudeSizeFailure, _): current
             case (.failed, _), (_, .failed): .failed
             case (.cancelled, _), (_, .cancelled): .cancelled
             default: .completed
@@ -643,22 +710,31 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
                 fallthrough
             case .settlementRecheck:
-                if abandonedProtectedIDs.contains(where: { completedProtectedStatuses[$0] != nil }),
-                   session.claudeExpectedTurnIDs.isEmpty, session.pendingClaudeSteeringInstructions.isEmpty,
+                let hasRetainedOutcome = answeredUnprotected
+                    || abandonedProtectedIDs.contains(where: { completedProtectedStatuses[$0] != nil })
+                if hasRetainedOutcome,
+                   !session.hasActiveClaudeCooperativeSettlementHolds(for: runAttemptID),
+                   session.claudeLiveSuccessorTurnIDs.isDisjoint(with: session.claudeExpectedTurnIDs),
+                   session.claudeExpectedTurnIDs.isEmpty,
+                   session.pendingClaudeSteeringInstructions.isEmpty,
                    session.claudeSteeringFlushTask == nil
                 {
+                    session.pendingSupersedingTurnCompletions = 0
+                    session.claudeSupersedingProtectedTurnIDs.removeAll()
                     switch unprotectedTurnStatus {
                     case .completed: return .completed
                     case .cancelled: return .cancelled
                     case .failed: return .failed(errorText: nil, shouldShutdownSession: false)
+                    case let .claudeSizeFailure(failure): return .claudeSizeFailure(failure)
                     }
                 }
                 continue eventLoop
             }
             if let knownHostIDs = hostIDsAtFirstSuccessor {
-                let activeHostIDs = session.claudeAcceptedHostTurnIDs
+                let activeHostIDs = session.claudeLegacyHostTurnIDs
                 if !activeHostIDs.subtracting(knownHostIDs).isEmpty {
-                    // A newly registered host input supersedes earlier provider work, not later starts.
+                    // Only a newly registered legacy superseding host input resets earlier
+                    // accumulated outcomes and live provider successors.
                     session.claudeLiveSuccessorTurnIDs.removeAll()
                     hostIDsAtFirstSuccessor = activeHostIDs
                     answeredUnprotected = false
@@ -669,6 +745,7 @@ final class ClaudeIntegratedAgentModeRunner {
             }
             switch event {
             case let .providerTurnStarted(id):
+                eligibleOverflowInputID = nil
                 let hasLivePredecessor = !session.claudeExpectedTurnIDs.isEmpty
                     || answeredUnprotected || !session.pendingClaudeSteeringInstructions.isEmpty
                     || session.claudeSteeringFlushTask != nil
@@ -677,7 +754,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     session.pendingSupersedingTurnCompletions += 1
                     if hasLivePredecessor {
                         if hostIDsAtFirstSuccessor == nil {
-                            hostIDsAtFirstSuccessor = session.claudeAcceptedHostTurnIDs
+                            hostIDsAtFirstSuccessor = session.claudeLegacyHostTurnIDs
                         }
                         session.claudeLiveSuccessorTurnIDs.insert(id)
                     }
@@ -685,6 +762,27 @@ final class ClaudeIntegratedAgentModeRunner {
                     session.claudeProviderOutputBoundary = (runAttemptID, session.nextSequenceIndex)
                 }
             case let .stream(result):
+                // A newer occupancy/window report invalidates history even if a subsequent
+                // event leaves the live projection unknown. Aggregate result billing is neither.
+                if result.type == "usage" || result.type == "message_stop" {
+                    if result.contextUsedTokens != nil || (result.modelContextWindow ?? 0) > 0 {
+                        eligibleOverflowInputID = nil
+                    }
+                }
+                if let compactInputID, result.nativeCompactInputID == compactInputID {
+                    observedCompactBoundary = true
+                }
+                if let evidence = result.claudeCompactEvidence {
+                    if session.claudeExpectedTurnIDs == [evidence.turnID],
+                       session.selfCompactState.active?.compactRunAttemptID == runAttemptID,
+                       session.selfCompactState.active?.compactRunID == runID,
+                       session.selfCompactState.active?.claudeOverflowHoldID != nil,
+                       session.selfCompactState.active?.compactProviderConversation == evidence.conversationID
+                    {
+                        session.selfCompactState.active?.claudePostCompactTokens = evidence.postTokens
+                    }
+                    continue eventLoop
+                }
                 #if DEBUG
                     if ClaudeReasoningExtractionFeature.isEnabled, result.type == "reasoning" {
                         let text = result.reasoning ?? result.text ?? ""
@@ -703,26 +801,48 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
                 if status.isRepoPromptServerFailed {
                     return .failed(
-                        errorText: ClaudeAgentModeCoordinator.mcpInitializationFailureMessage(sessionID: status.sessionID),
+                        errorText: ClaudeCoordinatorPolicy.mcpInitializationFailureMessage(sessionID: status.sessionID),
                         shouldShutdownSession: true
                     )
                 }
             case let .approvalRequest(request):
+                if case let .claudeControl(receipt) = request.requestID, let controller = session.claudeController {
+                    let isCurrent: @MainActor @Sendable () -> Bool = {
+                        !Task.isCancelled && session.claudeController === controller && session.runID == runID
+                            && session.activeRunAttemptID == runAttemptID
+                            && session.isCurrentRunAttemptForCurrentBinding(ingressOwner)
+                    }
+                    if await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { appliedMode in
+                        guard isCurrent() else { return .stale }
+                        return claudeCoordinator.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+                    }) {
+                        continue eventLoop
+                    }
+                    guard isCurrent() else { continue eventLoop }
+                }
                 if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
                     session.recordRunProgress(ownership: ownership, kind: .interaction, stage: .waitingForInteraction)
                 }
-                session.pendingApproval = request
+                let previousHead = session.pendingApproval
+                session.enqueuePendingApproval(request)
                 session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
                 session.setRunningStatus(nil, source: nil)
                 session.runState = .waitingForApproval
+                if session.pendingApproval != previousHead {
+                    hooks.interactions.publishPendingApprovalChange(session)
+                }
                 hooks.bindingObservation.updateBindings(session)
             case let .approvalCancelled(requestID):
-                if session.pendingApproval?.requestID == .claudeControl(requestID) {
-                    session.pendingApproval = nil
-                    if session.runState == .waitingForApproval {
+                let previousHead = session.pendingApproval
+                if session.removePendingApproval(requestID: .claudeControl(requestID)) != nil {
+                    let wasWaitingForApproval = session.runState == .waitingForApproval
+                    AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                    if session.pendingApproval != previousHead {
+                        hooks.interactions.publishPendingApprovalChange(session)
+                    }
+                    if wasWaitingForApproval, session.runState == .running {
                         session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
                         session.setRunningStatus("Thinking…", source: .transport)
-                        session.runState = .running
                     }
                     hooks.bindingObservation.updateBindings(session)
                 }
@@ -753,7 +873,7 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
                 if settlement.answeredUnprotected || answersSuccessor {
                     if hostIDsAtFirstSuccessor == nil, !protectedIDs.isEmpty {
-                        hostIDsAtFirstSuccessor = session.claudeAcceptedHostTurnIDs
+                        hostIDsAtFirstSuccessor = session.claudeLegacyHostTurnIDs
                     }
                     unprotectedTurnStatus = strongest(unprotectedTurnStatus, turnStatus)
                 }
@@ -761,15 +881,26 @@ final class ClaudeIntegratedAgentModeRunner {
                     if !session.runState.isActive { session.runState = .running }
                     hooks.presentation.setAgentRunActive(session, true)
                     hooks.bindingObservation.updateBindings(session)
+                    eligibleOverflowInputID = nil
                     continue eventLoop
                 }
                 switch unprotectedTurnStatus {
                 case .completed:
+                    if observedCompactBoundary, let compactInputID, ids == [compactInputID], turnStatus == .completed {
+                        onVerifiedCompact()
+                    }
                     return .completed
                 case .cancelled:
                     return .cancelled
                 case .failed:
                     return .failed(errorText: nil, shouldShutdownSession: false)
+                case let .claudeSizeFailure(failure):
+                    if let inputID = eligibleOverflowInputID, ids == [inputID],
+                       protectedIDs.isEmpty, turnStatus == .claudeSizeFailure(failure)
+                    {
+                        onOverflowTerminal(inputID)
+                    }
+                    return .claudeSizeFailure(failure)
                 }
             case let .error(message):
                 session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
@@ -799,7 +930,7 @@ final class ClaudeIntegratedAgentModeRunner {
         // attempt was still active.  This means the stream was finished or the Claude
         // process exited unexpectedly.
         return .failed(
-            errorText: ClaudeAgentModeCoordinator.unexpectedStreamEndMessage,
+            errorText: ClaudeCoordinatorPolicy.unexpectedStreamEndMessage,
             shouldShutdownSession: false
         )
     }
@@ -827,10 +958,14 @@ final class ClaudeIntegratedAgentModeRunner {
         )
         let answeredUnprotected = matched.count > explicitlyProtected.count + legacyProtectedCount
         let otherUnprotected = session.claudeExpectedTurnIDs.subtracting(session.claudeSupersedingProtectedTurnIDs)
+        let hasCooperativeHolds = session.hasActiveClaudeCooperativeSettlementHolds()
         // A later provider execution is already in this inbox. Keep its owner until
         // its result; an unread-tail handback cannot recover a consumed start event.
         // Pre-send predecessors remain protected but do not hold up the host answer.
+        // Active cooperative settlement holds unconditionally defer terminal publication
+        // while keeping answered UUIDs removed above.
         guard answeredUnprotected || previouslyAnsweredUnprotected,
+              !hasCooperativeHolds,
               liveSuccessorProviderIDs.isDisjoint(with: session.claudeExpectedTurnIDs),
               answeredUnprotected || (session.pendingClaudeSteeringInstructions.isEmpty && session.claudeSteeringFlushTask == nil),
               !previouslyAnsweredUnprotected || otherUnprotected.isEmpty,
@@ -933,17 +1068,55 @@ final class ClaudeIntegratedAgentModeRunner {
         errorText: String?,
         notifyTurnComplete: Bool,
         classifiesQuietCheckIn: Bool = false,
-        shouldShutdownSession: Bool = false
+        shouldShutdownSession: Bool = false,
+        sizeFailure: ClaudeTurnSizeFailure? = nil,
+        overflowInput: ClaudeAgentModeCoordinator.OverflowInputEvidence? = nil,
+        overflowTerminalInputID: UUID? = nil
     ) async -> AgentRunTerminalCommitRevision? {
-        await terminalCommitBarrier.commit(.init(
-            binding: claudeCoordinator.bindingQuietDeclarationObservations(
+        let hold = sizeFailure.flatMap { failure -> ClaudeContextAutoWakeHold? in
+            guard failure.kind != .outputLimit else { return nil }
+            let load = session.observationContextLoad
+            let historyIsNearLimit: Bool = if let used = load?.usedTokens {
+                ClaudeOverflowRecoveryPolicy.historyIsNearLimit(used: used, window: load?.windowTokens)
+            } else if let overflowInput, overflowInput.inputID == overflowTerminalInputID {
+                claudeCoordinator.overflowInputEvidenceIsCurrent(overflowInput, for: session)
+            } else {
+                false
+            }
+            let origin = failure.kind == .inputContextRejected
+                && failure.conversationID != nil && failure.conversationID == session.providerSessionID
+                && failure.conversationID != session.claudeOverflowRecoveryAttemptedConversation
+                && historyIsNearLimit
+                ? ownership.attemptID : nil
+            if var existing = session.activeClaudeContextAutoWakeHold {
+                guard let origin else { return existing }
+                if existing.conversationID == failure.conversationID {
+                    existing.recoveryOriginAttemptID = origin
+                    return existing
+                }
+            }
+            return .init(
+                provider: session.selectedAgent, failure: failure,
+                conversationID: failure.conversationID ?? session.providerSessionID,
+                recoveryOriginAttemptID: origin
+            )
+        }
+        return await terminalCommitBarrier.commit(.init(
+            binding: claudeCoordinator.bindingTerminalObservations(
                 hooks.bindTerminalSession(session), session: session, owner: ownership, runID: runID
             ),
             ownership: ownership,
             expectedRunID: runID,
             terminalState: terminalState,
             source: "claudeNative.finalize",
-            errorText: errorText,
+            errorText: sizeFailure.map {
+                $0.terminalMessage(
+                    vouchedContextCount: session.vouchedContextCount?.tokens,
+                    vouchedContextWindow: session.vouchedContextWindow?.tokens,
+                    pausesAutoWake: hold != nil
+                )
+            } ?? errorText,
+            failureReason: sizeFailure?.failureReason,
             attachmentReservationID: attachmentReservationID,
             attachmentDisposition: .deleteFiles,
             finalizeNonCodexUsage: true,
@@ -952,9 +1125,11 @@ final class ClaudeIntegratedAgentModeRunner {
             classifiesQuietCheckIn: classifiesQuietCheckIn,
             terminalAnchor: session.terminalAnchor(for: ownership),
             prepareProviderState: { [claudeCoordinator] in
+                if let hold { session.oversight.claudeContextAutoWakeHold = hold }
                 session.pendingSupersedingTurnCompletions = 0
                 session.claudeSupersedingProtectedTurnIDs.removeAll()
                 session.claudeExpectedTurnIDs.removeAll()
+                session.clearClaudeCooperativeSettlementHolds()
                 guard shouldShutdownSession else { return nil }
                 let oldController = claudeCoordinator.prepareClaudeCancelSync(session)
                 return {

@@ -1,17 +1,7 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
-
-extension AgentRepromptHistory {
-    private static let maximumTitleBytes = 256
-
-    /// A real title gives the rewriter a topic; a placeholder ("New Chat", "T3") would only add noise.
-    static func sessionTitle(_ name: String?) -> String? {
-        guard let name = ChatSession.displayableName(name), name != "Agent Session",
-              name.range(of: "^[Tt][0-9]+$", options: .regularExpression) == nil else { return nil }
-        return trimmed(name, bytes: maximumTitleBytes)
-    }
-}
 
 extension AgentModeViewModel {
     static func automationJudgingText(original: String, reprompted: String?) -> String {
@@ -102,7 +92,10 @@ extension AgentModeViewModel {
         // Without a resolved model a preparation can only fail. Ordinary Return sends the draft
         // as typed (the pill already shows why Re-prompt is unavailable); explicit Cmd-Return still
         // reports the failure. No other model is substituted, so a saved choice is never overridden.
-        if !forceReview, resolvedRepromptModel(session: session) == nil { return false }
+        let resolution = repromptModelResolution(session: session)
+        if !forceReview {
+            guard let model = resolution.model, repromptCanRewriteOnSend(model: model) else { return false }
+        }
         repromptUIStore.clearCancelledDraft(tabID: target.tabID)
         repromptOperations[target.tabID]?.invalidate(reason: "A newer preparation began.")
         // A new explicit preparation supersedes old decision/bypass authority, not its recoverable text.
@@ -132,11 +125,9 @@ extension AgentModeViewModel {
         )
         // Preparation is the point of use: pin the automatic route before any backend call.
         let model = repromptModelResolution(session: session, pinningDefault: true).model
-        let disclosed = model == nil || repromptAvailability != nil || !repromptPillProps().requiresDisclosure
         let operation = AgentRepromptOperation(
             id: id, sourceTabID: target.tabID, rawDraft: original, draftGeneration: session.draftMutationGeneration,
             request: request, model: model, service: repromptService, store: repromptUIStore,
-            initialError: disclosed ? nil : .disclosureRequired,
             initialDraft: text, mode: forceReview ? .review : (profile.agentRepromptMode ?? .review),
             currentDraft: { [weak session] in session?.draftText ?? "" },
             applyDraft: { [weak self, weak session] value in
@@ -249,21 +240,7 @@ extension AgentModeViewModel {
               !Self.repromptBlockingInteractions(session).contains(true),
               Self.isRepromptEligible(text: eligibilityText, hasStagedCommand: stagedSlashCommandProps(tabID: target.tabID) != nil),
               repromptOperations[target.tabID]?.phase.isBusy != true else { return false }
-        if repromptAvailability == nil, repromptPillProps().isAvailable, repromptPillProps().requiresDisclosure {
-            repromptUIStore.oneShotDisclosureRequest = .init(target: target, text: text, generation: session.draftMutationGeneration)
-            return true
-        }
         return beginComposerReprompt(target: target, text: text, forceReview: true, reprepare: true)
-    }
-
-    func confirmOneShotReprompt(requestID: UUID, providerID: String) {
-        guard let request = repromptUIStore.oneShotDisclosureRequest, request.id == requestID else { return }
-        repromptUIStore.oneShotDisclosureRequest = nil
-        guard let session = sessions[request.target.tabID], currentTabID == request.target.tabID,
-              session.draftText == request.text, session.draftMutationGeneration == request.generation,
-              repromptPillProps().providerID == providerID else { return }
-        AgentRepromptDisclosure.acknowledge(providerID: providerID, defaults: .standard)
-        _ = requestComposerRepromptAgain(target: request.target, text: request.text)
     }
 
     /// Synchronous transfer at the real, local composer claim boundary, before token publication.

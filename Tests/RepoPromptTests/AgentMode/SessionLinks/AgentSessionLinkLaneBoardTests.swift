@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -191,11 +192,11 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         session.markCurrentBindingHydrated()
         let target = try XCTUnwrap(viewModel.agentSessionLinkCandidates(isWindowClosing: false).first { $0.sessionID == sessionID })
-        _ = try viewModel.agentSessionLinkReadableSession(for: target).get()
+        _ = try viewModel.linkExecutionRuntime.transcriptWriter(for: target).get()
         XCTAssertTrue(session.permitsBoundOperationAndSave)
         XCTAssertNotNil(session.quietRunFacts(capturedState: .waitingForUser))
         func evidence() -> Bool? {
-            viewModel.agentSessionLinkRunFacts(for: target, capturedStatus: .awaitingUser)?.supplementalNeedsUser
+            viewModel.linkExecutionRuntime.agentSessionLinkRunFacts(for: target, capturedStatus: .awaitingUser)?.supplementalNeedsUser
         }
         XCTAssertEqual(evidence(), false)
         var publishedEvidence: [Bool] = []

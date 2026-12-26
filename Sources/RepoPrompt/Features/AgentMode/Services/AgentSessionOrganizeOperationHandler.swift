@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// One field a reversible organize call changed: the value before, and the value the call wrote.
@@ -270,6 +271,14 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
 
     // MARK: - Perform
 
+    /// Canonical rename validation shared by scoped administration and inherent self-rename.
+    static func validatedRenameName(_ args: [String: Value]) throws -> String {
+        guard let raw = try AgentSessionAdminArguments.string(args, "name"),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw AgentSessionAdminArguments.invalid("rename requires a non-empty name.") }
+        return AgentSession.validatedName(raw)
+    }
+
     func perform(_ batch: AgentSessionAdministrationAuthorizedBatch) async throws -> Value {
         let leases = Dictionary(batch.leases.map { ($0.targetSessionID, $0) }, uniquingKeysWith: { first, _ in first })
         let context = Context(
@@ -279,10 +288,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         let args = batch.request.arguments
         switch batch.request.operation {
         case .adminRename:
-            guard let raw = try AgentSessionAdminArguments.string(args, "name"),
-                  !AgentSession.validatedName(raw).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { throw AgentSessionAdminArguments.invalid("rename requires a non-empty name.") }
-            return finish(context, payload: rename(context, name: AgentSession.validatedName(raw)))
+            return try finish(context, payload: rename(context, name: Self.validatedRenameName(args)))
         case .adminSetPin:
             guard let pinned = try AgentSessionAdminArguments.bool(args, "pinned") else {
                 throw AgentSessionAdminArguments.invalid("set_pin requires pinned (boolean).")
@@ -610,20 +616,23 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         let backend = backend
         let holdsControl = holdsControl
         let scope = context.batch.scope
-        let archived = await backend.archive(ids, isAuthorized: { id in
+        var outcome = await backend.archive(ids, isAuthorized: { id in
             guard context.isCurrent(id) else {
                 refusals.clear(id)
                 return false
             }
             return refusals.admit(id, backend.runState(of: id) == .idle || holdsControl(scope))
         })
-        return AgentSessionArchiveOutcome(archived: archived, requiresControl: refusals.refused.subtracting(archived))
+        outcome.requiresControl = refusals.refused.subtracting(outcome.archived)
+        return outcome
     }
 
     private func recordArchive(_ context: Context, attempted: [UUID], outcome: AgentSessionArchiveOutcome) {
         for id in attempted {
             if outcome.archived.contains(id) {
                 context.add(id, .changed)
+            } else if let failure = outcome.failures[id] {
+                recordStashFailure(failure, id: id, context: context)
             } else if outcome.requiresControl.contains(id) {
                 context.add(id, .skipped, "requires_control")
             } else {
@@ -645,20 +654,24 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             if outcome.restored.contains(id) {
                 context.add(id, .changed)
             } else if let failure = outcome.failures[id] {
-                context.items.append(AgentSessionAdminItemResult(
-                    sessionID: id, status: .failed, reason: failure.reason,
-                    detail: [
-                        "local_changes": .bool(failure.localChanges),
-                        "persistence_confirmed": .bool(failure.persistenceConfirmed)
-                    ]
-                ))
-                if failure.localChanges { context.extra["local_changes"] = .bool(true) }
-                if failure.persistenceConfirmed {
-                    context.extra[AgentSessionAdminRendering.committedChangesKey] = .bool(true)
-                }
+                recordStashFailure(failure, id: id, context: context)
             } else {
                 context.add(id, .skipped, "not_restorable")
             }
+        }
+    }
+
+    private func recordStashFailure(_ failure: AgentSessionStashFailure, id: UUID, context: Context) {
+        context.items.append(AgentSessionAdminItemResult(
+            sessionID: id, status: .failed, reason: failure.reason,
+            detail: [
+                "local_changes": .bool(failure.localChanges),
+                "persistence_confirmed": .bool(failure.persistenceConfirmed)
+            ]
+        ))
+        if failure.localChanges { context.extra["local_changes"] = .bool(true) }
+        if failure.persistenceConfirmed {
+            context.extra[AgentSessionAdminRendering.committedChangesKey] = .bool(true)
         }
     }
 

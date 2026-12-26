@@ -48,6 +48,16 @@ final actor ServerController: ObservableObject {
         "claude-code", "codex-mcp-client", "gemini-cli-mcp-client",
         "opencode", "cursor", "cursor-mcp-client", "claude-ai"
     ]
+    // Additional defaults must remain removable from the dashboard. Persist
+    // only the opt-out, without seeding or rewriting the saved client list.
+    private static let antigravityClient = "antigravity-client"
+    private static let antigravityOptOutKey = "mcp.antigravityDefaultRemoved"
+
+    private var defaultClients: Set<String> {
+        if approvalDefaults.bool(forKey: Self.antigravityOptOutKey) { return Self.defaultAlwaysAllowedClients }
+        return Self.defaultAlwaysAllowedClients.union([Self.antigravityClient])
+    }
+
     private var alwaysAllowedClients: Set<String>
     private let approvalDefaults: UserDefaults
     private let strictConnectionApprovalEnabled: @Sendable () async -> Bool
@@ -195,6 +205,18 @@ final actor ServerController: ObservableObject {
             return false
         }
 
+        if clientName == AgentsMapDirectSend.clientName || clientName == ExternalClientSend.clientName {
+            guard let verifiedPeer = await bundledRepoPromptHelperIdentity(connectionID: connectionID),
+                  await networkManager.recordAgentsMapApprovedPeer(
+                      verifiedPeer, connectionID: connectionID, clientName: clientName
+                  )
+            else {
+                return false
+            }
+            await mcpService?.clientConnectedSuccessfully(name: clientName)
+            return true
+        }
+
         // The explicit global bypass applies in both approval modes; strict mode
         // only disables name-based grants (built-in and saved client names).
         if autoApproveAllClients {
@@ -230,17 +252,21 @@ final actor ServerController: ObservableObject {
             log.warning("RepoPrompt CLI name matched but executable path verification failed for connectionID=\(connectionID)")
         }
 
-        if await !strictConnectionApprovalEnabled(), isClientAlwaysAllowed(clientName) {
-            serverControllerDebugLog("Auto-approving '\(clientName)' (always-allowed client name)")
-            await mcpService?.clientConnectedSuccessfully(name: clientName)
-            return true
-        }
-
         // Reconnect consent belongs to an OS-observed process lifetime, never
         // to initialize metadata. Bundled transports use their immediate launcher.
         let principal = await approvalPrincipal(
             connectionID: connectionID, bundledHelper: verifiedBundledCLI
         )
+
+        // Strict-mode denial remains effective for this process lifetime
+        // during cooldown even when approval mode changes before a reconnect.
+        let strict = await strictConnectionApprovalEnabled()
+        let hasSessionDecision = principal.map { sessionDecisions[$0] != nil } ?? false
+        if !strict, !hasSessionDecision, isClientAlwaysAllowed(clientName) {
+            serverControllerDebugLog("Auto-approving '\(clientName)' (always-allowed client name)")
+            await mcpService?.clientConnectedSuccessfully(name: clientName)
+            return true
+        }
 
         let peerIdentity = await approvalPeerIdentity(connectionID: connectionID)
 
@@ -315,7 +341,7 @@ final actor ServerController: ObservableObject {
     private func isClientAlwaysAllowed(_ clientID: String) -> Bool {
         // RepoPrompt CLI names must still pass bundled executable verification.
         guard !Self.isRepoPromptCLIClientName(clientID) else { return false }
-        if Self.isBuiltInAlwaysAllowedClient(clientID) { return true }
+        if defaultClients.contains(where: { MCPClientIdentity.matches($0, clientID) }) { return true }
         return alwaysAllowedClients.contains { MCPClientIdentity.matches($0, clientID) }
     }
 
@@ -369,15 +395,23 @@ final actor ServerController: ObservableObject {
     #endif
 
     /// Only a kernel-observed peer matching the bundled helper can enter either automatic path.
-    private func bundledRepoPromptHelperPID(connectionID: UUID) async -> Int? {
+    private func bundledRepoPromptHelperIdentity(connectionID: UUID) async -> MCPApprovalProcessIdentity? {
+        guard let peerPID = await networkManager.peerPID(for: connectionID).flatMap(Int32.init(exactly:)) else {
+            return nil
+        }
+        return Self.bundledRepoPromptHelperIdentity(peerPID: peerPID)
+    }
+
+    nonisolated static func bundledRepoPromptHelperIdentity(peerPID: Int32) -> MCPApprovalProcessIdentity? {
         guard let expectedURL = Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp"),
-              let peerPID = await networkManager.peerPID(for: connectionID),
-              peerPID > 1,
-              let actualPath = Self.executablePath(forPID: peerPID)
+              let peer = MCPApprovalProcessIdentity.read(pid: peerPID)
         else { return nil }
         let expected = expectedURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let actual = URL(fileURLWithPath: actualPath).resolvingSymlinksInPath().standardizedFileURL.path
-        return actual == expected ? peerPID : nil
+        return peer.executablePath == expected ? peer : nil
+    }
+
+    private func bundledRepoPromptHelperPID(connectionID: UUID) async -> Int? {
+        await bundledRepoPromptHelperIdentity(connectionID: connectionID).map { Int($0.pid) }
     }
 
     private func approvalPeerIdentity(connectionID: UUID) async -> MCPApprovalProcessIdentity? {
@@ -390,20 +424,13 @@ final actor ServerController: ObservableObject {
         return MCPApprovalProcessIdentity.resolve(peerPID: Int32(pid), bundledHelper: bundledHelper)
     }
 
-    private nonisolated static func executablePath(forPID pid: Int) -> String? {
-        var buffer = [CChar](repeating: 0, count: 4096)
-        let result = proc_pidpath(pid_t(pid), &buffer, UInt32(buffer.count))
-        guard result > 0 else { return nil }
-        return String(cString: buffer)
-    }
-
     // MARK: - Dashboard & Auto-Approve Management
 
     /// Returns the list of always-allowed client IDs
     func alwaysAllowedClientIDs() -> [String] {
         var seen = Set<String>()
         var values: [String] = []
-        for clientID in alwaysAllowedClients.union(Self.defaultAlwaysAllowedClients).sorted() {
+        for clientID in alwaysAllowedClients.union(defaultClients).sorted() {
             let dedupeKey = MCPClientIdentity.storageKey(clientID) ?? clientID
             guard seen.insert(dedupeKey).inserted else { continue }
             values.append(clientID)
@@ -418,6 +445,9 @@ final actor ServerController: ObservableObject {
             addAlwaysAllowed(clientID: clientID)
         } else {
             guard !Self.isBuiltInAlwaysAllowedClient(clientID) else { return }
+            if MCPClientIdentity.matches(Self.antigravityClient, clientID) {
+                approvalDefaults.set(true, forKey: Self.antigravityOptOutKey)
+            }
             alwaysAllowedClients = alwaysAllowedClients.filter { !MCPClientIdentity.matches($0, clientID) }
             approvalDefaults.set(
                 Array(alwaysAllowedClients),
@@ -516,6 +546,18 @@ final actor ServerController: ObservableObject {
     }
 
     private func performStart(generation: UInt64) async throws {
+        // A bootstrap can be superseded while suspended. Keep its bounded activity
+        // independent of the running listener's assertion, and allow idle sleep.
+        let bootstrap = Task {
+            guard !Task.isCancelled else { return }
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "Register MCP services"
+            )
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            try? await Task.sleep(for: .seconds(15))
+        }
+        defer { bootstrap.cancel() }
         do {
             try await globalRegistrationOperation()
             try requireCurrentStart(generation)
@@ -753,11 +795,12 @@ final actor ServerController: ObservableObject {
                 request.deny()
                 continue
             }
-            if await !strictConnectionApprovalEnabled(), isClientAlwaysAllowed(request.clientID) {
+            let strict = await strictConnectionApprovalEnabled()
+            if await resolveSessionDecision(request) { continue }
+            if !strict, isClientAlwaysAllowed(request.clientID) {
                 if await request.validate() { request.approve() } else { request.deny() }
                 continue
             }
-            if await resolveSessionDecision(request) { continue }
             await beginApprovalRequest(request)
         }
     }
@@ -774,15 +817,19 @@ final actor ServerController: ObservableObject {
         pendingConnectionID = nil
         activeApprovalDialogs.remove(clientID)
         rememberDecision(for: request, allow: false)
-        request.deny()
+        var timedOutRequests = [request]
         // With no process identity, preserve the old denial-only duplicate drain.
         // This never grants trust to a name and avoids a backlog of timeout dialogs.
         if request.principal == nil {
             while let index = pendingApprovals.firstIndex(where: { $0.principal == nil && $0.clientID == clientID }) {
-                pendingApprovals.remove(at: index).deny()
+                timedOutRequests.append(pendingApprovals.remove(at: index))
             }
         }
+        // Revoke the pending presentation before sending the timeout denials.
         await mcpService?.clearPendingApproval(generation: expectedGeneration)
+        for timedOutRequest in timedOutRequests {
+            timedOutRequest.deny()
+        }
         onApprovalResolved?(false)
 
         if let service = mcpService {

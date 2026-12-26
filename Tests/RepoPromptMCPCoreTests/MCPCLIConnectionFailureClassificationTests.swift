@@ -78,6 +78,46 @@ final class MCPCLIConnectionFailureClassificationTests: XCTestCase {
 
     // MARK: - Bootstrap handshake classification (follow-up to #1598)
 
+    func testSilentBootstrapUsesDedicatedAbsoluteDeadline() async throws {
+        let directory = try makePrivateDirectory()
+        let socketURL = directory.appendingPathComponent("s.sock")
+        let listener = try Self.bindSocket(at: socketURL, listen: true)
+        defer { Darwin.close(listener) }
+        let session = InteractiveMCPClientSession(sessionToken: "test", clientName: AgentsMapDirectSend.clientName)
+        let start = ContinuousClock.now
+        do {
+            let fd = try await session.test_performBootstrapHandshake(
+                socketURL: socketURL, deadline: start.advanced(by: .milliseconds(50))
+            )
+            Darwin.close(fd)
+            XCTFail("A silent bootstrap peer must not be accepted")
+        } catch InteractiveSessionError.bootstrapResponseTimeout {
+            XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+        }
+    }
+
+    func testLegacyBootstrapResponseDoesNotAdvertiseAgentsMap() throws {
+        let old = try JSONDecoder().decode(
+            MCPBootstrapResponse.self, from: Data(#"{"type":"accepted"}"#.utf8)
+        )
+        XCTAssertNil(old.agentsMapDirectSendVersion)
+        let advertised = MCPBootstrapResponse.accepted(agentsMapDirectSendVersion: 1)
+        let roundTrip = try JSONDecoder().decode(
+            MCPBootstrapResponse.self, from: JSONEncoder().encode(advertised)
+        )
+        XCTAssertEqual(roundTrip.agentsMapDirectSendVersion, 1)
+    }
+
+    func testExternalClientBootstrapCapabilityIsIndependentOfLegacy() throws {
+        let old = try JSONDecoder().decode(MCPBootstrapResponse.self, from: Data(#"{"type":"accepted","agentsMapDirectSendVersion":1}"#.utf8))
+        XCTAssertEqual(old.agentsMapDirectSendVersion, 1)
+        XCTAssertNil(old.externalClientSendVersion)
+        let advertised = MCPBootstrapResponse.accepted(externalClientSendVersion: 1)
+        let decoded = try JSONDecoder().decode(MCPBootstrapResponse.self, from: JSONEncoder().encode(advertised))
+        XCTAssertEqual(decoded.externalClientSendVersion, 1)
+        XCTAssertNil(decoded.agentsMapDirectSendVersion)
+    }
+
     func testHandshakeWithoutBootstrapDirectoryIsAppNotRunning() async {
         let directory = Self.scratchDirectoryURL()
         let error = await Self.handshakeError(socketURL: directory.appendingPathComponent("s.sock"))
@@ -171,7 +211,63 @@ final class MCPCLIConnectionFailureClassificationTests: XCTestCase {
         try await Self.assertHardValidationFailure(socketURL: socketURL, "world-writable socket")
     }
 
+    func testProxyStartupWithMissingSocketExitsWithActionableFailure() async throws {
+        let directory = try makePrivateDirectory()
+        await assertProxyStartupUnavailable(
+            socketURL: directory.appendingPathComponent("s.sock"), errno: ENOENT
+        )
+    }
+
+    func testProxyStartupWithStaleSocketExitsWithActionableFailure() async throws {
+        let directory = try makePrivateDirectory()
+        let socketURL = directory.appendingPathComponent("s.sock")
+        let listener = try Self.bindSocket(at: socketURL, listen: false)
+        Darwin.close(listener)
+        await assertProxyStartupUnavailable(socketURL: socketURL, errno: ECONNREFUSED)
+    }
+
+    func testMissingAndRefusedSocketsStayRetryableDuringAnEstablishedSession() {
+        for socketError in [
+            SocketProxyError.connectFailed(errno: ENOENT),
+            .connectFailed(errno: ECONNREFUSED),
+            .connectionRefused
+        ] {
+            let error = CLIRuntimeError.connectionFailed(underlying: socketError)
+            XCTAssertTrue(CLIProxyRuntimePolicy.shouldRetry(after: error))
+            XCTAssertNil(CLIProxyRuntimePolicy.initialBootstrapUnavailableErrno(
+                for: error, hasForwardedProtocolFrame: true
+            ))
+        }
+    }
+
     // MARK: - Helpers
+
+    private func assertProxyStartupUnavailable(socketURL: URL, errno expectedErrno: Int32) async {
+        let completed = expectation(description: "The proxy exits its startup retry loop")
+        let transport = Task {
+            defer { completed.fulfill() }
+            try await MCPService().runTransport(socketURL: socketURL)
+        }
+        await fulfillment(of: [completed], timeout: 10)
+        transport.cancel()
+
+        do {
+            try await transport.value
+            XCTFail("Expected an app-unavailable startup failure")
+        } catch let error as CLIRuntimeError {
+            guard case let .connectionFailed(underlying) = error,
+                  let socketError = underlying as? SocketProxyError,
+                  case let .appUnavailable(errno) = socketError
+            else { return XCTFail("Unexpected proxy failure: \(error)") }
+            XCTAssertEqual(errno, expectedErrno)
+            XCTAssertFalse(CLIProxyRuntimePolicy.shouldRetry(after: error))
+            XCTAssertEqual(CLIProxyRuntimePolicy.failureReason(for: error), "app_unavailable")
+            XCTAssertEqual(mcpCLIExitCode(for: error), .connectionFailed)
+            XCTAssertTrue(socketError.errorDescription?.contains("enable its MCP server") == true)
+        } catch {
+            XCTFail("Unexpected proxy failure: \(error)")
+        }
+    }
 
     private static func scratchDirectoryURL() -> URL {
         // Short /tmp paths keep socket paths within sockaddr_un.sun_path.

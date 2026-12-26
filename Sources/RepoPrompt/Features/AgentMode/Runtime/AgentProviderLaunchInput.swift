@@ -1,9 +1,12 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Immutable paths captured for one admitted request. This does not elect a writer, refresh
 /// a workspace, or authorize a send; native owners retain their own Stop/attempt/controller fences.
 @MainActor
 struct AgentProviderLaunchInput {
+    typealias DispatchFence = AgentDispatchFence
+
     let origin: AgentSessionRuntimeStore.Command
     private let stopFence: AgentRunStartStopFence
     private let codex: Result<CodexRuntimeWorkspacePaths, Error>
@@ -12,13 +15,16 @@ struct AgentProviderLaunchInput {
     private let bindings: [AgentSessionWorktreeBinding]
     private let resourcesAreCurrent: @MainActor () -> Bool
     private let validateResources: (@MainActor () async -> Bool)?
-    private var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
+    private(set) var dispatchObservation: AgentRunDispatchObservation?
+    private(set) var dispatchFence: DispatchFence?
+    private var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource]
 
     init(
         origin: AgentSessionRuntimeStore.Command,
         workspace: AgentRunWorkspaceInput, bindings: [AgentSessionWorktreeBinding],
         resourcesAreCurrent: @escaping @MainActor () -> Bool,
-        validateResources: (@MainActor () async -> Bool)? = nil
+        validateResources: (@MainActor () async -> Bool)? = nil,
+        inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
     ) throws {
         self.origin = origin
         stopFence = AgentRunStartStopFence(session: origin.writer.session)
@@ -34,12 +40,13 @@ struct AgentProviderLaunchInput {
         claude = try workspace.resolve(bindings: bindings)
         self.resourcesAreCurrent = resourcesAreCurrent
         self.validateResources = validateResources
+        self.inputSources = inputSources
     }
 
     func isCurrent(for session: AgentTabSession) -> Bool {
         origin.writer.session === session && !Task.isCancelled && stopFence.permitsStart(of: session)
             && (try? origin.requireCurrent()) != nil && resourcesAreCurrent()
-            && inputSources.allSatisfy { $0.isCurrent() }
+            && dispatchFence?.isCurrent() != false && inputSources.allSatisfy { $0.isCurrent() }
     }
 
     func validate(for session: AgentTabSession) async -> Bool {
@@ -54,7 +61,14 @@ struct AgentProviderLaunchInput {
 
     func retainingInputSources(_ sources: [AgentSessionProviderInputRuntime.WorkspaceSource]) -> Self {
         var captured = self
-        captured.inputSources += sources
+        captured.inputSources.append(contentsOf: sources)
+        return captured
+    }
+
+    func retainingDispatchAuthority(_ fence: DispatchFence?, observation: AgentRunDispatchObservation?) -> Self {
+        var captured = self
+        captured.dispatchFence = fence
+        captured.dispatchObservation = observation
         return captured
     }
 

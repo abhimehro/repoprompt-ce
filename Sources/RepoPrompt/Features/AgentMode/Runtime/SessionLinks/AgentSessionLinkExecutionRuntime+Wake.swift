@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 extension AgentSessionLinkExecutionRuntime {
@@ -23,6 +25,13 @@ extension AgentSessionLinkExecutionRuntime {
             session: session,
             currentReferences: Set(snapshot.autoWakeLanes.map(\.reference))
         )
+
+        // A held conversation cannot reserve even a parked attempt. Retraction uses the
+        // existing tombstone rules; the canonical queue remains owned by the reducer.
+        if session.claudeContextBlocksAutoWake {
+            cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
+            return
+        }
 
         if let attempt = session.oversight.pendingAutoWake,
            attempt.isPeriodic,
@@ -57,6 +66,10 @@ extension AgentSessionLinkExecutionRuntime {
             session: session,
             endpoint: endpoint,
             basis: reservationBasis
+        )
+        let requiredOverseerMessageOccurrence = admission.requiredOverseerMessageOccurrence(
+            fingerprint: fingerprint,
+            suppressed: session.oversight.suppressedWakeFingerprint
         )
         let requiredAttentionOccurrence = admission.requiredAttentionOccurrence(
             fingerprint: fingerprint,
@@ -109,17 +122,19 @@ extension AgentSessionLinkExecutionRuntime {
                 attempt.queue?.revision = revision
                 attempt.queue?.fingerprint = fingerprint
                 if agentSessionLinkAutoWakeAttemptCanScheduleReevaluation(attempt), !attempt.isManual {
-                    // Do not let a required attention basis disappear into the mutable status
-                    // attempt race unless a genuinely unsuppressed ordinary basis replaced it.
-                    // Pure status attempts keep the mutable behavior they had before purposeful
-                    // attention existed. A manual basis is never rewritten by absorption: nothing in
-                    // the queue can recover the user's request, and downgrading it would silently
-                    // re-apply the policy the click bypassed.
-                    if requiredAttentionOccurrence != nil
-                        || attempt.requiredAttentionOccurrence == nil
+                    // Do not let a required attention or overseer-message basis disappear into the
+                    // mutable status attempt race unless a genuinely unsuppressed ordinary basis
+                    // replaced it.
+                    let hadRequiredPurposeful = attempt.requiredAttentionOccurrence != nil
+                        || attempt.requiredOverseerMessageOccurrence != nil
+                    if requiredOverseerMessageOccurrence != nil
+                        || requiredAttentionOccurrence != nil
+                        || !hadRequiredPurposeful
                         || hasUnsuppressedAdmissionBasis
                     {
-                        attempt.admissionBasis = requiredAttentionOccurrence
+                        attempt.admissionBasis = requiredOverseerMessageOccurrence
+                            .map(AgentSessionLinkWakeAdmissionDecision.Basis.purposefulOverseerMessage)
+                            ?? requiredAttentionOccurrence
                             .map(AgentSessionLinkWakeAdmissionDecision.Basis.purposefulAttention)
                             ?? .routineStatusOrOverflow
                     }
@@ -169,6 +184,15 @@ extension AgentSessionLinkExecutionRuntime {
             admittedBasis = basis
         }
 
+        // Wait outside the reservation slot: a draft may outlive this turn indefinitely.
+        // Clear rechecks the current queue, never a batch captured before the edit.
+        session.onLinkedWakeComposerChange = { [weak self] session in
+            self?.linkedWakeComposerChanged(session, endpoint: endpoint)
+        }
+        if session.hasLinkedWakeDraft || session.isComposerSubmissionInFlight {
+            session.oversight.autoWakeReevaluationOwed = true
+            return
+        }
         agentSessionLinkReserveAutoWakeAttempt(
             basis: admittedBasis,
             snapshot: snapshot,
@@ -177,12 +201,39 @@ extension AgentSessionLinkExecutionRuntime {
         )
     }
 
+    private func linkedWakeComposerChanged(_ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        guard sessions[endpoint.tabID] === session else { return }
+        if let attempt = session.oversight.pendingAutoWake {
+            guard attempt.observerEndpoint == endpoint, !attempt.isManual, !attempt.isPeriodic,
+                  attempt.phase != .dispatching, attempt.phase != .cancelledBeforeDispatch,
+                  session.hasLinkedWakeDraft || (attempt.phase == .preparingDispatch && session.isComposerSubmissionInFlight) else { return }
+            // Before preparation, route readiness waits for composer submissions. A submission
+            // claim alone may belong to this wake's own Claude compaction.
+            session.oversight.autoWakeReevaluationOwed = true
+            // Preparation still owns its dispatch identity and its no-call finalizer.
+            if agentSessionLinkAutoWakeAttemptCanScheduleReevaluation(attempt) {
+                cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
+            }
+        } else if !session.hasLinkedWakeDraft, !session.isComposerSubmissionInFlight,
+                  session.oversight.autoWakeReevaluationOwed, agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+        {
+            agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
+        }
+    }
+
+    /// Called only by the exact preparing producer. Never turn an acquired write into a no-call.
+    func linkedWakeStartIsCurrent(_ session: TabSession, wakeID: UUID) -> Bool {
+        guard let attempt = session.oversight.pendingAutoWake, attempt.wakeID == wakeID,
+              !attempt.isPeriodic, attempt.phase == .preparingDispatch else { return false }
+        return attempt.isManual || (!session.hasLinkedWakeDraft && !session.isComposerSubmissionInFlight)
+    }
+
     /// Reserves this incarnation's one attempt and schedules its first evaluation.
     ///
     /// The single construction site for a wake identity, shared by ordinary admission and `Wake now`.
     /// Not a second dispatch path: everything after scheduling is the existing pipeline, evaluated
     /// under the basis recorded here.
-    private func agentSessionLinkReserveAutoWakeAttempt(
+    func agentSessionLinkReserveAutoWakeAttempt(
         basis: AgentSessionLinkWakeAdmissionDecision.Basis,
         snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
@@ -258,12 +309,22 @@ extension AgentSessionLinkExecutionRuntime {
         // A late Stop still retires its original object's periodic span, but must not resolve
         // a replacement's endpoint and cancel namespace-addressed wake work on that object.
         guard sessions[session.tabID] === session,
-              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
-              let attempt = session.oversight.pendingAutoWake,
-              attempt.observerEndpoint == endpoint
-        else { return }
+              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID) else { return }
+        guard let attempt = session.oversight.pendingAutoWake else {
+            // A draft-deferred update has no producer ID. Suppress only a currently admissible
+            // shape, with a fresh identity that a late acceptance cannot clear.
+            guard session.oversight.autoWakeReevaluationOwed, session.hasLinkedWakeDraft || session.isComposerSubmissionInFlight,
+                  let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint), snapshot.isDeliverable, snapshot.hasDeliverableContent,
+                  case .admit = agentSessionLinkWakeAdmissionDecision(
+                      agentSessionLinkAutoWakeAdmission(snapshot, session: session, endpoint: endpoint),
+                      fingerprint: snapshot.wakeEligibilityFingerprint, session: session
+                  ) else { return }
+            session.oversight.suppressWake(snapshot.wakeEligibilityFingerprint, producerWakeID: UUID())
+            return
+        }
+        guard attempt.observerEndpoint == endpoint else { return }
         if let fingerprint = attempt.wakeFingerprint {
-            session.oversight.suppressWake(fingerprint, producerWakeID: attempt.wakeID)
+            agentSessionLinkSuppressWake(fingerprint, attempt: attempt, session: session)
         }
         cancelAgentSessionLinkAutoWake(for: endpoint, reason: .userStop)
     }
@@ -321,7 +382,11 @@ extension AgentSessionLinkExecutionRuntime {
 
             agentSelfCompactSettleStaleParkedNote(session)
             if attempt.isPeriodic {
-                await agentSessionLinkRunPeriodicAttempt(attempt, session: session)
+                switch await agentSessionLinkPrepareClaudeWake(attempt, session: session) {
+                case .unchanged: await agentSessionLinkRunPeriodicAttempt(attempt, session: session)
+                case .recheckAfterCompaction: continue
+                case .withholdWake: cancelWakeAfterClaudeMaintenance(wakeID: wakeID, endpoint: endpoint, session: session)
+                }
                 return
             }
             guard let route = agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) else {
@@ -367,6 +432,16 @@ extension AgentSessionLinkExecutionRuntime {
                 cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
                 return
             }
+            if route == .idleFollowUp, let current = session.oversight.pendingAutoWake {
+                switch await agentSessionLinkPrepareClaudeWake(current, session: session) {
+                case .unchanged: break
+                case .recheckAfterCompaction: continue
+                case .withholdWake:
+                    cancelWakeAfterClaudeMaintenance(wakeID: wakeID, endpoint: endpoint, session: session)
+                    return
+                }
+            }
+            guard session.oversight.pendingAutoWake?.wakeID == wakeID else { return }
             // Reserve the exact rendered lane batch before provider preparation. Budget omission,
             // receipt competition, revocation, and membership drift therefore remain definite
             // no-call outcomes.
@@ -410,23 +485,28 @@ extension AgentSessionLinkExecutionRuntime {
                     session: session, input: "", skipsAugmentation: true,
                     supplementalInput: reservedClaim.fragment, autoWakeID: wakeID,
                     isCurrent: { command.isCurrent && self.agentSessionLinkAutoWakeSession(for: endpoint) === session
-                        && session.oversight.pendingAutoWake?.wakeID == wakeID
+                        && self.linkedWakeStartIsCurrent(session, wakeID: wakeID)
                         && self.agentSessionLinkAutoWakeRoute(session) == .idleFollowUp
                     }
                 ) {
                 case let .success(preparation): switchPreparation = preparation
                 case .failure:
                     abandonAgentSessionLinkPromptClaim(reservedClaim)
-                    cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
+                    agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
                     return
                 }
                 #if DEBUG
                     if test_beforeRoutineIdleFollowUpStart?(session, wakeID) == false {
+                        abandonAgentSessionLinkPromptClaim(reservedClaim)
                         agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
-                        cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
                         return
                     }
                 #endif
+                guard linkedWakeStartIsCurrent(session, wakeID: wakeID) else {
+                    abandonAgentSessionLinkPromptClaim(reservedClaim)
+                    agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
+                    return
+                }
                 let startOutcome = await startAgentRun(
                     command: command,
                     initialMessage: "",
@@ -457,6 +537,33 @@ extension AgentSessionLinkExecutionRuntime {
                 endpoint: endpoint
             )
             return
+        }
+    }
+
+    private func agentSessionLinkSetAutoWakePhase(
+        _ phase: AgentSessionLinkAutoWakeAttempt.Phase,
+        wakeID: UUID,
+        endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) {
+        guard let session = sessions[endpoint.tabID],
+              var attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == wakeID
+        else {
+            return
+        }
+        guard attempt.phase != phase else { return }
+        attempt.phase = phase
+        session.oversight.pendingAutoWake = attempt
+    }
+
+    private func cancelWakeAfterClaudeMaintenance(
+        wakeID: UUID, endpoint: DomainAgentSessionLinkEndpointIdentity, session: TabSession
+    ) {
+        guard agentSessionLinkAutoWakeSession(for: endpoint) === session,
+              session.oversight.pendingAutoWake?.wakeID == wakeID else { return }
+        cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
+        if session.oversight.periodicIdleWakeEnabled {
+            agentSessionLinkReconcilePeriodicWake(for: endpoint)
         }
     }
 
@@ -494,37 +601,53 @@ extension AgentSessionLinkExecutionRuntime {
             agentSessionLinkLogAutoWakeGate(endpoint, attempt.wakeFingerprint, "basis.manual")
             return true
         }
+        let requiredOverseerMessageOccurrence = admission.requiredOverseerMessageOccurrence(
+            fingerprint: fingerprint,
+            suppressed: session.oversight.suppressedWakeFingerprint
+        )
         let requiredAttentionOccurrence = admission.requiredAttentionOccurrence(
             fingerprint: fingerprint,
             suppressed: session.oversight.suppressedWakeFingerprint
         )
-        if attempt.requiredAttentionOccurrence != nil,
+        let hadRequiredPurposeful = attempt.requiredAttentionOccurrence != nil
+            || attempt.requiredOverseerMessageOccurrence != nil
+        if hadRequiredPurposeful,
+           requiredOverseerMessageOccurrence == nil,
            requiredAttentionOccurrence == nil,
            !admission.hasUnsuppressedAdmissionBasis(
                fingerprint: fingerprint,
                suppressed: session.oversight.suppressedWakeFingerprint
            )
         {
-            // This attempt was admitted only by purposeful attention, but that exact structural
-            // escape is gone. Do not silently downgrade it to the mutable suppressed-status race.
+            // This attempt was admitted only by purposeful attention or an overseer message, but
+            // that exact structural escape is gone. Do not silently downgrade it to the mutable
+            // suppressed-status race.
             return false
         }
-        attempt.admissionBasis = requiredAttentionOccurrence
+        attempt.admissionBasis = requiredOverseerMessageOccurrence
+            .map(AgentSessionLinkWakeAdmissionDecision.Basis.purposefulOverseerMessage)
+            ?? requiredAttentionOccurrence
             .map(AgentSessionLinkWakeAdmissionDecision.Basis.purposefulAttention)
             ?? .routineStatusOrOverflow
         session.oversight.pendingAutoWake = attempt
+        let basisLabel = if requiredOverseerMessageOccurrence != nil {
+            "basis.overseerMessage"
+        } else if requiredAttentionOccurrence != nil {
+            "basis.attention"
+        } else {
+            "basis.statusOrOverflow"
+        }
         agentSessionLinkLogAutoWakeGate(
             endpoint,
             attempt.wakeFingerprint,
-            requiredAttentionOccurrence == nil
-                ? "basis.statusOrOverflow"
-                : "basis.attention"
+            basisLabel
         )
         return true
     }
 
-    /// The wake may cross into provider preparation only if the exact attention occurrence whose
-    /// snooze was bypassed is present in the immutable rendered claim.
+    /// The wake may cross into provider preparation only if the exact purposeful occurrence
+    /// (attention or overseer message) whose snooze was bypassed is present in the immutable
+    /// rendered claim.
     private func agentSessionLinkReservedClaimContainsRequiredAttention(
         _ claim: AgentSessionLinkOutboundPromptClaim,
         wakeID: UUID,
@@ -534,6 +657,17 @@ extension AgentSessionLinkExecutionRuntime {
               attempt.wakeID == wakeID
         else {
             return false
+        }
+        if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
+            guard !session.isExcludedFromOverseerMessages,
+                  claim.dispatchID == .autoWake(wakeID: wakeID),
+                  let passive = claim.passive,
+                  passive.observerEndpoint == attempt.observerEndpoint,
+                  passive.receipt.queueEpoch == attempt.queueEpoch
+            else {
+                return false
+            }
+            return passive.receipt.deliveredOverseerMessageOccurrences.contains(requiredMessage)
         }
         guard let required = attempt.requiredAttentionOccurrence else { return true }
         guard claim.dispatchID == .autoWake(wakeID: wakeID),
@@ -575,12 +709,29 @@ extension AgentSessionLinkExecutionRuntime {
             if attempt.phase == .preparingDispatch {
                 guard agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint),
                       agentSessionLinkPeriodicPreparationIsUnblocked(session) else { return false }
+                if let claim = agentSessionLinkPromptClaimStore.pendingClaim(
+                    dispatchID: effectiveID, observerSessionID: attempt.observerEndpoint.sessionID
+                ) {
+                    // The timer does not need inventory, but an already-reserved supplement
+                    // cannot cross the provider boundary while its inventory is withdrawn.
+                    guard let context = agentSessionLinkPromptContext(for: session),
+                          context.epoch.endpoint == attempt.observerEndpoint else { return false }
+                    if claim.hasLinks || claim.passive != nil {
+                        guard context.epoch.allowsSupplement, !context.inventory.isEmpty else { return false }
+                    } else if let membership = claim.membership {
+                        // Closing notices carry no lane data, including when eligibility is suspended.
+                        let closingKind: AgentSessionLinkPromptSupplementKind = context.epoch.allowsSupplement ? .revocation : .suspension
+                        guard context.inventory.isEmpty, membership.kind == closingKind,
+                              membership.linkSetRevision == context.inventory.linkSetRevision else { return false }
+                    }
+                }
                 attempt.phase = .dispatching
                 attempt.physicalOutcome = .ambiguous
                 session.oversight.pendingAutoWake = attempt
                 session.noteMonitorObservationInputsChanged()
+            } else {
+                session.noteAcceptedTaskInput() // Reentry cannot borrow periodic quiet origin.
             }
-            session.noteAcceptedTaskInput() // Periodic turns never gain routine origin.
             return true
         }
         @MainActor func abandonPendingWake() {
@@ -605,7 +756,7 @@ extension AgentSessionLinkExecutionRuntime {
         if attempt.phase != .dispatching {
             // Keep the producer's identity fenced until its no-call finalizer runs. Automatic
             // queue content remains owed; a manual Wake now is a one-shot and is not requeued.
-            if agentSelfCompactHoldsWakeAcquisition(session) {
+            if !linkedWakeStartIsCurrent(session, wakeID: wakeID) || agentSelfCompactHoldsWakeAcquisition(session) {
                 if let claim = agentSessionLinkPromptClaimStore.pendingClaim(
                     dispatchID: effectiveID,
                     observerSessionID: attempt.observerEndpoint.sessionID
@@ -649,30 +800,38 @@ extension AgentSessionLinkExecutionRuntime {
             }
             guard let fingerprint = attempt.wakeFingerprint else { return false }
             if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner) {
+                let mode = session.quietLedger.provider(owner: owner) == .init(agentKind: session.selectedAgent)
+                    && claim.observerEndpoint == attempt.observerEndpoint
+                    && attempt.admissionBasis == .routineStatusOrOverflow
+                    && claim.passive?.receipt.deliveredAttentionOccurrences.isEmpty == true
+                    ? claim.routineQuietMode : nil
                 session.quietLedger.recordPhysicalDispatch(
-                    owner: owner, wakeID: wakeID, routineQuietCheckIn: claim.routineQuietCheckIn, alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
+                    owner: owner, wakeID: wakeID, routineQuietMode: mode, alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
                 )
             }
             attempt.phase = .dispatching
             attempt.attemptedFingerprint = AgentSessionLinkPassiveStatusNotices
                 .WakeEligibilityFingerprint(
                     queueEpoch: fingerprint.queueEpoch,
-                    // Deliberately preserve the pre-attention status-side behavior: only the
-                    // attention component is frozen from the immutable claim at this assignment.
+                    // A parked note can still veto dispatch. Only final handoff records messages.
                     edges: fingerprint.edges,
                     attentionOccurrences: claim.passive?.receipt
                         .deliveredAttentionOccurrences ?? [],
+                    overseerMessageOccurrences: [],
                     overflowProduced: fingerprint.overflowProduced
                 )
             attempt.physicalOutcome = .ambiguous
+            let stamp = AgentSessionLinkOversightWakeDispatch(
+                observerEndpoint: attempt.observerEndpoint, instant: session.oversight.snoozeClock.now()
+            )
+            attempt.acquiredInterval = (stamp, session.oversight.routineWakeIntervalDeferral(
+                observerEndpoint: attempt.observerEndpoint, now: stamp.instant
+            ))
             session.oversight.pendingAutoWake = attempt
             // The interval measures from the transport boundary for notification/manual wakes;
             // periodic wakes return above without stamping it. Both notification routes cross once per
             // attempt: a re-entrant acquire is already `.dispatching` and takes the early return.
-            session.oversight.lastOversightWakeDispatch = AgentSessionLinkOversightWakeDispatch(
-                observerEndpoint: attempt.observerEndpoint,
-                instant: session.oversight.snoozeClock.now()
-            )
+            session.oversight.lastOversightWakeDispatch = stamp
             agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(
                 endpoint: attempt.observerEndpoint,
                 session: session
@@ -686,10 +845,139 @@ extension AgentSessionLinkExecutionRuntime {
             )
         } else if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner) {
             session.quietLedger.recordPhysicalDispatch(
-                owner: owner, wakeID: wakeID, routineQuietCheckIn: false, alreadyAcquired: true
+                owner: owner, wakeID: wakeID, routineQuietMode: nil, alreadyAcquired: true
             )
         }
         return true
+    }
+
+    /// Validates a released wake claim against its exact admission basis at provider handoff
+    /// (including accepted replay). Fails closed if the attempt's required occurrence was stripped
+    /// or is no longer supported by an independently admissible rendered basis.
+    func agentSessionLinkWakeClaimSupportsAdmission(
+        _ claim: AgentSessionLinkOutboundPromptClaim,
+        for session: TabSession,
+        isAcceptedReplay: Bool = false,
+        overseerMessageWasStripped: Bool = false
+    ) -> Bool {
+        guard let wakeID = claim.dispatchID.autoWakeID else {
+            return false
+        }
+        guard let attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == wakeID
+        else {
+            // Settled auto-wake auth-recovery replay: the original wake was already accepted and
+            // cleared `pendingAutoWake`. If its overseer message was stripped on replay, require
+            // another admissible basis; otherwise the accepted lane batch stands.
+            guard isAcceptedReplay, claim.passive != nil else {
+                return false
+            }
+            if overseerMessageWasStripped {
+                return agentSessionLinkSettledStrippedReplaySupportsAdmission(
+                    claim,
+                    for: session
+                )
+            }
+            return true
+        }
+        if attempt.isPeriodic {
+            return true
+        }
+        if isAcceptedReplay {
+            guard let passive = claim.passive,
+                  passive.observerEndpoint == attempt.observerEndpoint,
+                  passive.receipt.queueEpoch == attempt.queueEpoch
+            else {
+                return false
+            }
+            if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
+                if !session.isExcludedFromOverseerMessages,
+                   claim.overseerMessage?.occurrence == requiredMessage,
+                   passive.receipt.deliveredOverseerMessageOccurrences.contains(requiredMessage)
+                {
+                    return true
+                }
+                // Required message was stripped or excluded: only another independently admissible
+                // rendered basis may justify this replay.
+                return agentSessionLinkAutoWakeClaimSupportsPhysicalAcquisition(
+                    claim, attempt: attempt, session: session
+                )
+            }
+            if let requiredAttention = attempt.requiredAttentionOccurrence {
+                if passive.receipt.deliveredAttentionOccurrences.contains(requiredAttention) {
+                    return true
+                }
+                return agentSessionLinkAutoWakeClaimSupportsPhysicalAcquisition(
+                    claim, attempt: attempt, session: session
+                )
+            }
+            return true
+        }
+        return agentSessionLinkAutoWakeClaimSupportsPhysicalAcquisition(
+            claim, attempt: attempt, session: session
+        )
+    }
+
+    /// Evaluates whether the remaining passive payload of a settled accepted wake still has an
+    /// independent live admission basis after its overseer message was stripped on replay.
+    ///
+    /// Recovery of an already-accepted dispatch is gated by queue epoch, live lane
+    /// membership/selection, active snooze, and immutable claim evidence (status eligibility and
+    /// unattributed overflow) — never by the original dispatch's own interval stamp or by current
+    /// unacknowledged overflow queue debt that acceptance already receipted.
+    private func agentSessionLinkSettledStrippedReplaySupportsAdmission(
+        _ claim: AgentSessionLinkOutboundPromptClaim,
+        for session: TabSession
+    ) -> Bool {
+        guard let passive = claim.passive,
+              let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: passive.observerEndpoint),
+              passive.receipt.queueEpoch == snapshot.queueEpoch,
+              let context = agentSessionLinkPromptContext(for: session),
+              context.epoch.endpoint == passive.observerEndpoint,
+              context.epoch.allowsSupplement
+        else {
+            return false
+        }
+        let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
+        let hasAttentionBasis = passive.receipt.deliveredAttentionOccurrences.contains { occurrence in
+            guard occurrence.queueEpoch == snapshot.queueEpoch,
+                  let lane = lanesByReference[occurrence.reference]
+            else {
+                return false
+            }
+            return context.inventory.items.contains {
+                $0.targetSessionID == lane.targetSessionID
+                    && $0.reference == occurrence.reference
+            }
+        }
+        if hasAttentionBasis {
+            return true
+        }
+        let selectedLanes = agentSessionLinkLiveSelectedAutoWakeLanes(snapshot, session: session)
+        let snoozedReferences = session.oversight.activeSnoozedReferences(
+            observerEndpoint: passive.observerEndpoint
+        )
+        for delivered in passive.receipt.deliveredStatuses {
+            guard delivered.isRoutineWakeEligible,
+                  selectedLanes[delivered.reference] != nil,
+                  !snoozedReferences.contains(delivered.reference)
+            else {
+                continue
+            }
+            if context.inventory.items.contains(where: {
+                $0.targetSessionID == delivered.targetEndpoint.sessionID
+                    && ($0.reference == nil || $0.reference == delivered.reference)
+            }) {
+                return true
+            }
+        }
+        return snapshot.linkSetRevision == context.inventory.linkSetRevision
+            && passive.includesUnattributedOverflow
+            && agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
+                snapshot,
+                selectedLanes: selectedLanes,
+                snoozedReferences: snoozedReferences
+            )
     }
 
     /// Revalidates the purposeful-attention exception against the immutable rendered claim and the
@@ -723,8 +1011,22 @@ extension AgentSessionLinkExecutionRuntime {
             snapshot,
             session: session,
             endpoint: attempt.observerEndpoint,
-            basis: attempt.admissionBasis
+            basis: attempt.admissionBasis,
+            acquiredAttempt: attempt.phase == .dispatching ? attempt : nil
         )
+        if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
+            if !session.isExcludedFromOverseerMessages,
+               passive.receipt.deliveredOverseerMessageOccurrences.contains(requiredMessage),
+               agentSessionLinkOverseerMessageOccurrenceIsLive(
+                   requiredMessage,
+                   snapshot: snapshot,
+                   inventory: context.inventory,
+                   lanesByReference: lanesByReference
+               )
+            {
+                return true
+            }
+        }
         if let required = attempt.requiredAttentionOccurrence {
             if passive.receipt.deliveredAttentionOccurrences.contains(required),
                agentSessionLinkAttentionOccurrenceIsLive(
@@ -734,6 +1036,24 @@ extension AgentSessionLinkExecutionRuntime {
                    lanesByReference: lanesByReference
                )
             {
+                return true
+            }
+        }
+
+        // A rendered overseer message is an independent exact-lane basis only when Computer Use
+        // is not armed and it was not already parked in failure suppression. A newer unrendered
+        // message is absent from the receipt and therefore cannot justify an older dispatch.
+        if !session.isExcludedFromOverseerMessages {
+            let unsuppressedMessageOccurrences = Set(currentAdmission.admittingOverseerMessageOccurrences)
+            if passive.receipt.deliveredOverseerMessageOccurrences.contains(where: { occurrence in
+                unsuppressedMessageOccurrences.contains(occurrence)
+                    && agentSessionLinkOverseerMessageOccurrenceIsLive(
+                        occurrence,
+                        snapshot: snapshot,
+                        inventory: context.inventory,
+                        lanesByReference: lanesByReference
+                    )
+            }) {
                 return true
             }
         }
@@ -759,15 +1079,15 @@ extension AgentSessionLinkExecutionRuntime {
             return true
         }
 
-        guard attempt.requiredAttentionOccurrence == nil
+        guard (attempt.requiredAttentionOccurrence == nil && attempt.requiredOverseerMessageOccurrence == nil)
             || !currentAdmission.ordinaryAdmissionBasisIsSuppressed(
                 fingerprint: snapshot.wakeEligibilityFingerprint,
                 suppressed: session.oversight.suppressedWakeFingerprint
             )
         else {
-            // The rendered status/overflow shape is exactly the previously failed one. Attention
-            // was the only exact structural change that re-armed this attempt, so losing or omitting
-            // it cannot let the suppressed ordinary basis call the provider again.
+            // The rendered status/overflow shape is exactly the previously failed one. Purposeful
+            // attention/message was the only exact structural change that re-armed this attempt, so
+            // losing or omitting it cannot let the suppressed ordinary basis call the provider again.
             return false
         }
 
@@ -802,7 +1122,46 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     /// The single exact-current-lane predicate shared by admission and physical liveness.
-    private func agentSessionLinkAttentionRequestMatchesExactCurrentLane(
+    func agentSessionLinkOverseerMessageMatchesExactCurrentLane(
+        _ message: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage,
+        snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
+        lanesByReference: [
+            DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane
+        ]
+    ) -> Bool {
+        guard message.occurrence.queueEpoch == snapshot.queueEpoch,
+              message.observerEndpoint == snapshot.observerEndpoint,
+              let lane = lanesByReference[message.reference]
+        else {
+            return false
+        }
+        return lane.targetEndpoint == message.sourceEndpoint
+            && lane.targetSessionID == message.sourceSessionID
+    }
+
+    private func agentSessionLinkOverseerMessageOccurrenceIsLive(
+        _ occurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity,
+        snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
+        inventory: AgentSessionLinkPromptInventory,
+        lanesByReference: [
+            DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane
+        ]
+    ) -> Bool {
+        guard let message = snapshot.overseerMessages.first(where: { $0.occurrence == occurrence }),
+              agentSessionLinkOverseerMessageMatchesExactCurrentLane(
+                  message,
+                  snapshot: snapshot,
+                  lanesByReference: lanesByReference
+              )
+        else {
+            return false
+        }
+        return inventory.items.contains {
+            $0.targetSessionID == message.sourceSessionID && $0.reference == message.reference
+        }
+    }
+
+    func agentSessionLinkAttentionRequestMatchesExactCurrentLane(
         _ request: AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest,
         snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
         lanesByReference:
@@ -841,6 +1200,39 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    /// Overlapping handoffs share one wake. A later refusal cannot retract an earlier release.
+    func agentSessionLinkReconcileReleasedWakeMessages(
+        for session: TabSession,
+        dispatchID: AgentSessionLinkPromptDispatchID,
+        finalized: AgentSessionLinkOutboundPromptClaim?,
+        released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext
+    ) {
+        guard !released.mustAbortDispatch, let claim = released.claim,
+              let receipt = claim.passive?.receipt, !receipt.deliveredOverseerMessageOccurrences.isEmpty,
+              sessions[session.tabID] === session,
+              var attempt = pendingWakeForPhysicalDispatch(session: session, dispatchID: dispatchID),
+              attempt.phase == .dispatching, let fingerprint = attempt.attemptedFingerprint,
+              receipt.queueEpoch == fingerprint.queueEpoch,
+              agentSessionLinkObserverEndpoint(tabID: session.tabID) == attempt.observerEndpoint,
+              let finalized, finalized.dispatchID == .autoWake(wakeID: attempt.wakeID),
+              finalized.observerEndpoint == attempt.observerEndpoint,
+              claim.dispatchID == finalized.dispatchID, claim.observerEndpoint == attempt.observerEndpoint
+        else { return }
+        var occurrences = fingerprint.overseerMessageOccurrences
+        for occurrence in receipt.deliveredOverseerMessageOccurrences where !occurrences.contains(occurrence) {
+            occurrences.append(occurrence)
+        }
+        guard occurrences.count != fingerprint.overseerMessageOccurrences.count else { return }
+        attempt.attemptedFingerprint = .init(
+            queueEpoch: fingerprint.queueEpoch,
+            edges: fingerprint.edges,
+            attentionOccurrences: fingerprint.attentionOccurrences,
+            overseerMessageOccurrences: occurrences,
+            overflowProduced: fingerprint.overflowProduced
+        )
+        session.oversight.pendingAutoWake = attempt
+    }
+
     private func pendingWakeForPhysicalDispatch(
         session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID
     ) -> AgentSessionLinkAutoWakeAttempt? {
@@ -860,6 +1252,7 @@ extension AgentSessionLinkExecutionRuntime {
         for session: TabSession,
         dispatchID: AgentSessionLinkPromptDispatchID
     ) {
+        session.oversight.releaseOverseerMessages(for: dispatchID)
         guard let attempt = pendingWakeForPhysicalDispatch(session: session, dispatchID: dispatchID),
               attempt.phase != .dispatching,
               attempt.physicalOutcome == .notAttempted
@@ -879,10 +1272,26 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
     }
 
+    /// An exact acquired provider-switch dispatch was refused before its transport write.
+    /// Keep the wake identity until run settlement; no ambiguous suppression is warranted.
+    func agentSessionLinkMarkAcquiredWakeUnwritten(session: TabSession, effectiveID: AgentSessionLinkPromptDispatchID) {
+        guard let wakeID = effectiveID.autoWakeID,
+              var attempt = session.oversight.pendingAutoWake, attempt.wakeID == wakeID,
+              attempt.phase == .dispatching, attempt.physicalOutcome == .ambiguous,
+              !attempt.isPeriodic || attempt.periodicProducerDispatchID == effectiveID
+        else { return }
+        // The physical sender releases its own reservation before recovery.
+        // This logical wake can still have a different writer in flight.
+        attempt.physicalOutcome = .notAttempted
+        session.oversight.pendingAutoWake = attempt
+        session.noteMonitorObservationInputsChanged()
+    }
+
     func agentSessionLinkRecordPhysicalDispatchFailure(
         for session: TabSession,
         dispatchID: AgentSessionLinkPromptDispatchID
     ) {
+        session.oversight.releaseOverseerMessages(for: dispatchID)
         guard let attempt = pendingWakeForPhysicalDispatch(session: session, dispatchID: dispatchID),
               attempt.physicalOutcome == .ambiguous
         else {
@@ -972,6 +1381,20 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    private func agentSessionLinkSuppressWake(
+        _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?,
+        attempt: AgentSessionLinkAutoWakeAttempt,
+        session: TabSession
+    ) {
+        guard let fingerprint else { return }
+        session.oversight.suppressWake(fingerprint, producerWakeID: attempt.wakeID)
+        guard !fingerprint.overseerMessageOccurrences.isEmpty else { return }
+        let pending = agentSessionLinkCurrentPassiveSnapshot(for: attempt.observerEndpoint)?.overseerMessages ?? []
+        session.oversight.reconcileOverseerMessageSuppression(
+            pending: pending.map(\.occurrence), suppressing: fingerprint.overseerMessageOccurrences
+        )
+    }
+
     private func agentSessionLinkSettleAmbiguousAutoWake(
         _ attempt: AgentSessionLinkAutoWakeAttempt,
         session: TabSession
@@ -983,7 +1406,7 @@ extension AgentSessionLinkExecutionRuntime {
         // owed, and there is no session state an ambiguous outcome could truthfully write.
         // A manual retry bypasses automatic suppression without replacing that policy state.
         if !attempt.isPeriodic, !attempt.isManual {
-            session.oversight.suppressWake(attempt.attemptedFingerprint, producerWakeID: attempt.wakeID)
+            agentSessionLinkSuppressWake(attempt.attemptedFingerprint, attempt: attempt, session: session)
         }
         session.noteMonitorObservationInputsChanged()
         requestUIRefresh(tabID: session.tabID)
@@ -1010,6 +1433,33 @@ extension AgentSessionLinkExecutionRuntime {
             return
         }
         agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
+    }
+
+    /// Reconcile only live runtime members on the settings edge, never during presentation.
+    func agentSessionLinkAutomaticWakePauseDidChange(_ paused: Bool) {
+        for session in sessions.values {
+            session.oversight.invalidatePeriodicIdleSpan()
+            if paused, let attempt = session.oversight.pendingAutoWake, !attempt.isManual {
+                cancelAgentSessionLinkAutoWake(for: attempt.observerEndpoint, reason: .settingDisabled)
+            }
+            guard commands.isAvailable(), scope?.isRetiring == false,
+                  let sessionID = session.activeAgentSessionID,
+                  session.oversight.periodicIdleWakeEnabled || agentSessionLinkPassiveNoticesBySessionID[sessionID] != nil,
+                  let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID)
+            else { continue }
+            if paused {
+                if session.oversight.snoozeDeadlineTask != nil {
+                    agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(endpoint: endpoint, session: session)
+                }
+            } else {
+                if let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint) {
+                    agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
+                }
+                if session.oversight.periodicIdleWakeEnabled {
+                    agentSessionLinkReconcilePeriodicWake(for: endpoint)
+                }
+            }
+        }
     }
 
     /// Re-drives this observer's already-published passive snapshot through the ordinary Auto-wake
@@ -1045,7 +1495,8 @@ extension AgentSessionLinkExecutionRuntime {
     /// ordinary turn that merely happened to carry a lane batch is not a wake at all.
     func agentSessionLinkRecordAcceptedAutoWake(
         _ claim: AgentSessionLinkOutboundPromptClaim,
-        acceptedAt: Date = Date()
+        acceptedAt: Date = Date(),
+        markerPlacement: AgentSessionLinkHostMarkerPlacement? = nil
     ) {
         guard let wakeID = claim.dispatchID.autoWakeID,
               let endpoint = claim.passive?.observerEndpoint,
@@ -1082,7 +1533,10 @@ extension AgentSessionLinkExecutionRuntime {
             sequenceIndex: session.nextSequenceIndex,
             displayAttribution: claim.passive?.displayAttribution
         )
-        guard marker.id == wakeID, session.appendAcceptedHostMarker(marker) else { return }
+        guard marker.id == wakeID,
+              session.appendAcceptedHostMarker(marker, placement: markerPlacement)
+        else { return }
+        AgentSessionLinkRuntimeBridge.shared.recordAcceptedWake(claim, at: acceptedAt)
         session.isDirty = true
         requestUIRefresh(tabID: endpoint.tabID)
         scheduleSave(for: endpoint.tabID)
@@ -1120,6 +1574,11 @@ extension AgentSessionLinkExecutionRuntime {
             return
         }
         let proof = await agentSessionLinkProveProviderInput(for: session, claim: claim)
+        guard linkedWakeStartIsCurrent(session, wakeID: wakeID) else {
+            abandonAgentSessionLinkPromptClaim(claim)
+            agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: claim.dispatchID)
+            return
+        }
         guard ownsInstructionWait(command: command, waitID: waitID),
               agentSessionLinkAutoWakeSession(for: endpoint) === session,
               session.oversight.pendingAutoWake?.wakeID == wakeID,
@@ -1139,15 +1598,15 @@ extension AgentSessionLinkExecutionRuntime {
         let switchInFlightOnActiveRun = Self.providerSwitchIsInFlightOnActiveRun(session)
         if !switchInFlightOnActiveRun, case .failure = await providerSwitchSendAdmission(
             session: session, input: claim.fragment, skipsAugmentation: true,
-            inputAlreadyIncludesSupplement: true,
+            inputAlreadyIncludesSupplement: true, autoWakeID: wakeID,
             isCurrent: { self.ownsInstructionWait(command: command, waitID: waitID)
                 && self.agentSessionLinkAutoWakeSession(for: endpoint) === session
-                && session.oversight.pendingAutoWake?.wakeID == wakeID
+                && self.linkedWakeStartIsCurrent(session, wakeID: wakeID)
                 && self.agentSessionLinkAutoWakeRoute(session) == .waitingContinuation
             }
         ) {
             abandonAgentSessionLinkPromptClaim(claim)
-            cancelOriginalWake(ownsInstructionWait(command: command, waitID: waitID) ? .requiredClaimUnavailable : .eligibilityLost)
+            agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: claim.dispatchID)
             return
         }
         guard ownsInstructionWait(command: command, waitID: waitID),
@@ -1189,1035 +1648,5 @@ extension AgentSessionLinkExecutionRuntime {
             }
             scheduleSave(for: session)
         }
-    }
-
-    // MARK: - Routine wake interval
-
-    /// The interval deadline that currently owes one reevaluation for this observer.
-    ///
-    /// Evaluated under *automatic* policy even while a manual attempt occupies the slot: the question
-    /// is when routine content may next wake the observer.
-    private func agentSessionLinkRoutineIntervalDeferral(
-        endpoint: DomainAgentSessionLinkEndpointIdentity,
-        session: TabSession
-    ) -> ContinuousClock.Instant? {
-        guard let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint),
-              snapshot.isDeliverable,
-              snapshot.hasDeliverableContent
-        else {
-            return nil
-        }
-        let admission = agentSessionLinkAutoWakeAdmission(
-            snapshot,
-            session: session,
-            endpoint: endpoint
-        )
-        return admission.routineDeferralOwingReevaluation(
-            fingerprint: snapshot.wakeEligibilityFingerprint,
-            suppressed: session.oversight.suppressedWakeFingerprint,
-            promptEligible: {
-                agentSessionLinkPromptContext(for: session)?.epoch.allowsSupplement == true
-            }
-        )
-    }
-
-    /// Re-evaluates one observer after its routine-interval preference changed.
-    ///
-    /// The same shape every other policy change uses: fence an attempt the change made ineligible,
-    /// then replay exactly one evaluation of the retained snapshot. It fabricates no snapshot and
-    /// clears no suppression; with nothing published it only re-arms the shared deadline.
-    func agentSessionLinkNoteRoutineWakeIntervalChanged(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) {
-        guard let session = agentSessionLinkAutoWakeSession(for: endpoint) else { return }
-        agentSessionLinkFenceAutoWakeSelectionChange(for: endpoint)
-        guard let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint) else {
-            agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(endpoint: endpoint, session: session)
-            return
-        }
-        agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
-    }
-
-    // MARK: - Wake now
-
-    /// Why the user's `Wake now` cannot run right now, or `nil` when it can.
-    ///
-    /// One predicate behind both the button and the countdown, so the dashboard cannot offer a wake
-    /// the coordinator would refuse. Reads live state only.
-    private func agentSessionLinkWakeNowRefusal(
-        session: TabSession,
-        endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentMonitorWakeNowRefusal? {
-        guard let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint),
-              snapshot.isDeliverable,
-              snapshot.hasDeliverableContent
-        else {
-            return .noPendingUpdates
-        }
-        // Including a tombstone: the slot is the single reservation, and a manual request must never
-        // promote, replace, or race the identity that fences an in-flight provider call.
-        if session.oversight.pendingAutoWake != nil { return .alreadyWaking }
-        guard agentSessionLinkAutoWakeRoute(session) != nil else { return .sessionBusy }
-        guard agentSessionLinkPromptContext(for: session)?.epoch.allowsSupplement == true else {
-            return .notReady
-        }
-        guard agentSessionLinkAutoWakeAdmission(
-            snapshot,
-            session: session,
-            endpoint: endpoint,
-            basis: .manual
-        ).hasAdmissionBasis else {
-            return .noPendingUpdates
-        }
-        return nil
-    }
-
-    /// Reserves one manual wake for pending updates, or explains why it cannot.
-    ///
-    /// Changes no preference: selection, snoozes, the interval, and the stored failure fingerprint
-    /// are read and never written. `.scheduled` means a reservation was accepted, not that a provider
-    /// call happened.
-    @discardableResult
-    func agentSessionLinkRequestManualWakeNow(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentMonitorWakeNowOutcome {
-        guard let session = agentSessionLinkAutoWakeSession(for: endpoint) else {
-            return .refused(.observerUnavailable)
-        }
-        if let refusal = agentSessionLinkWakeNowRefusal(session: session, endpoint: endpoint) {
-            return .refused(refusal)
-        }
-        guard let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint) else {
-            return .refused(.noPendingUpdates)
-        }
-        agentSessionLinkReserveAutoWakeAttempt(
-            basis: .manual,
-            snapshot: snapshot,
-            endpoint: endpoint,
-            session: session
-        )
-        session.monitorObservationSignal.send(())
-        requestUIRefresh(tabID: endpoint.tabID)
-        return .scheduled
-    }
-
-    /// The dashboard's read-only view of this observer's pending queue.
-    ///
-    /// Presentation only: it receipts, baselines, and removes nothing, and never re-enters the wake
-    /// pipeline.
-    func agentSessionLinkPendingUpdatesProjection(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity,
-        outbound: [AgentMonitorPillProps.Outbound]
-    ) -> AgentMonitorPendingUpdates {
-        guard let session = agentSessionLinkAutoWakeSession(for: endpoint) else {
-            return AgentMonitorPendingUpdates.unavailable
-        }
-        let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint)
-        let refusal = agentSessionLinkWakeNowRefusal(session: session, endpoint: endpoint)
-        return AgentMonitorPendingUpdates.make(
-            snapshot: snapshot,
-            outbound: outbound,
-            wakeNowRefusal: refusal,
-            routineWakeDeferredUntil: agentSessionLinkRoutineWakeDeferredUntil(
-                endpoint: endpoint,
-                session: session,
-                snapshot: snapshot,
-                refusal: refusal
-            )
-        )
-    }
-
-    /// The wall-clock instant the countdown may name, or `nil` when no countdown would be truthful.
-    ///
-    /// Requires that `Wake now` would be accepted, that no attention occurrence is pending (it would
-    /// admit immediately), and that the deadline is still ahead. Derived from the monotonic remainder
-    /// against wall time like the snooze projection, so a clock change moves only the display.
-    private func agentSessionLinkRoutineWakeDeferredUntil(
-        endpoint: DomainAgentSessionLinkEndpointIdentity,
-        session: TabSession,
-        snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot?,
-        refusal: AgentMonitorWakeNowRefusal?
-    ) -> Date? {
-        guard refusal == nil,
-              let snapshot,
-              snapshot.attentionRequests.isEmpty,
-              let deadline = agentSessionLinkRoutineIntervalDeferral(
-                  endpoint: endpoint,
-                  session: session
-              )
-        else {
-            return nil
-        }
-        let clock = session.oversight.snoozeClock
-        let remaining = clock.now().duration(to: deadline)
-        guard remaining > .zero else { return nil }
-        let components = remaining.components
-        let seconds = Double(components.seconds) + Double(components.attoseconds) / 1e18
-        // Quantized to a whole second so two reads a few milliseconds apart do not produce unequal
-        // props and repaint the dashboard for nothing.
-        return Date(timeIntervalSince1970: (clock.wallNow().timeIntervalSince1970 + seconds).rounded())
-    }
-
-    // MARK: - Auto-wake snooze
-
-    /// Pure, observational read of one exact lane's snooze.
-    ///
-    /// It removes nothing, arms nothing, publishes nothing, and never re-enters the wake pipeline. An
-    /// elapsed record answers `success(nil)`: expiry is decided by the monotonic deadline, not by
-    /// whether bookkeeping has caught up.
-    func agentSessionLinkAutoWakeSnoozeProjection(
-        endpoint: DomainAgentSessionLinkEndpointIdentity,
-        targetSessionID: UUID,
-        expectedReference: DomainAgentSessionLinkReference
-    ) -> Result<AgentSessionLinkAutoWakeSnoozeProjection?, AgentSessionLinkAutoWakeSnoozeFailure> {
-        guard let session = agentSessionLinkAutoWakeSession(for: endpoint) else {
-            return .failure(.observerUnavailable)
-        }
-        let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint)
-        if let snapshot,
-           let lane = snapshot.autoWakeLanes.first(where: { $0.reference == expectedReference }),
-           lane.targetSessionID != targetSessionID
-        {
-            return .failure(.staleReference)
-        }
-        let clock = session.oversight.snoozeClock
-        let key = AgentSessionLinkAutoWakeSnoozeKey(
-            observerEndpoint: endpoint,
-            reference: expectedReference
-        )
-        return .success(AgentSessionLinkAutoWakeSnoozeProjection.make(
-            record: session.oversight.autoWakeSnoozes[key],
-            now: clock.now(),
-            wallNow: clock.wallNow()
-        ))
-    }
-
-    /// Applies one set/extend/clear to the exact observer incarnation that owns the policy.
-    ///
-    /// The mutation is observer-local by construction. It never applies a receipt, removes or
-    /// baselines a passive entry, mutates durable Auto-wake selection, touches link authority or target
-    /// state, disturbs failure suppression, or writes a transcript row.
-    ///
-    /// Every accepted command re-drives the current authoritative snapshot through the ordinary
-    /// pipeline exactly once. That is a reevaluation promise and nothing more: normal
-    /// authority/readiness/suppression gates stay in charge, and already receipted or net-reverted
-    /// content produces no turn at all.
-    func agentSessionLinkMutateAutoWakeSnooze(
-        endpoint: DomainAgentSessionLinkEndpointIdentity,
-        targetSessionID: UUID,
-        expectedReference: DomainAgentSessionLinkReference,
-        command: AgentSessionLinkAutoWakeSnoozeCommand,
-        origin: AgentSessionLinkAutoWakeSnoozeOrigin
-    ) -> Result<AgentSessionLinkAutoWakeSnoozeMutationOutcome, AgentSessionLinkAutoWakeSnoozeFailure> {
-        guard let session = agentSessionLinkAutoWakeSession(for: endpoint) else {
-            return .failure(.observerUnavailable)
-        }
-        let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint)
-        let lane = snapshot?.autoWakeLanes.first { $0.reference == expectedReference }
-        if let lane, lane.targetSessionID != targetSessionID {
-            return .failure(.staleReference)
-        }
-        if case .set = command {
-            // Set/extend is only meaningful for a lane that could otherwise admit a turn, so it
-            // requires a current snapshot carrying the lane and a live effective selection. Clear
-            // deliberately requires neither: a lane deselected or master-disabled after being snoozed
-            // must still be releasable.
-            guard let snapshot, let lane else { return .failure(.staleReference) }
-            let selectedLanes = agentSessionLinkLiveSelectedAutoWakeLanes(snapshot, session: session)
-            guard selectedLanes[lane.reference] != nil else {
-                return .failure(.laneNotEffectivelySelected)
-            }
-        }
-
-        let clock = session.oversight.snoozeClock
-        let now = clock.now()
-        var records = AgentSessionLinkAutoWakeSnooze.retainedRecords(
-            session.oversight.autoWakeSnoozes,
-            observerEndpoint: endpoint,
-            currentReferences: snapshot.map { Set($0.autoWakeLanes.map(\.reference)) },
-            now: now
-        )
-        let key = AgentSessionLinkAutoWakeSnoozeKey(
-            observerEndpoint: endpoint,
-            reference: expectedReference
-        )
-        let existing = records[key]
-        let change: AgentSessionLinkAutoWakeSnoozeChange
-        switch command {
-        case let .set(durationSeconds):
-            // The cap is a per-operation *remaining horizon*, never a lifetime cap: the deadline only
-            // ever moves forward, so repeated operations may extend indefinitely while no single one
-            // of them leaves more than an hour on the clock.
-            let candidate = now.advanced(
-                by: .seconds(AgentSessionLinkAutoWakeSnooze.clampedDurationSeconds(durationSeconds))
-            )
-            if let existing {
-                if candidate > existing.deadline {
-                    // Only an operation that moves the deadline later takes over the origin.
-                    records[key] = AgentSessionLinkAutoWakeSnoozeRecord(
-                        key: key,
-                        deadline: candidate,
-                        origin: origin
-                    )
-                    change = .extended
-                } else {
-                    change = .alreadySnoozed
-                }
-            } else {
-                records[key] = AgentSessionLinkAutoWakeSnoozeRecord(
-                    key: key,
-                    deadline: candidate,
-                    origin: origin
-                )
-                change = .snoozed
-            }
-        case .clear:
-            if existing == nil {
-                change = .alreadyClear
-            } else {
-                records.removeValue(forKey: key)
-                change = .cleared
-            }
-        }
-
-        // Truthful about the one thing a mutation cannot undo. Past this boundary the provider call
-        // may already be running: a set applies only to later admission, and a clear cannot retract it.
-        let currentDispatchAlreadyStarted = session.oversight.pendingAutoWake.map {
-            $0.observerEndpoint == endpoint && $0.phase == .dispatching
-        } ?? false
-
-        agentSessionLinkCommitAutoWakeSnoozes(records, endpoint: endpoint, session: session)
-        agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(endpoint: endpoint, session: session)
-        let projection = AgentSessionLinkAutoWakeSnoozeProjection.make(
-            record: records[key],
-            now: now,
-            wallNow: clock.wallNow()
-        )
-        // Exactly one normal-pipeline reevaluation of the retained authoritative snapshot, for every
-        // accepted command including `.alreadySnoozed` and `.alreadyClear`. No snapshot is fabricated:
-        // with none published, the next authoritative publication performs the same evaluation.
-        if let snapshot {
-            agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
-        }
-        return .success(AgentSessionLinkAutoWakeSnoozeMutationOutcome(
-            change: change,
-            projection: projection,
-            currentDispatchAlreadyStarted: currentDispatchAlreadyStarted
-        ))
-    }
-
-    /// Drops snooze state whose exact observer incarnation is no longer live.
-    ///
-    /// Retirement, never transfer: an unlink, rebind, replacement, or teardown must leave the
-    /// successor unsnoozed, and it must invalidate the task token so a resumed deadline callback
-    /// cannot expire records the replacement never created.
-    func agentSessionLinkPruneAutoWakeSnoozeState() {
-        for (tabID, session) in sessions {
-            guard !session.oversight.autoWakeSnoozes.isEmpty
-                || session.oversight.snoozeTaskToken != nil
-                || session.oversight.lastOversightWakeDispatch != nil
-            else { continue }
-            guard let endpoint = agentSessionLinkObserverEndpoint(tabID: tabID) else {
-                session.oversight.retireSnoozeState()
-                continue
-            }
-            // The wake stamp is endpoint-qualified, so a predecessor's timing already imposes no
-            // delay; dropping it here keeps the state from outliving the incarnation that earned it.
-            if let stamp = session.oversight.lastOversightWakeDispatch,
-               stamp.observerEndpoint != endpoint
-            {
-                session.oversight.lastOversightWakeDispatch = nil
-            }
-            let retained = session.oversight.autoWakeSnoozes
-                .filter { $0.key.observerEndpoint == endpoint }
-            agentSessionLinkCommitAutoWakeSnoozes(retained, endpoint: endpoint, session: session)
-            agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(endpoint: endpoint, session: session)
-        }
-    }
-
-    /// The one mutating cleanup boundary: remove due and stale records, re-arm, repaint if changed.
-    ///
-    /// It never invokes the wake pipeline. Every caller owns its own single reevaluation, which is
-    /// what keeps "expiry causes exactly one evaluation" true even when cleanup runs twice.
-    private func agentSessionLinkReconcileAutoWakeSnoozes(
-        endpoint: DomainAgentSessionLinkEndpointIdentity,
-        session: TabSession,
-        currentReferences: Set<DomainAgentSessionLinkReference>?
-    ) {
-        // Deliberately broader than "are there snoozes?": the same task now also carries the routine
-        // interval deadline, so an observer with no snooze records at all may still owe an arming.
-        guard !session.oversight.autoWakeSnoozes.isEmpty
-            || session.oversight.snoozeTaskToken != nil
-            || session.oversight.lastOversightWakeDispatch != nil
-        else { return }
-        let cleaned = AgentSessionLinkAutoWakeSnooze.retainedRecords(
-            session.oversight.autoWakeSnoozes,
-            observerEndpoint: endpoint,
-            currentReferences: currentReferences,
-            now: session.oversight.snoozeClock.now()
-        )
-        agentSessionLinkCommitAutoWakeSnoozes(cleaned, endpoint: endpoint, session: session)
-        agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(endpoint: endpoint, session: session)
-    }
-
-    /// Publishes one map change through the existing monitor seams, or nothing at all.
-    ///
-    /// The single commit boundary for every snooze change — set, extend, clear, deadline expiry, and
-    /// membership pruning all land here — which is exactly why the authoritative repaint belongs
-    /// here and nowhere else. `requestUIRefresh` only re-renders the *cached* monitor props, and the
-    /// snooze a row displays is overlaid when those props are published, so expiry without the
-    /// projection refresh below would correctly release the lane while the row went on claiming it
-    /// was snoozed until some unrelated target event happened along.
-    @discardableResult
-    private func agentSessionLinkCommitAutoWakeSnoozes(
-        _ records: [AgentSessionLinkAutoWakeSnoozeKey: AgentSessionLinkAutoWakeSnoozeRecord],
-        endpoint: DomainAgentSessionLinkEndpointIdentity,
-        session: TabSession
-    ) -> Bool {
-        guard session.oversight.autoWakeSnoozes != records else { return false }
-        // The setter feeds `noteMonitorObservationInputsChanged`; the repaint is this side's job.
-        session.oversight.autoWakeSnoozes = records
-        AgentSessionLinkRuntimeBridge.shared.requestObserverLocalPolicyRepaint(for: endpoint)
-        requestUIRefresh(tabID: endpoint.tabID)
-        return true
-    }
-
-    /// Maintains exactly one nearest-deadline task per observer session, for both policy deadlines.
-    ///
-    /// Snooze and interval expiry owe the same thing — one ordinary reevaluation of the retained
-    /// snapshot — so they share one task, the earlier deadline wins, and simultaneous deadlines
-    /// produce one evaluation.
-    private func agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(
-        endpoint: DomainAgentSessionLinkEndpointIdentity,
-        session: TabSession
-    ) {
-        let clock = session.oversight.snoozeClock
-        let now = clock.now()
-        let nextDeadline = session.oversight.nextAutoWakeDeadline(
-            observerEndpoint: endpoint,
-            now: now,
-            includeRoutineInterval: agentSessionLinkRoutineIntervalDeferral(
-                endpoint: endpoint,
-                session: session
-            ) != nil
-        )
-        session.oversight.snoozeDeadlineTask?.cancel()
-        session.oversight.snoozeDeadlineTask = nil
-        session.oversight.snoozeTaskToken = nil
-        guard let nextDeadline else { return }
-        let token = UUID()
-        session.oversight.snoozeTaskToken = token
-        session.oversight.snoozeDeadlineTask = Task { @MainActor [weak self] in
-            do {
-                try await clock.sleepUntil(nextDeadline)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            self?.agentSessionLinkHandleAutoWakeSnoozeDeadline(
-                endpoint: endpoint,
-                token: token,
-                deadline: nextDeadline
-            )
-        }
-    }
-
-    /// Fails closed on every axis before mutating anything.
-    ///
-    /// The token proves both that this task is the current arming *and* that the same session object
-    /// still owns the state, because a replacement incarnation never inherits a token. A stale or
-    /// superseded callback performs no cleanup and no reevaluation.
-    private func agentSessionLinkHandleAutoWakeSnoozeDeadline(
-        endpoint: DomainAgentSessionLinkEndpointIdentity,
-        token: UUID,
-        deadline: ContinuousClock.Instant
-    ) {
-        guard let session = agentSessionLinkAutoWakeSession(for: endpoint),
-              session.oversight.snoozeTaskToken == token
-        else { return }
-        guard session.oversight.snoozeClock.now() >= deadline else {
-            // Resumed early. Nothing is due, so re-arm rather than expire anything.
-            agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(endpoint: endpoint, session: session)
-            return
-        }
-        session.oversight.snoozeDeadlineTask = nil
-        session.oversight.snoozeTaskToken = nil
-        guard let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint) else {
-            // No authoritative snapshot to reevaluate. Do the bookkeeping and stop: fabricating a
-            // snapshot or a status edge here would invent content the queue never held.
-            agentSessionLinkReconcileAutoWakeSnoozes(
-                endpoint: endpoint,
-                session: session,
-                currentReferences: nil
-            )
-            return
-        }
-        // One explicit reevaluation of the retained authoritative snapshot, through the ordinary
-        // publication entry point — which is also where the due records are removed and the next
-        // deadline is armed.
-        agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
-    }
-
-    private func agentSessionLinkCurrentPassiveSnapshot(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
-        guard let snapshot = agentSessionLinkPassiveNoticesBySessionID[endpoint.sessionID],
-              snapshot.observerEndpoint == endpoint
-        else { return nil }
-        return snapshot
-    }
-
-    // MARK: Gates
-
-    private func agentSessionLinkAutoWakeSession(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> TabSession? {
-        guard agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-              let session = sessions[endpoint.tabID]
-        else {
-            return nil
-        }
-        return session
-    }
-
-    /// The two routes a wake may take, or `nil` while the observer is not dispatchable at all.
-    enum AutoWakeRoute: Equatable {
-        /// Fully idle: start one typed system-origin follow-up run.
-        case idleFollowUp
-        /// Waiting for its own user's next instruction: resume that one-shot continuation instead of
-        /// starting a second run alongside it.
-        case waitingContinuation
-    }
-
-    /// ACP's prompt return is terminal, not an initial-send receipt. Its own ordinary instruction
-    /// wait therefore yields execution ownership before that return; optional receipts stay with the
-    /// captured transport callback. Never release a preparation/cancellation fence or a foreign run.
-    func agentSessionLinkReleasePeriodicACPContinuationSlot(for session: TabSession) {
-        guard let attempt = session.oversight.pendingAutoWake,
-              attempt.isPeriodic, attempt.phase == .dispatching,
-              attempt.physicalOutcome == .ambiguous,
-              session.selectedAgent.acpProviderID != nil,
-              let runAttemptID = session.activeRunAttemptID,
-              attempt.periodicProducerDispatchID == .acpPromptTurn(runAttemptID: runAttemptID),
-              sessions[session.tabID] === session,
-              agentSessionLinkObserverEndpoint(tabID: session.tabID) == attempt.observerEndpoint,
-              !session.hasPendingCodexHookReviewWait, !session.hasActiveCodexHookGateOperation,
-              agentSessionLinkAutoWakeRoute(session) == .waitingContinuation else { return }
-        // This is the reservation coordinator, not the producer. Do not cancel periodicProducerTask.
-        attempt.task?.cancel()
-        session.oversight.pendingAutoWake = nil
-        session.noteMonitorObservationInputsChanged()
-        agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
-    }
-
-    /// Which route, if any, this observer can take right now.
-    ///
-    /// Deliberately one function for both, so "is it safe to wake?" and "how would we wake?" cannot
-    /// drift. A pending approval, question, input request, permission prompt, or review is never a
-    /// route: answering one is a different capability than delivering an update, and lane data is
-    /// never an interaction response.
-    func agentSessionLinkAutoWakeRoute(
-        _ session: TabSession,
-        refusalPhase: AgentSessionLinkAutoWakeAttempt.Phase? = nil
-    ) -> AutoWakeRoute? {
-        if let predicate = agentSessionLinkAutoWakeRouteRefusal(session) {
-            if let refusalPhase {
-                // Closed predicate vocabulary and the existing phase only: no endpoint or content.
-                AgentSessionLinkAutoWakeDiagnostics.routeRefused(predicate: predicate, phase: refusalPhase)
-            }
-            return nil
-        }
-        // `waitingPrompt`/`instructionContinuation` is ordinary "what next?" state, which the shared
-        // blocker set above has already proven carries no interaction of its own.
-        if session.instructionContinuation != nil, session.runState == .waitingForUser {
-            return .waitingContinuation
-        }
-        return .idleFollowUp
-    }
-
-    /// Every blocker an inbound `send` has to clear, minus the two that describe the wake itself.
-    ///
-    /// Reused rather than restated so a blocker can never be enforced for one caller and forgotten
-    /// for the other. `pendingOversightAutoWake` is excluded because *this* attempt is it, and the
-    /// waiting-prompt pair is excluded because it is a route rather than a blocker.
-    private typealias AutoWakeRouteRefusal = AgentSessionLinkAutoWakeDiagnostics.GatePredicate
-
-    /// First refusing predicate, shared by routing and its bounded release-safe diagnostic.
-    private func agentSessionLinkAutoWakeRouteRefusal(_ session: TabSession) -> AutoWakeRouteRefusal? {
-        guard !session.bindingTransitionInProgress else { return .bindingTransitionInProgress }
-        guard session.permitsBoundOperationAndSave else { return .hasLoadedPersistedState }
-        guard !session.terminalCommitInProgress else { return .terminalCommitInProgress }
-        guard !session.mcpFollowUpRunPending else { return .mcpFollowUpRunPending }
-        guard !agentSelfCompactBlocksNotificationWake(session) else { return .selfCompactBlocksNotificationWake }
-        guard !session.isComposerSubmissionInFlight else { return .isComposerSubmissionInFlight }
-        guard !session.isPreparingInitialWorktree else { return .isPreparingInitialWorktree }
-        guard !session.isChangingExecutionLocation else { return .isChangingExecutionLocation }
-        guard session.pendingInstructions.isEmpty else { return .pendingInstructions }
-        guard session.pendingACPSteeringInstructions.isEmpty else { return .pendingACPSteeringInstructions }
-        guard session.pendingClaudeSteeringInstructions.isEmpty else { return .pendingClaudeSteeringInstructions }
-        guard !session.isSettlingACPBackgroundCompaction else { return .isSettlingACPBackgroundCompaction }
-        guard session.pendingAskUser == nil else { return .pendingAskUser }
-        guard session.pendingUserInputRequest == nil else { return .pendingUserInputRequest }
-        guard session.pendingApproval == nil else { return .pendingApproval }
-        guard session.pendingPermissionsRequest == nil else { return .pendingPermissionsRequest }
-        guard session.pendingMCPElicitationRequest == nil else { return .pendingMCPElicitationRequest }
-        guard session.pendingApplyEditsReview == nil else { return .pendingApplyEditsReview }
-        guard session.pendingWorktreeMergeReview == nil else { return .pendingWorktreeMergeReview }
-        if session.instructionContinuation != nil, session.runState == .waitingForUser { return nil }
-        guard !session.runState.isActive else { return .runStateIsActive }
-        guard session.runState != .waitingForUser else { return .waitingForUserWithoutContinuation }
-        return nil
-    }
-
-    /// All exact lanes carried by this authoritative queue publication, regardless of routine
-    /// Auto-wake selection.
-    private func agentSessionLinkAutoWakeLanesByReference(
-        _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot
-    ) -> [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane] {
-        // Last wins rather than trapping if a malformed publication duplicates a reference. Every
-        // attention occurrence still has to match the surviving lane's exact target identity.
-        snapshot.autoWakeLanes.reduce(into: [:]) { lanes, lane in
-            lanes[lane.reference] = lane
-        }
-    }
-
-    /// The lanes this observer has selected for routine status/overflow Auto-wake **right now**.
-    ///
-    /// The snapshot supplies the lanes; the selection comes from the session, never from the lane's
-    /// own `isEffectivelySelected`. That flag is a projection frozen when the lane was last
-    /// published, and a toggle the user just flipped reaches it only on the next authoritative
-    /// refresh. Scheduling and the acceptance fence both run on the same main actor as the selection
-    /// write, so reading the setting directly is what linearizes them: routine status from a
-    /// deselected lane cannot cross the transport boundary on the strength of a stale republication,
-    /// and a freshly selected one is not left waiting for one.
-    private func agentSessionLinkLiveSelectedAutoWakeLanes(
-        _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
-        session: TabSession
-    ) -> [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane] {
-        let oversight = session.oversight
-        return snapshot.autoWakeLanes.reduce(into: [:]) { lanes, lane in
-            guard oversight.isLaneEffectivelySelected(targetSessionID: lane.targetSessionID) else { return }
-            lanes[lane.reference] = lane
-        }
-    }
-
-    /// Whether the queue's unattributed overflow may reserve a wake on its own.
-    ///
-    /// `unacknowledgedOverflowCount` is a whole-queue count: it records that status edges were
-    /// dropped, never which lane produced them. Treating "some lane is selected" as sufficient
-    /// therefore lets an unselected target's dropped edges start an autonomous turn about a session
-    /// the user deliberately excluded — the one thing per-target selection exists to prevent.
-    ///
-    /// The conservative rule, deliberately chosen over attributing overflow per link: overflow counts
-    /// only when *every* live lane is selected, so the dropped edges provably cannot have come from
-    /// an excluded one. Master-on satisfies it by construction, so the whole-observer case is
-    /// unchanged. The cost is a missed wake for pure overflow while any lane is unselected, and the
-    /// content stays owed to the next natural turn either way.
-    ///
-    /// One predicate for both scheduling and the acceptance fence: an attempt that could be reserved
-    /// under a rule the fence does not share would be scheduled and then silently refused, or worse,
-    /// accepted on a broader rule than the one that admitted it.
-    private func agentSessionLinkOverflowAloneMayWake(
-        _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
-        selectedLanes: [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane],
-        snoozedReferences: Set<DomainAgentSessionLinkReference>
-    ) -> Bool {
-        guard snapshot.unacknowledgedOverflowCount > 0, !snapshot.autoWakeLanes.isEmpty else {
-            return false
-        }
-        // An active snooze on *any* live lane blocks pure overflow for exactly the reason an
-        // unselected lane does: the dropped edges are unattributed, so they may have come from the
-        // lane the user just silenced. The content stays owed to a natural turn either way.
-        return snapshot.autoWakeLanes.allSatisfy {
-            selectedLanes[$0.reference] != nil && !snoozedReferences.contains($0.reference)
-        }
-    }
-
-    // MARK: Admission
-
-    /// Everything one publication says about whether a wake may be admitted.
-    ///
-    /// One value rather than five recomputations: reservation, absorption, selection fencing, snooze
-    /// mutation, deadline expiry, readiness settlement, and the physical-acquisition fence all read
-    /// this, so an attempt can never be admitted under a rule the fence does not share.
-    private struct AgentSessionLinkAutoWakeAdmission {
-        /// The lanes that would admit routine status under selection and snooze alone — or, for a
-        /// manual attempt, every exact live lane. Every other live lane is a hitchhiker: its rows
-        /// still render in an admitted claim, but they are never the reason a turn starts.
-        ///
-        /// Deliberately *pre-interval*, because the timer and the countdown need the counterfactual.
-        let routineLanesBeforeInterval:
-            [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane]
-        /// At least one pending entry belongs to a pre-interval routine-admitting lane.
-        let hasConcreteEntryBeforeInterval: Bool
-        let overflowAloneMayWakeBeforeInterval: Bool
-        /// Purposeful attention belongs to an exact live lane and deliberately ignores routine
-        /// Auto-wake selection, that lane's snooze, and the routine interval. The request remains
-        /// generation-qualified; it does not broaden status or overflow admission for that lane.
-        let admittingAttentionOccurrences:
-            [AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity]
-        /// The strictly-future routine-interval deadline currently deferring routine admission, or
-        /// `nil` when limiting is off, elapsed, stamped by another incarnation, or bypassed.
-        let routineDeferredUntil: ContinuousClock.Instant?
-        /// Whether this calculation was made for the user's own `Wake now`.
-        let isManual: Bool
-
-        /// The lanes that may admit routine status *right now*.
-        ///
-        /// Emptied rather than merely reported while the interval defers: `routineLaneAdmits` is what
-        /// the physical fence uses to tell a basis from a hitchhiker, so a boolean-only gate would
-        /// still let a deferred rendered row justify a provider call.
-        var routineAdmittingLanes:
-            [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane]
-        {
-            routineDeferredUntil == nil ? routineLanesBeforeInterval : [:]
-        }
-
-        var hasConcreteAdmittingEntry: Bool {
-            routineDeferredUntil == nil && hasConcreteEntryBeforeInterval
-        }
-
-        var overflowAloneMayWake: Bool {
-            routineDeferredUntil == nil && overflowAloneMayWakeBeforeInterval
-        }
-
-        var hasAdmissionBasis: Bool {
-            hasConcreteAdmittingEntry
-                || overflowAloneMayWake
-                || !admittingAttentionOccurrences.isEmpty
-        }
-
-        /// Whether a status row from this lane counts as a routine basis rather than a hitchhiker.
-        func routineLaneAdmits(_ reference: DomainAgentSessionLinkReference) -> Bool {
-            routineAdmittingLanes[reference] != nil
-        }
-
-        /// The interval deadline that currently owes exactly one reevaluation, or `nil`.
-        ///
-        /// One truth behind both the armed deadline and the countdown: routine content would admit
-        /// but for the interval, is not the shape already parked in suppression, and the provider
-        /// context could carry it. Anything else would arm a timer for a wake that cannot happen.
-        func routineDeferralOwingReevaluation(
-            fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
-            suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?,
-            promptEligible: () -> Bool
-        ) -> ContinuousClock.Instant? {
-            guard let routineDeferredUntil,
-                  hasConcreteEntryBeforeInterval || overflowAloneMayWakeBeforeInterval
-            else {
-                return nil
-            }
-            if let suppressed,
-               admissionFingerprint(suppressed) == admissionFingerprint(fingerprint)
-            {
-                return nil
-            }
-            guard promptEligible() else { return nil }
-            return routineDeferredUntil
-        }
-
-        /// The full fresh-reservation verdict, in the fixed order the pipeline asks its questions.
-        ///
-        /// `promptEligible` is a closure so the provider-context read happens only once the cheaper
-        /// basis and suppression gates have passed, exactly as the inline guards it replaced did.
-        func decision(
-            fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
-            suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?,
-            promptEligible: () -> Bool
-        ) -> AgentSessionLinkWakeAdmissionDecision {
-            guard hasAdmissionBasis else {
-                // Truthful only when the interval is the *sole* remaining delay; a suppressed or
-                // prompt-ineligible queue keeps reporting the gate that would have refused it anyway.
-                if routineDeferralOwingReevaluation(
-                    fingerprint: fingerprint,
-                    suppressed: suppressed,
-                    promptEligible: promptEligible
-                ) != nil {
-                    return .suppress(.routineIntervalDeferred)
-                }
-                return .suppress(.noAdmissionBasis)
-            }
-            guard hasUnsuppressedAdmissionBasis(fingerprint: fingerprint, suppressed: suppressed) else {
-                return .suppress(.failureSuppressed)
-            }
-            guard promptEligible() else { return .suppress(.promptIneligible) }
-            // The user asked for this one explicitly, so it is neither a routine nor an attention
-            // basis and must not be re-derived from queue state that deliberately did not admit it.
-            if isManual { return .admit(.manual) }
-            if let occurrence = requiredAttentionOccurrence(
-                fingerprint: fingerprint,
-                suppressed: suppressed
-            ) {
-                return .admit(.purposefulAttention(occurrence))
-            }
-            return .admit(.routineStatusOrOverflow)
-        }
-
-        private var hasOrdinaryAdmissionBasis: Bool {
-            hasConcreteAdmittingEntry || overflowAloneMayWake
-        }
-
-        private var admittingAttentionOccurrenceSet:
-            Set<AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity>
-        {
-            Set(admittingAttentionOccurrences)
-        }
-
-        private func admissionFingerprint(
-            _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
-        ) -> AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint {
-            let admitted = admittingAttentionOccurrenceSet
-            return AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint(
-                queueEpoch: fingerprint.queueEpoch,
-                edges: fingerprint.edges,
-                attentionOccurrences: fingerprint.attentionOccurrences.filter(admitted.contains),
-                overflowProduced: fingerprint.overflowProduced
-            )
-        }
-
-        private func attentionFreeFingerprint(
-            _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
-        ) -> AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint {
-            AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint(
-                queueEpoch: fingerprint.queueEpoch,
-                edges: fingerprint.edges,
-                attentionOccurrences: [],
-                overflowProduced: fingerprint.overflowProduced
-            )
-        }
-
-        func unsuppressedAdmittingAttentionOccurrences(
-            suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
-        ) -> [AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity] {
-            guard !isManual, let suppressed else { return admittingAttentionOccurrences }
-            let suppressedOccurrences = Set(suppressed.attentionOccurrences)
-            return admittingAttentionOccurrences.filter {
-                !suppressedOccurrences.contains($0)
-            }
-        }
-
-        func ordinaryAdmissionBasisIsSuppressed(
-            fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
-            suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
-        ) -> Bool {
-            guard hasOrdinaryAdmissionBasis, let suppressed else { return false }
-            return attentionFreeFingerprint(suppressed) == attentionFreeFingerprint(fingerprint)
-        }
-
-        /// Whether the publication has a basis that is not the exact structural failure already
-        /// parked in suppression.
-        ///
-        /// An attention occurrence without matching exact live lane membership is deliberately absent
-        /// from `admittingAttentionOccurrences`, so stale authority cannot re-arm an otherwise
-        /// suppressed status shape merely by changing the queue's full fingerprint.
-        ///
-        /// A manual attempt ignores suppression for itself alone, and neither clears nor rewrites the
-        /// stored fingerprint, so a later automatic publication of the same shape stays suppressed.
-        func hasUnsuppressedAdmissionBasis(
-            fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
-            suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
-        ) -> Bool {
-            guard hasAdmissionBasis else { return false }
-            if isManual { return true }
-            guard let suppressed else { return true }
-            return admissionFingerprint(suppressed) != admissionFingerprint(fingerprint)
-        }
-
-        /// Attention is required when no ordinary basis admits, or when attention is the only thing
-        /// that makes an otherwise failure-suppressed ordinary shape new.
-        func requiredAttentionOccurrence(
-            fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
-            suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
-        ) ->
-            AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity?
-        {
-            guard let first = admittingAttentionOccurrences.first else { return nil }
-            let newlyAdmitting = unsuppressedAdmittingAttentionOccurrences(
-                suppressed: suppressed
-            )
-            if !hasOrdinaryAdmissionBasis {
-                if let newlyAdmitting = newlyAdmitting.first {
-                    return newlyAdmitting
-                }
-                guard let suppressed else { return first }
-                // If the queue reverted to the exact projected failure, the old occurrence is not
-                // a replacement basis. Returning nil preserves the already-required successor so
-                // preparation fails closed. A distinct non-attention structural change retains the
-                // legacy fingerprint re-arm and may still use the rendered occurrence.
-                guard admissionFingerprint(suppressed) != admissionFingerprint(fingerprint) else {
-                    return nil
-                }
-                return first
-            }
-            guard ordinaryAdmissionBasisIsSuppressed(
-                fingerprint: fingerprint,
-                suppressed: suppressed
-            ) else { return nil }
-            return newlyAdmitting.first
-        }
-    }
-
-    /// Resolves the admission calculation against live session state and the monotonic clock.
-    ///
-    /// Elapsed records are treated as inactive here, before any cleanup runs, so a delayed deadline
-    /// task — snooze or interval — can never keep a lane suppressed past its own deadline.
-    ///
-    /// `basis` is the reservation this evaluation belongs to, or `nil` for ordinary policy. Only
-    /// `.manual` changes it, and only three inputs: every exact live lane admits, snoozes do not
-    /// filter, and the interval does not defer. None of the three is written.
-    private func agentSessionLinkAutoWakeAdmission(
-        _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
-        session: TabSession,
-        endpoint: DomainAgentSessionLinkEndpointIdentity,
-        basis: AgentSessionLinkWakeAdmissionDecision.Basis? = nil
-    ) -> AgentSessionLinkAutoWakeAdmission {
-        let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
-        let isManual = basis == .manual
-        let selectedLanes = isManual
-            ? lanesByReference
-            : agentSessionLinkLiveSelectedAutoWakeLanes(snapshot, session: session)
-        let snoozedReferences = isManual
-            ? []
-            : session.oversight.activeSnoozedReferences(observerEndpoint: endpoint)
-        let routineLanes = selectedLanes.filter { !snoozedReferences.contains($0.key) }
-        return AgentSessionLinkAutoWakeAdmission(
-            routineLanesBeforeInterval: routineLanes,
-            hasConcreteEntryBeforeInterval: snapshot.entries.contains {
-                routineLanes[$0.reference] != nil && (isManual || $0.isRoutineWakeEligible)
-            },
-            overflowAloneMayWakeBeforeInterval: agentSessionLinkOverflowAloneMayWake(
-                snapshot,
-                selectedLanes: selectedLanes,
-                snoozedReferences: snoozedReferences
-            ),
-            admittingAttentionOccurrences: snapshot.attentionRequests.compactMap { request in
-                guard agentSessionLinkAttentionRequestMatchesExactCurrentLane(
-                    request,
-                    snapshot: snapshot,
-                    lanesByReference: lanesByReference
-                ) else {
-                    return nil
-                }
-                return request.occurrence
-            },
-            routineDeferredUntil: isManual
-                ? nil
-                : session.oversight.routineWakeIntervalDeferral(
-                    observerEndpoint: endpoint,
-                    now: session.oversight.snoozeClock.now()
-                ),
-            isManual: isManual
-        )
-    }
-
-    /// Resolves the fresh-reservation verdict for one publication, reading the provider context only
-    /// if the basis and suppression gates pass.
-    private func agentSessionLinkWakeAdmissionDecision(
-        _ admission: AgentSessionLinkAutoWakeAdmission,
-        fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
-        session: TabSession
-    ) -> AgentSessionLinkWakeAdmissionDecision {
-        admission.decision(
-            fingerprint: fingerprint,
-            suppressed: session.oversight.suppressedWakeFingerprint,
-            promptEligible: { agentSessionLinkPromptContext(for: session)?.epoch.allowsSupplement == true }
-        )
-    }
-
-    /// Linearizes one Auto-wake selection change with scheduling and the acceptance fence.
-    ///
-    /// Runs synchronously, in the same main-actor step as the setting write, so it retracts a routine
-    /// attempt the change just made ineligible rather than leaving it alive until something else
-    /// happens to re-evaluate it. An exact attention-backed attempt remains eligible by design.
-    func agentSessionLinkFenceAutoWakeSelectionChange(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) {
-        // Also the interval fence: a limit switched on while a routine attempt is merely scheduled
-        // retracts it here, in the same main-actor step as the write, rather than leaving it alive
-        // until some unrelated publication happens along. Attention-backed and manual attempts are
-        // evaluated under their own basis and survive by design.
-        guard let session = agentSessionLinkAutoWakeSession(for: endpoint),
-              let attempt = session.oversight.pendingAutoWake,
-              attempt.phase != .cancelledBeforeDispatch,
-              !agentSessionLinkAutoWakeAttemptIsStillEligible(attempt, session: session)
-        else { return }
-        cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
-    }
-
-    /// The shared final fence, evaluated identically at readiness settlement, selection changes, and
-    /// the physical-acquisition boundary.
-    ///
-    /// It reads live selection and live snoozes for routine status/overflow. Exact purposeful
-    /// attention deliberately bypasses those two policy controls but must still satisfy every exact
-    /// occurrence, authority, claim, readiness, and transport gate represented here.
-    func agentSessionLinkAutoWakeAttemptIsStillEligible(
-        _ attempt: AgentSessionLinkAutoWakeAttempt,
-        session: TabSession
-    ) -> Bool {
-        if attempt.isPeriodic {
-            return agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint, requiresReadyCatalog: false)
-        }
-        guard sessions[attempt.observerEndpoint.tabID] === session,
-              agentSessionLinkObserverEndpoint(tabID: attempt.observerEndpoint.tabID)
-              == attempt.observerEndpoint,
-              let snapshot = agentSessionLinkPassiveNoticesBySessionID[attempt.observerEndpoint.sessionID],
-              snapshot.observerEndpoint == attempt.observerEndpoint,
-              snapshot.queueEpoch == attempt.queueEpoch,
-              snapshot.isDeliverable,
-              snapshot.hasDeliverableContent
-        else { return false }
-        let admission = agentSessionLinkAutoWakeAdmission(
-            snapshot,
-            session: session,
-            endpoint: attempt.observerEndpoint,
-            basis: attempt.admissionBasis
-        )
-        return admission.hasAdmissionBasis
-    }
-
-    /// Whether an undispatchable observer is merely busy rather than gone.
-    private func agentSessionLinkAutoWakeMayStillSettle(_ session: TabSession) -> Bool {
-        guard let attempt = session.oversight.pendingAutoWake else { return false }
-        return agentSessionLinkAutoWakeAttemptIsStillEligible(attempt, session: session)
-    }
-
-    private func agentSessionLinkSetAutoWakePhase(
-        _ phase: AgentSessionLinkAutoWakeAttempt.Phase,
-        wakeID: UUID,
-        endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) {
-        guard let session = sessions[endpoint.tabID],
-              var attempt = session.oversight.pendingAutoWake,
-              attempt.wakeID == wakeID
-        else {
-            return
-        }
-        guard attempt.phase != phase else { return }
-        attempt.phase = phase
-        session.oversight.pendingAutoWake = attempt
-    }
-
-    private func agentSessionLinkLogAutoWakeGate(
-        _ endpoint: DomainAgentSessionLinkEndpointIdentity,
-        _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?,
-        _ decision: String
-    ) {
-        #if DEBUG
-            // Identity, structural shape, and decision only. Never a name, a preview, or any other
-            // target-derived content.
-            perfRecorder.event(
-                "sessionLink.autoWake",
-                tabID: endpoint.tabID,
-                fields: [
-                    "session": endpoint.sessionID.uuidString,
-                    "edges": String(fingerprint?.edges.count ?? 0),
-                    "attention": String(fingerprint?.attentionOccurrences.count ?? 0),
-                    "overflow": String(fingerprint?.overflowProduced ?? 0),
-                    "decision": decision
-                ]
-            )
-        #else
-            _ = (endpoint, fingerprint, decision)
-        #endif
     }
 }

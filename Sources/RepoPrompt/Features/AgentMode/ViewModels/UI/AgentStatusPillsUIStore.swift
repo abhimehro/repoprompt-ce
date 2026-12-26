@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -33,13 +34,23 @@ struct AgentAutoEffortPillProps: Equatable {
 }
 
 struct AgentRepromptPillProps: Equatable {
+    var enabledIntent = false
     var isOn = false
     var isAvailable = false
     var isPreparing = false
     var modelDisplayName: String?
-    var providerID: String?
-    var requiresDisclosure = false
     var unavailableReason: String?
+    var dataDisclosure: [String] = []
+    var configuredModels: [AIModel] = []
+    var resolvedModel: AIModel?
+    var modelSelectionRaw = ""
+}
+
+struct AgentKeepAlivePillProps: Equatable {
+    let endpoint: DomainAgentSessionLinkEndpointIdentity
+    let enabled: Bool
+    let requiresOversight: Bool
+    let intervalSeconds: Int
 }
 
 struct AgentStatusPillsSnapshot: Equatable {
@@ -61,6 +72,7 @@ struct AgentStatusPillsSnapshot: Equatable {
     /// It lives in this snapshot so the pill row never has to observe the full view model; the link
     /// bridge owns the values and republishes them from authority change events.
     let monitor: AgentMonitorPillProps
+    var keepAlive: AgentKeepAlivePillProps?
     var reprompt = AgentRepromptPillProps()
 
     static let empty = AgentStatusPillsSnapshot(

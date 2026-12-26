@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
@@ -20,7 +21,7 @@ extension AgentModeViewModel {
     func composerOracleBackgroundCancelTarget(tabID: UUID?) -> OracleBackgroundCancelTarget? {
         guard let tabID, let session = sessions[tabID], !session.runState.isActive,
               session.activeRunAttemptID == nil, !session.bindingTransitionInProgress,
-              freshTaskRoutingByTabID[tabID] == nil,
+              composerSubmitRuntime[freshTaskRouting: tabID] == nil,
               let owner = session.oracleBackgroundOwner,
               session.persistentSessionBindingIdentity == owner.binding,
               workspaceManager?.activeWorkspaceID == owner.workspaceID,
@@ -36,7 +37,7 @@ extension AgentModeViewModel {
         let tabID = target.owner.binding.tabID
         guard composerOracleBackgroundCancelTarget(tabID: tabID) == target,
               let session = sessions[tabID],
-              let drain = runtimeSessionStore.interactions(routeID: windowID, approvalStore: applyEditsApprovalStore).closeOracleBackground(for: session)
+              let drain = interactionRuntime.closeOracleBackground(for: session)
         else { return false }
         _ = await OracleBackgroundInvocationRegistry.awaitDrain(drain, timeout: 30)
         return true
@@ -122,21 +123,27 @@ extension AgentModeViewModel {
     }
 
     func makeComposerSubmitTarget(tabID: UUID?, session: TabSession?) -> AgentComposerSubmitTarget? {
-        guard let tabID else { return nil }
+        guard let tabID,
+              refusedWorkspaceActivationOwner == nil,
+              canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption
+        else { return nil }
+        let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
+        if workspaceSwitchInFlight, (expectedInitialStartLocation ?? .local) == .local {
+            return nil
+        }
         let resolvedSession: TabSession
         if let heldSession = session ?? sessions[tabID] {
             resolvedSession = heldSession
         } else {
             // Saved-session activation owns materialization. Repainting a composer during
             // recovery must not recreate a detached runtime from its still-visible carrier.
-            guard explicitActiveSessionID(for: tabID) == nil else { return nil }
+            // Refreshing a hidden, empty editor must not pin the workspace by
+            // allocating an unbound session after its adoption fence settles.
+            guard isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
+                  explicitActiveSessionID(for: tabID) == nil else { return nil }
             resolvedSession = self.session(for: tabID)
         }
-        let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
-        if workspaceSwitchInFlight, (expectedInitialStartLocation ?? .local) == .local {
-            return nil
-        }
-        guard resolvedSession.restorationAdmissionFailureMessage == nil,
+        guard resolvedSession.operationAdmissionFailureMessage == nil,
               !resolvedSession.isComposerSubmissionInFlight,
               !resolvedSession.isPreparingInitialWorktree,
               !resolvedSession.isChangingExecutionLocation
@@ -179,6 +186,39 @@ extension AgentModeViewModel {
             expectedInitialStartLocation: expectedInitialStartLocation,
             expectedWriterIdentity: writerIdentity
         )
+    }
+
+    /// Single-authority explanation for why Send is currently unavailable for this tab.
+    /// Read-only: never allocates or mutates a `TabSession`.
+    func composerSubmitDisabledReason(tabID: UUID?, session: TabSession?) -> String? {
+        if refusedWorkspaceActivationOwner != nil {
+            return Self.workspaceActivationFailureMessage
+        }
+        if canonicalWorkspaceHostPreparation != nil, isAwaitingWorkspaceAdoption {
+            return "Wait for this workspace to finish loading."
+        }
+        guard let tabID else { return nil }
+        let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
+        if workspaceSwitchInFlight, (expectedInitialStartLocation ?? .local) == .local {
+            return "Wait for this workspace to finish loading."
+        }
+        let resolvedSession = session ?? sessions[tabID]
+        if resolvedSession?.composerStartCancellation != nil {
+            return nil
+        }
+        if let message = resolvedSession?.operationAdmissionFailureMessage {
+            return message
+        }
+        if resolvedSession == nil, explicitActiveSessionID(for: tabID) != nil {
+            return TabSession.loadingAdmissionFailureMessage
+        }
+        if resolvedSession?.isPreparingInitialWorktree == true {
+            return "Wait for worktree preparation to finish."
+        }
+        if resolvedSession?.isChangingExecutionLocation == true {
+            return "Wait for execution location changes to finish."
+        }
+        return nil
     }
 
     func syncComposerUIState(tabID: UUID? = nil) {

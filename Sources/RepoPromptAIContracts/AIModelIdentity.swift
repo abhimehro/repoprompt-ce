@@ -1,6 +1,6 @@
 import Foundation
 
-public enum AIModel: Equatable, Hashable {
+public enum AIModel: Equatable, Hashable, Sendable {
     /// OpenAI Models
     case gpt41
 
@@ -22,6 +22,21 @@ public enum AIModel: Equatable, Hashable {
     case gpt54Nano
 
     // GPT-6 family (OpenAI Responses API)
+    case gpt63Astra
+    case gpt63AstraLow
+    case gpt63AstraHigh
+    case gpt63AstraXHigh
+    case gpt63AstraMax
+    case gpt62Sol
+    case gpt62SolLow
+    case gpt62SolHigh
+    case gpt62SolXHigh
+    case gpt62SolMax
+    case gpt62Astra
+    case gpt62AstraLow
+    case gpt62AstraHigh
+    case gpt62AstraXHigh
+    case gpt62AstraMax
     case gpt61Sol
     case gpt61SolLow
     case gpt61SolHigh
@@ -191,6 +206,7 @@ public enum AIModel: Equatable, Hashable {
     case openCodeCustom(name: String)
     case cursorCustom(name: String)
     case grokBuildCustom(name: String)
+    case antigravityCustom(name: String)
     case devinCustom(name: String)
 
     // Custom Provider Models
@@ -252,6 +268,7 @@ public enum AIModel: Equatable, Hashable {
         case openCodeCustom(name: String)
         case cursorCustom(name: String)
         case grokBuildCustom(name: String)
+        case antigravityCustom(name: String)
         case devinCustom(name: String)
         case customProvider(name: String, provider: String, model: String)
         case customProviderUser(name: String)
@@ -274,6 +291,21 @@ public enum AIModel: Equatable, Hashable {
         case gpt54MiniHigh
         case gpt54MiniXHigh
         case gpt54Nano
+        case gpt63Astra
+        case gpt63AstraLow
+        case gpt63AstraHigh
+        case gpt63AstraXHigh
+        case gpt63AstraMax
+        case gpt62Sol
+        case gpt62SolLow
+        case gpt62SolHigh
+        case gpt62SolXHigh
+        case gpt62SolMax
+        case gpt62Astra
+        case gpt62AstraLow
+        case gpt62AstraHigh
+        case gpt62AstraXHigh
+        case gpt62AstraMax
         case gpt61Sol
         case gpt61SolLow
         case gpt61SolHigh
@@ -470,6 +502,8 @@ public enum AIModel: Equatable, Hashable {
             .cursorCustom(name: name)
         case let .grokBuildCustom(name):
             .grokBuildCustom(name: name)
+        case let .antigravityCustom(name):
+            .antigravityCustom(name: name)
         case let .devinCustom(name):
             .devinCustom(name: name)
         case let .customProvider(name, provider, model):
@@ -506,6 +540,36 @@ public enum AIModel: Equatable, Hashable {
             .staticCase(.gpt54MiniXHigh)
         case .gpt54Nano:
             .staticCase(.gpt54Nano)
+        case .gpt63Astra:
+            .staticCase(.gpt63Astra)
+        case .gpt63AstraLow:
+            .staticCase(.gpt63AstraLow)
+        case .gpt63AstraHigh:
+            .staticCase(.gpt63AstraHigh)
+        case .gpt63AstraXHigh:
+            .staticCase(.gpt63AstraXHigh)
+        case .gpt63AstraMax:
+            .staticCase(.gpt63AstraMax)
+        case .gpt62Sol:
+            .staticCase(.gpt62Sol)
+        case .gpt62SolLow:
+            .staticCase(.gpt62SolLow)
+        case .gpt62SolHigh:
+            .staticCase(.gpt62SolHigh)
+        case .gpt62SolXHigh:
+            .staticCase(.gpt62SolXHigh)
+        case .gpt62SolMax:
+            .staticCase(.gpt62SolMax)
+        case .gpt62Astra:
+            .staticCase(.gpt62Astra)
+        case .gpt62AstraLow:
+            .staticCase(.gpt62AstraLow)
+        case .gpt62AstraHigh:
+            .staticCase(.gpt62AstraHigh)
+        case .gpt62AstraXHigh:
+            .staticCase(.gpt62AstraXHigh)
+        case .gpt62AstraMax:
+            .staticCase(.gpt62AstraMax)
         case .gpt61Sol:
             .staticCase(.gpt61Sol)
         case .gpt61SolLow:
@@ -831,5 +895,35 @@ public enum AIModel: Equatable, Hashable {
 
     public static func == (lhs: AIModel, rhs: AIModel) -> Bool {
         lhs.identity == rhs.identity
+    }
+
+    private static let openAITierPrefix = "openai_tier__"
+    private static let openAIReasoningModeAliases: Set<String> = [
+        "gpt-6-astra-pro",
+        "gpt-6-astra-pro-low",
+        "gpt-6-astra-pro-high",
+        "gpt-6-astra-pro-xhigh",
+        "gpt-6-astra-pro-max"
+    ]
+
+    /// Preserves the user-selected reasoning-mode alias (such as `gpt-6-astra-pro*`) when the
+    /// resolved execution model is its underlying base model (`gpt-6-astra`).
+    public static func readableModelID(
+        selectedID: String, executionID: String?, preservesServiceTierVariants: Bool = false
+    ) -> String {
+        var normalized = selectedID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var unwrappedTier = false
+        while normalized.hasPrefix(openAITierPrefix) {
+            if preservesServiceTierVariants, unwrappedTier { return executionID ?? selectedID }
+            let rest = String(normalized.dropFirst(openAITierPrefix.count))
+            let parts = rest.components(separatedBy: "__")
+            guard parts.count >= 2 else { break }
+            unwrappedTier = true
+            normalized = parts.dropFirst().joined(separator: "__").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard openAIReasoningModeAliases.contains(normalized),
+              executionID == nil || executionID == "gpt-6-astra"
+        else { return executionID ?? selectedID }
+        return selectedID
     }
 }

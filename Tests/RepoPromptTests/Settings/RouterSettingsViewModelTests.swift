@@ -1,7 +1,9 @@
 import AppKit
 import Combine
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import SwiftUI
@@ -1420,7 +1422,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
         api.isOpenCodeConnected = directlyConnectedProviders.contains(.openCode)
         api.isCursorConnected = directlyConnectedProviders.contains(.cursor)
         api.isGrokBuildConnected = directlyConnectedProviders.contains(.grokBuild)
-        api.refreshDirectCLIProviderConnectionState()
+        api.refreshDirectConnectedCLIProviders()
         if let verifiedProviders {
             api.test_completeContextBuilderProviderValidation(verifiedProviders: verifiedProviders)
         }

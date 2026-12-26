@@ -1,9 +1,11 @@
 import Darwin
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptMCPServer
+import RepoPromptProcess
 
 extension MCPConfigLease: ClaudeNativeConfigLease {}
 
@@ -66,7 +68,7 @@ struct ClaudeNativeSessionAppHost: ClaudeNativeSessionHosting {
     }
 
     func supplementedPathHints(_ hints: [String]) -> [String] {
-        CLIPathHints.nativeDefaultsSupplemented(with: hints)
+        CLILaunchProfiles.nativeDefaultsSupplemented(with: hints)
     }
 
     func expectedAgentClientName(for variant: ClaudeCodeRuntimeVariant) -> String? {

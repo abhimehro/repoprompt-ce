@@ -42,6 +42,190 @@ enum TranscriptScrollDriverEvent: Equatable {
     case phaseChanged(AgentTranscriptUserScrollPhase, metrics: AgentTranscriptScrollMetrics)
 }
 
+struct TranscriptBottomRevealRevisionFence {
+    let revision: Int
+    let allowsRevisionMismatch: Bool
+
+    func permits(_ currentRevision: Int) -> Bool {
+        allowsRevisionMismatch || revision == currentRevision
+    }
+}
+
+/// One admitted request. The pane owns the tasks and applies the resulting scroll action.
+struct TranscriptBottomReveal<Scope: Equatable, EntryID: Equatable> {
+    static var revealDelay: Duration {
+        .milliseconds(24)
+    }
+
+    static var deadline: Duration {
+        .milliseconds(300)
+    }
+
+    enum Event {
+        case reveal(UUID)
+        case deadline(UUID)
+        case row(TranscriptBottomRevealFrame, viewport: CGSize)
+        case tail(TranscriptBottomRevealFrame)
+    }
+
+    /// A lazy stack can report a visible row during its estimated layout, then
+    /// move it offscreen before settling. For restores, hold that witness until
+    /// the existing reveal task fires. Never extend the request deadline.
+    struct RestoreLayout {
+        private var readyID: UUID?
+        private var earlyRow: TranscriptBottomRevealFrame?
+        private var earlyTail: TranscriptBottomRevealFrame?
+        private var placedWitnessID: UUID?
+
+        enum Landing: Equatable {
+            case place, wait, finish, finishInPlace
+        }
+
+        /// A visible row is an invitation to scroll, not evidence that the
+        /// bottom stayed put. Keep the original deadline (and cancellation)
+        /// through lazy height corrections. Place at most once per witness
+        /// before that deadline. Ordinary scrolling never enters this path.
+        mutating func landing(for event: Event, witnessID: UUID, measuredAtBottom: Bool) -> Landing {
+            if case .deadline = event {
+                return placedWitnessID == witnessID && measuredAtBottom ? .finishInPlace : .finish
+            }
+            guard placedWitnessID != witnessID else { return .wait }
+            placedWitnessID = witnessID
+            return .place
+        }
+
+        mutating func resolve(_ action: Action, for event: Event, revision: Int) -> Action {
+            switch (action, event) {
+            case let (.finish, .row(frame, _)):
+                if readyID == frame.requestID { return .finish }
+                earlyRow = frame
+                return .ignore
+            case let (.finish, .tail(frame)):
+                if readyID == frame.requestID { return .finish }
+                earlyTail = frame
+                return .ignore
+            case let (.ignore, .row(frame, _)):
+                if earlyRow?.requestID == frame.requestID, frame.presentationRevision == revision {
+                    earlyRow = nil
+                }
+                return .ignore
+            case let (.ignore, .tail(frame)):
+                if earlyTail?.requestID == frame.requestID, frame.presentationRevision == revision {
+                    earlyTail = nil
+                }
+                return .ignore
+            case let (.reveal, .reveal(id)):
+                readyID = id
+                let witnessed = [earlyRow, earlyTail].contains {
+                    $0?.requestID == id && $0?.presentationRevision == revision
+                }
+                return witnessed ? .finish : .reveal
+            default:
+                return action
+            }
+        }
+    }
+
+    enum Action: Equatable {
+        case ignore, cancel, reveal, finish
+    }
+
+    let id: UUID
+    private(set) var witnessID = UUID()
+    let scope: Scope
+    private(set) var entryID: EntryID
+    let revisionFence: TranscriptBottomRevealRevisionFence
+
+    init(id: UUID = UUID(), scope: Scope, entryID: EntryID, revisionFence: TranscriptBottomRevealRevisionFence) {
+        self.id = id
+        self.scope = scope
+        self.entryID = entryID
+        self.revisionFence = revisionFence
+    }
+
+    mutating func retarget(scope: Scope, entryID: EntryID?) -> Bool {
+        guard self.scope == scope, revisionFence.allowsRevisionMismatch, let entryID else { return false }
+        if self.entryID != entryID {
+            self.entryID = entryID
+            witnessID = UUID()
+        }
+        return true
+    }
+
+    func action(for event: Event, scope: Scope, entryID: EntryID?, revision: Int, canScroll: Bool) -> Action {
+        switch event {
+        case let .deadline(id):
+            guard self.id == id else { return .ignore }
+        // Layout may not run in a hidden or busy window. Preserve the original landing
+        // when the request still owns the pane, even without a last-row witness.
+        case let .reveal(id):
+            guard witnessID == id, self.entryID == entryID, self.scope == scope, canScroll else { return .ignore }
+        case let .row(frame, viewport):
+            guard frame.isVisible(in: viewport), accepts(frame, entryID: entryID, revision: revision) else { return .ignore }
+        case let .tail(frame):
+            guard frame.frame.minY <= 0, accepts(frame, entryID: entryID, revision: revision) else { return .ignore }
+        }
+        guard self.scope == scope, canScroll, revisionFence.permits(revision) else { return .cancel }
+        if case .reveal = event { return .reveal }
+        return .finish
+    }
+
+    private func accepts(_ frame: TranscriptBottomRevealFrame, entryID: EntryID?, revision: Int) -> Bool {
+        frame.requestID == witnessID && frame.presentationRevision == revision && self.entryID == entryID
+    }
+}
+
+struct TranscriptBottomRevealFrame: Equatable {
+    let requestID: UUID
+    let presentationRevision: Int
+    let frame: CGRect
+
+    func isVisible(in viewport: CGSize) -> Bool {
+        frame.height > 0 && !frame.intersection(CGRect(origin: .zero, size: viewport)).isEmpty
+    }
+}
+
+enum TranscriptBottomRevealFrameKey: PreferenceKey {
+    static let coordinateSpace = "agentTranscript.bottomRevealViewport"
+    static var defaultValue: TranscriptBottomRevealFrame? {
+        nil
+    }
+
+    static func reduce(value: inout TranscriptBottomRevealFrame?, nextValue: () -> TranscriptBottomRevealFrame?) {
+        value = nextValue() ?? value
+    }
+}
+
+struct TranscriptBottomRevealWitness: ViewModifier {
+    let requestID: UUID?
+    var presentationRevision = 0
+    var onWitness: ((TranscriptBottomRevealFrame) -> Void)?
+
+    func body(content: Content) -> some View {
+        content.background {
+            if let requestID {
+                GeometryReader { geometry in
+                    let frame = TranscriptBottomRevealFrame(
+                        requestID: requestID,
+                        presentationRevision: presentationRevision,
+                        frame: geometry.frame(in: .named(TranscriptBottomRevealFrameKey.coordinateSpace))
+                    )
+                    if let onWitness {
+                        Color.clear
+                            .onAppear { onWitness(frame) }
+                            .onChange(of: frame) { _, updated in onWitness(updated) }
+                    } else {
+                        Color.clear.preference(
+                            key: TranscriptBottomRevealFrameKey.self,
+                            value: frame
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - SwiftUI ScrollViewProxy Driver
 
 /// `TranscriptScrollDriver` backed by a SwiftUI `ScrollViewProxy`. Scroll targets are
@@ -55,6 +239,12 @@ struct SwiftUITranscriptScrollDriver: TranscriptScrollDriver {
     func scrollToBottom(animated: Bool) {
         perform(animated: animated) {
             proxy.scrollTo(Self.bottomTargetID, anchor: .bottom)
+        }
+    }
+
+    func revealBottomEntry(id: AnyHashable, animated: Bool = false) {
+        perform(animated: animated) {
+            proxy.scrollTo(id, anchor: .bottom)
         }
     }
 

@@ -5,7 +5,31 @@
 //  Created by Eric Provencher on 2025-03-24.
 //
 
+import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
+
+struct MainWindowRoot: View {
+    let content: WindowContentView
+    let versionManager: VersionManager
+    let sparkleManager: SparkleUpdaterManager
+    @ObservedObject var fontScale: FontScaleManager
+
+    var body: some View {
+        content
+            .environment(\.navigateToLoadedAgentSession) { sessionID in
+                await AppDeepLinkRouter.shared.routeLoadedAgentSession(sessionID: sessionID)
+            }
+            .environmentObject(versionManager)
+            .environmentObject(sparkleManager)
+            .environmentObject(WindowStatesManager.shared)
+            .environmentObject(fontScale)
+            .toolbarRole(.automatic)
+            .frame(minWidth: 948, idealWidth: 1080, minHeight: 600)
+            .environment(\.font, fontScale.preset.font)
+            .environment(\.repoPromptFontScalePreset, fontScale.preset)
+    }
+}
 
 /// This view holds exactly one @StateObject WindowState, meaning
 /// each new Window/Scene gets its own WindowState.
@@ -21,9 +45,22 @@ struct WindowContentView: View {
     @EnvironmentObject var sparkleManager: SparkleUpdaterManager
 
     /// The WindowState itself (your big manager of fileManager, promptManager, etc.)
-    @StateObject private var windowState = WindowState(
-        domainRuntime: AppDomainRuntimeComposition.shared.runtime
-    )
+    @StateObject private var windowState: WindowState
+
+    private let hostedByAppKit: Bool
+
+    init(restoredState: WindowState) {
+        hostedByAppKit = true
+        _windowState = StateObject(wrappedValue: restoredState)
+    }
+
+    init(openRequestID: UUID? = nil) {
+        hostedByAppKit = false
+        _windowState = StateObject(wrappedValue: WindowState(
+            domainRuntime: AppDomainRuntimeComposition.shared.runtime,
+            openRequestID: openRequestID
+        ))
+    }
 
     var body: some View {
         ContentView(windowState: windowState)
@@ -40,17 +77,17 @@ struct WindowContentView: View {
             // window chrome (visible in both window titles and native tab names).
             .navigationTitle(windowState.displayedWindowTitle)
             .removingSystemToolbarTitle()
-            .background(
-                WindowAccessor { newWindow in
-                    // IMPORTANT: do not mutate SwiftUI @State here.
-                    // Attach is internally guarded and safe even if called multiple times.
-                    windowState.attachWindow(newWindow)
+            .background {
+                if !hostedByAppKit {
+                    WindowAccessor { windowState.attachWindow($0) }
                 }
-            )
+            }
             // Once the view appears, register it with WindowStatesManager
             .onAppear {
                 StartupPhaseLog.mark(.windowAppeared, window: windowState.windowID)
-                windowStatesManager.registerWindowState(windowState)
+                if !hostedByAppKit {
+                    windowStatesManager.registerWindowState(windowState)
+                }
                 MCPExternalEventsMonitor.shared.scheduleCleanupOnce()
                 GlobalKeyboardShortcutsCoordinator.shared.closeMenuShortcut.reconcile()
 
@@ -62,41 +99,45 @@ struct WindowContentView: View {
                     }
                 }
 
+                // An AppKit host uses the global actions above but has no scene opener of its own.
+                guard !hostedByAppKit else { return }
                 AppWindowOpener.shared.mainWindowRegistered()
-                AppWindowOpener.shared.install {
-                    openWindow(id: "main")
-                }
-                AppWindowOpener.shared.commandCenter.install { openWindow(id: "command-center") }
+                AppWindowOpener.shared.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
             }
             // Cleanup if the window goes away
             .onDisappear {
-                SettingsWindowCoordinator.shared.closeIfTargeting(windowState)
-
-                // Stop focus/title side-effects early to avoid SwiftUI observation crashes during teardown.
-                windowState.beginClose()
-
-                // Save the current workspace state before closing, but avoid extra teardown work
-                // or publish-heavy persistence once app termination has begun.
-                if !windowStatesManager.isTerminating {
-                    windowState.workspaceManager.pollAndSaveState()
-                }
-
-                guard !windowStatesManager.isTerminating else {
-                    windowState.aiQueriesService.cancelQuery()
-                    windowState.mcpServer.stopServiceObservation()
-                    return
-                }
-
-                windowStatesManager.unregisterWindowState(windowState)
-                Task { await windowState.tearDown() }
+                guard !hostedByAppKit else { return }
+                Self.close(windowState)
             }
-            // Example sheets or popups
             .sheet(isPresented: $versionManager.shouldShowWelcomeView) {
                 WelcomeView(isPresented: $versionManager.shouldShowWelcomeView, versionManager: versionManager)
             }
             .sheet(isPresented: $versionManager.shouldShowVersionPopup) {
                 VersionPopupView(isPresented: $versionManager.shouldShowVersionPopup)
             }
+    }
+
+    static func close(_ windowState: WindowState) {
+        let windowStatesManager = WindowStatesManager.shared
+        SettingsWindowCoordinator.shared.closeIfTargeting(windowState)
+
+        // Stop focus/title side-effects early to avoid SwiftUI observation crashes during teardown.
+        windowState.beginClose()
+
+        // Save the current workspace state before closing, but avoid extra teardown work
+        // or publish-heavy persistence once app termination has begun.
+        if !windowStatesManager.isTerminating {
+            windowState.workspaceManager.pollAndSaveState()
+        }
+
+        guard !windowStatesManager.isTerminating else {
+            windowState.aiQueriesService.cancelQuery()
+            windowState.mcpServer.stopServiceObservation()
+            return
+        }
+
+        windowStatesManager.unregisterWindowState(windowState)
+        Task { await windowState.tearDown() }
     }
 }
 

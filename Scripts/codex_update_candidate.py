@@ -552,7 +552,7 @@ def render_report(
             "",
             "- Package path/kind/executable layout matches the known-good manifest for both targets; drift would have failed the run.",
             "- Mach-O inventory and thin per-target architecture policy match the known-good manifest; drift would have failed the run.",
-            "- Both primary executables match the pinned OpenAI signing identities, hardened-runtime policy, and trusted-timestamp requirement.",
+            "- The primary executables match the pinned OpenAI signing identities, hardened-runtime policy, and trusted-timestamp requirement.",
         ]
     )
     for target in artifact.BUNDLE_TARGETS:
@@ -572,7 +572,7 @@ def render_report(
             "",
             "Version-coupled surfaces requiring one reviewed rotation change include:",
             "- `Vendor/Codex/manifest.json` and `Scripts/codex_runtime_artifact.py`.",
-            "- `Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/Shared/CodexRuntimeAuthority.swift` and its focused tests.",
+            "- `Sources/RepoPromptCodexProvider/CodexRuntimeAuthority.swift` and its focused tests.",
             "- `Scripts/Fixtures/codex-app-server-contract.json` and `.github/workflows/ci.yml`.",
             "- `docs/releasing.md`, `Scripts/codex_vendor_guardrails.sh`, and Codex legal inventory files.",
             "",

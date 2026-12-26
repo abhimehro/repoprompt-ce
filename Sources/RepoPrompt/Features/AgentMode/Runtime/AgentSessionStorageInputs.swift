@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Borrowed storage inputs; composition may use canonical async point reads for persistence.
 /// Synchronous reads remain the legacy/attachment adapter, not a cached replacement catalog.
@@ -58,7 +59,8 @@ struct AgentSessionStorageInputs {
             if let binding = session.persistentSessionBindingIdentity, binding.workspaceID != workspaceID { return nil }
             return .init(
                 workspaceDirectory: directory,
-                retainedRoot: Self.retainedAttachmentsRoot(workspace: workspace, isSuppressed: isSuppressed())
+                retainedRoot: Self.retainedAttachmentsRoot(workspace: workspace, isSuppressed: isSuppressed()),
+                sessionLocation: workspace.map { WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL()) }
             )
         }
     }
@@ -77,7 +79,8 @@ struct AgentSessionStorageInputs {
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let location = AgentSessionAttachmentLocation(
             workspaceDirectory: workspaceDirectory,
-            retainedRoot: retainedAttachmentsRoot(workspace: workspace, isSuppressed: isSuppressed)
+            retainedRoot: retainedAttachmentsRoot(workspace: workspace, isSuppressed: isSuppressed),
+            sessionLocation: WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
         )
         return .init(location: { session in
             guard resourcesAreCurrent(),
@@ -93,12 +96,13 @@ struct AgentSessionStorageInputs {
                 && session.persistentSessionBindingIdentity?.workspaceID == storage.workspaceID
                 && AgentSessionAttachmentLocation(
                     workspaceDirectory: workspaceDirectory,
-                    retainedRoot: retainedAttachmentsRoot(workspace: current, isSuppressed: isSuppressed)
+                    retainedRoot: retainedAttachmentsRoot(workspace: current, isSuppressed: isSuppressed),
+                    sessionLocation: WorkspaceSessionLocation(current, root: AgentSessionDataService.defaultWorkspaceRootURL())
                 ) == location
         }, requiresCurrentLocationBeforeIO: true)
     }
 
-    static func retainedAttachmentsRoot(workspace: WorkspaceModel?, isSuppressed: Bool) -> URL? {
+    static func retainedAttachmentsRoot(workspace: (any AgentSessionWorkspaceTarget)?, isSuppressed: Bool) -> URL? {
         guard !isSuppressed, let workspace else { return nil }
         let folder = WorkspaceSessionSidecarMigration
             .workspaceDirectory(for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())

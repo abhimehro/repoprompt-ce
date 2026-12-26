@@ -2,45 +2,15 @@ import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 
-/// Discovery client that reuses one verified Grok session per standardized workspace so
-/// 5-minute polling does not accumulate persistent sessions under `~/.grok/sessions`.
-/// `session/load` returns fresh `models` metadata on grok 1.0.3, so load-based discovery
-/// observes remote catalog changes.
+/// Reuse one ACP session per workspace when refreshing the signed-in model catalog.
 actor AntigravityACPControllerModelDiscoveryClient: AntigravityACPModelDiscoveryClient {
-    typealias ProviderFactory = @Sendable (_ agent: AgentProviderKind, _ modelString: String?) async throws -> (any ACPAgentProvider)?
-    typealias ControllerFactory = @Sendable (_ provider: any ACPAgentProvider, _ runRequest: ACPRunRequest) throws -> ACPAgentSessionController
-
-    private let providerFactory: ProviderFactory
-    private let controllerFactory: ControllerFactory
-    private var retainedSessionIDByWorkspaceKey: [String: String] = [:]
-
-    init(
-        providerFactory: @escaping ProviderFactory = { agent, modelString in
-            if agent == .antigravity {
-                return AntigravityACPAgentProvider()
-            }
-            return try await ACPAgentProviderFactory.makeProvider(for: agent, modelString: modelString)
-        },
-        controllerFactory: @escaping ControllerFactory = { provider, runRequest in
-            try ACPAgentSessionController(provider: provider, runRequest: runRequest)
-        }
-    ) {
-        self.providerFactory = providerFactory
-        self.controllerFactory = controllerFactory
-    }
+    private var sessions = Sessions()
 
     func discoverModels(workspacePath: String?) async throws -> ACPDiscoveredSessionModels? {
-        let workspaceKey = Self.discoveryWorkspaceKey(for: workspacePath)
-        let retainedSessionID = retainedSessionIDByWorkspaceKey[workspaceKey]
-        let request = ACPRunRequest(
-            agentKind: .antigravity,
-            modelString: nil,
-            workspacePath: workspacePath ?? Self.stableDiscoveryWorkspacePath(),
-            resumeSessionID: retainedSessionID,
-            attachments: [],
-            taskLabelKind: nil
-        )
-        guard let provider = try await providerFactory(.antigravity, nil) else { return nil }
+        let poll = try sessions.begin(workspacePath: workspacePath)
+        defer { poll.workspace.cleanUp() }
+        let request = poll.request
+        let provider = AntigravityACPAgentProvider(operation: .modelDiscovery)
         let support = try await provider.support(for: request)
         guard support == .supported else {
             throw AIProviderError.invalidConfiguration(
@@ -48,46 +18,60 @@ actor AntigravityACPControllerModelDiscoveryClient: AntigravityACPModelDiscovery
             )
         }
 
-        let controller = try controllerFactory(provider, request)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request)
         do {
             _ = try await controller.bootstrap()
-            await retainVerifiedIdentity(controller.currentProviderSessionIdentity(), workspaceKey: workspaceKey)
-            let snapshot = AgentModelCatalogRuntime.shared.acpRegistry.currentSnapshot(for: .antigravity)
+            guard let snapshot = await controller.currentDiscoveredSessionModels(), !snapshot.options.isEmpty else {
+                // Some versions omit models on load. Refresh in a new session next time.
+                throw AntigravityACPModelPollingService.DiscoveryError.noModels
+            }
+            let identity = await controller.currentProviderSessionIdentity()
             await controller.shutdown()
+            try await controller.checkAntigravityHeadlessToolUsage()
+            sessions.retain(identity, for: poll)
             return snapshot
         } catch {
             await controller.shutdown()
+            if ACPAgentSessionController.isAuthenticationRequired(error) {
+                throw AntigravityACPModelPollingService.DiscoveryError.signInRequired
+            }
             throw error
         }
     }
 
-    private func retainVerifiedIdentity(_ identity: ACPProviderSessionIdentity, workspaceKey: String) {
-        // Only verified load IDs may be retained; a candidate ID would defeat the
-        // controller's load→new recovery contract.
-        guard identity.loadSessionIDConfidence == .verified,
-              let loadID = identity.loadSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !loadID.isEmpty
-        else {
-            return
+    /// The project is a cache key only. Recreate an empty directory at the same private
+    /// path when loading a verified session. Overlapping polls never share a directory.
+    struct Sessions {
+        struct Poll {
+            let key: String?
+            let workspace: AntigravityTemporaryWorkspace
+            let request: ACPRunRequest
         }
-        // On a load→new recovery the verified identity is the fresh session, so this
-        // assignment also replaces an invalidated retained ID.
-        retainedSessionIDByWorkspaceKey[workspaceKey] = loadID
-    }
 
-    private static func discoveryWorkspaceKey(for workspacePath: String?) -> String {
-        guard let trimmed = workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return stableDiscoveryWorkspacePath()
+        private var retained: [String?: (directoryID: UUID, loadID: String)] = [:]
+
+        mutating func begin(workspacePath: String?) throws -> Poll {
+            let trimmed = workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let key = trimmed.isEmpty ? nil : URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.path
+            let previous = retained.removeValue(forKey: key)
+            let workspace = AntigravityTemporaryWorkspace(id: previous?.directoryID ?? UUID())
+            try workspace.prepare()
+            let request = ACPRunRequest(
+                agentKind: .antigravity,
+                modelString: nil,
+                workspacePath: workspace.url.path,
+                resumeSessionID: previous?.loadID,
+                attachments: [],
+                taskLabelKind: nil
+            )
+            return Poll(key: key, workspace: workspace, request: request)
         }
-        return URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.path
-    }
 
-    /// One stable provider-specific directory key for nil-workspace discovery so repeated
-    /// polls reuse the same retained session instead of leaking `~/.grok/sessions` entries.
-    private static func stableDiscoveryWorkspacePath() -> String {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RepoPromptAntigravityACPDiscovery", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
-        return url.standardizedFileURL.path
+        mutating func retain(_ identity: ACPProviderSessionIdentity, for poll: Poll) {
+            guard identity.loadSessionIDConfidence == .verified,
+                  let loadID = identity.loadSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !loadID.isEmpty else { return }
+            retained[poll.key] = (poll.workspace.id, loadID)
+        }
     }
 }

@@ -1,70 +1,9 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-
-/// Qualifies transcript presentation facts by owner, tab, session object, binding
-/// incarnation and transition. Presentation-only; never an authorization token.
-struct AgentSessionPresentationScope: Equatable {
-    let owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier?
-    let binding: AgentPersistentSessionBindingIdentity?
-    let bindingTransitionGeneration: UInt64
-}
-
-struct AgentPersistedLoadAttempt: Equatable {
-    let scope: AgentSessionPresentationScope
-    let attemptID: UUID
-    let sourceItemsRevision: Int
-    /// The loader's existing commit fence for this bound attempt (never a new authority).
-    let commitToken: AgentModeViewModel.PersistedHydrationCommitToken?
-    /// The settled attempt an explicit Retry admitted this replacement for.
-    let retriedAttemptID: UUID?
-
-    init(
-        scope: AgentSessionPresentationScope,
-        attemptID: UUID,
-        sourceItemsRevision: Int,
-        commitToken: AgentModeViewModel.PersistedHydrationCommitToken? = nil,
-        retriedAttemptID: UUID? = nil
-    ) {
-        self.scope = scope
-        self.attemptID = attemptID
-        self.sourceItemsRevision = sourceItemsRevision
-        self.commitToken = commitToken
-        self.retriedAttemptID = retriedAttemptID
-    }
-}
-
-enum AgentPersistedLoadExit: Equatable {
-    case payloadApplied
-    case missingPayload
-    case loadFailed
-    case cancelled
-    case sourceRevisionSuperseded
-    case persistenceSuppressed
-}
-
-struct AgentSessionPresentationRecord: Equatable {
-    enum Origin: Equatable {
-        case fresh
-        case saved
-    }
-
-    enum Phase: Equatable {
-        /// Saved load is scheduled/deferred for this scope but has not installed an attempt.
-        case notStarted
-        case loading(AgentPersistedLoadAttempt)
-        case settled(AgentPersistedLoadAttempt, AgentPersistedLoadExit)
-        /// Local state owns the scope (fresh creation, already-loaded or competing local transaction).
-        case settledLocal
-    }
-
-    let scope: AgentSessionPresentationScope
-    let origin: Origin
-    let phase: Phase
-}
+import RepoPromptWorkspaceCore
 
 enum AgentSidebarThreadKey: Hashable, Equatable {
     case session(UUID)
@@ -110,6 +49,9 @@ struct AgentSidebarRenderedActiveRow: Identifiable {
 }
 
 extension AgentModeViewModel {
+    /// Source-compatibility alias for the per-tab runtime session.
+    typealias TabSession = AgentTabSession
+
     enum UserTurnSubmissionResult: Equatable {
         case submitted
         case blocked(message: String)
@@ -136,11 +78,6 @@ extension AgentModeViewModel {
     }
 
     typealias PersistentBindingTransitionToken = AgentPersistentBindingTransitionToken
-
-    struct PersistedHydrationCommitToken: Equatable {
-        let transition: PersistentBindingTransitionToken
-        let requestedSessionID: UUID
-    }
 
     struct RemovalPreflightSessionClaim: Equatable {
         let tabID: UUID
@@ -202,6 +139,7 @@ extension AgentModeViewModel {
         let rowContentRevision: Int
         let tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
         let restorePresentation: SidebarRestorePresentationKey
+        var unsentForegroundDraftTabIDs: Set<UUID> = []
     }
 
     struct SidebarListProjectionCacheKey: Equatable {
@@ -218,6 +156,8 @@ extension AgentModeViewModel {
         var liveOverseerRelations: Set<AgentSidebarOverseerRelation> = []
         /// Live running/waiting tabs; non-empty only while the Active tab is selected.
         var liveActiveTabIDs: Set<UUID> = []
+        /// Live unsent foreground draft tabs (opened via New Session before first send).
+        var unsentForegroundDraftTabIDs: Set<UUID> = []
     }
 
     struct SidebarListProjection {
@@ -295,6 +235,7 @@ extension AgentModeViewModel {
         let pinnedOrder: Int?
         let sidebarGroup: String?
         let sidebarGroupOrder: Int?
+        let color: String?
         let lastModified: Date
     }
 
@@ -325,6 +266,7 @@ extension AgentModeViewModel {
         /// live change must refresh rows even when no index entry exists to carry it.
         var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary] = []
         var worktreeMergeAttention: AgentWorktreeMergeAttention?
+        var isUnsentForegroundDraft: Bool = false
     }
 
     /// Fingerprint of every VM-level input that affects the rendered session sidebar.
@@ -379,8 +321,8 @@ extension AgentModeViewModel {
     /// provider binding layer's top-level permission profile model.
     typealias AgentPermissionProfile = AgentProviderPermissionProfile
 
-    typealias AgentRunEpochTransitionIntent = RepoPromptApp.AgentRunEpochTransitionIntent
-    typealias AgentMCPControlContext = RepoPromptApp.AgentMCPControlContext
+    typealias AgentRunEpochTransitionIntent = RepoPromptAgentRuntime.AgentRunEpochTransitionIntent
+    typealias AgentMCPControlContext = RepoPromptAgentRuntime.AgentMCPControlContext
 
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     enum MCPActiveInstructionDeliverySignalTiming: Equatable {
@@ -390,10 +332,7 @@ extension AgentModeViewModel {
         case afterProviderSend
     }
 
-    enum ActiveProviderSteeringRoute: Equatable {
-        case acpPrompt
-        case claudeNativeInterrupt
-    }
+    typealias ActiveProviderSteeringRoute = AgentSessionInputRouting.ActiveSteeringRoute
 
     typealias MCPInstructionDispatch = AgentMCPInstructionDispatch
     typealias MCPActiveInstructionDispatchPlan = AgentMCPActiveInstructionDispatchPlan
@@ -402,7 +341,7 @@ extension AgentModeViewModel {
 
     enum MCPSessionCreationKind {
         case mcpControlled
-        case oversightLane(creatorSessionID: UUID)
+        case oversightLane(creatorSessionID: UUID, workflow: AgentWorkflowDefinition? = nil)
         case human
 
         /// User-visible top-level creation retains a published identity on partial failure.
@@ -494,16 +433,7 @@ extension AgentModeViewModel {
     /// provider-neutral domain command vocabulary directly.
     typealias AttachmentTurnDisposition = DomainAgentRunAttachmentTurnDisposition
 
-    enum AttachmentTurnState: Equatable {
-        case idle
-        case reserved(reservationID: UUID, attachments: [AgentFileAttachment])
-        case consumed(reservationID: UUID, attachments: [AgentFileAttachment])
-    }
-
-    struct CodexComputerUseActivation: Equatable {
-        let id: UUID
-        let createdAt: Date
-    }
+    typealias AttachmentTurnState = AgentAttachmentTurnState
 
     struct NativeSlashPreparedUserTurn: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
@@ -517,107 +447,19 @@ extension AgentModeViewModel {
 
     typealias PendingHandoffState = AgentPendingHandoffState
 
-    struct CodexWatchdogState: Equatable {
-        var lastProgressAt: Date?
-        var progressGeneration: UInt64 = 0
-        var suppressUntil: Date?
-        /// Bounded, in-memory identity for the last ambiguous upstream probe.
-        /// Never logged or persisted; real provider/tool progress clears it.
-        var lastAmbiguousProbeKind: String?
-        var lastAmbiguousProbeFingerprint: String?
-        var ambiguousActiveProbeCount: Int = 0
-    }
+    typealias CodexWatchdogState = AgentCodexWatchdogState
 
-    enum CodexNativeStartupDisposition: Equatable {
-        case fresh
-        case resumed
-        case resumeFellBackToFresh
-        case resumeTimedOut
-    }
+    typealias CodexNativeStartupDisposition = AgentCodexNativeStartupDisposition
 
-    /// Exact provider reference known to exceed the resume frame budget in this session.
-    struct CodexOversizedResumeTarget: Equatable {
-        var conversationID: String?
-        var rolloutPath: String?
-    }
+    typealias CodexOversizedResumeTarget = AgentCodexOversizedResumeTarget
 
-    struct CodexResumeTimeoutState: Equatable {
-        var conversationID: String?
-        var rolloutPath: String?
-        var consecutiveTimeouts: Int = 0
-    }
+    typealias CodexResumeTimeoutState = AgentCodexResumeTimeoutState
 
-    struct CodexNativeToolLivenessState: Equatable {
-        struct Key: Hashable {
-            let invocationID: UUID?
-            let fallbackSignature: String
-        }
+    typealias CodexNativeToolLivenessState = AgentCodexNativeToolLivenessState
 
-        struct Execution: Equatable {
-            let toolName: String
-            let turnID: String?
-            let startedAt: Date
-            var lastSignalAt: Date
-            var processID: String?
-            var sawRunningUpdate: Bool = false
-        }
+    typealias BashLiveExecutionState = AgentBashLiveExecutionState
 
-        var inFlight: [Key: Execution] = [:]
-    }
-
-    struct BashLiveExecutionState: Equatable {
-        private static let runningStatusWords: Set<String> = ["running", "in_progress", "inprogress", "in-progress", "pending"]
-
-        let executionKey: String
-        let transcriptItemID: UUID
-        let toolName: String
-        let invocationID: UUID?
-        let fallbackSignature: String
-        var processID: String?
-        var command: String?
-        var statusWord: String?
-        var exitCode: Int?
-        var output: String?
-        var isSummaryOnly: Bool
-        var lastSignalAt: Date
-
-        var isRunning: Bool {
-            guard let statusWord = statusWord?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  !statusWord.isEmpty
-            else {
-                return exitCode == nil
-            }
-            return Self.runningStatusWords.contains(statusWord)
-        }
-
-        var parsedResult: BashToolResultParser.ParsedResult {
-            .init(
-                isRunning: isRunning,
-                command: command,
-                statusWord: statusWord,
-                exitCode: exitCode,
-                output: output,
-                processID: processID,
-                isSummaryOnly: isSummaryOnly
-            )
-        }
-
-        var renderedResultJSON: String {
-            BashToolResultParser.resultJSON(
-                statusWord: statusWord ?? (isRunning ? "running" : "completed"),
-                command: command,
-                processID: processID,
-                output: output,
-                exitCode: exitCode,
-                summaryOnly: isSummaryOnly
-            )
-        }
-    }
-
-    enum AgentTranscriptAutoFollowArmingState: String, Codable, Equatable {
-        case armed
-        case disarmedAfterManualDetach
-    }
+    typealias AgentTranscriptAutoFollowArmingState = RepoPromptAgentRuntime.AgentTranscriptAutoFollowArmingState
 
     typealias DerivedTranscriptSyncState = AgentDerivedTranscriptSyncState
 
@@ -646,6 +488,8 @@ extension AgentModeViewModel {
         let lastUserMessageAt: Date?
         let activityDate: Date
         let isPinned: Bool
+        /// User-chosen sidebar colour (`ComposeTabState.color`); nil means None.
+        let color: WorkspaceColor?
         let sessionID: UUID?
         let canStash: Bool
         let parentSessionID: UUID?
@@ -687,6 +531,7 @@ extension AgentModeViewModel {
             lastUserMessageAt: Date?,
             activityDate: Date,
             isPinned: Bool,
+            color: WorkspaceColor? = nil,
             sessionID: UUID?,
             canStash: Bool = false,
             parentSessionID: UUID?,
@@ -710,6 +555,7 @@ extension AgentModeViewModel {
             self.lastUserMessageAt = lastUserMessageAt
             self.activityDate = activityDate
             self.isPinned = isPinned
+            self.color = color
             self.sessionID = sessionID
             self.canStash = canStash
             self.parentSessionID = parentSessionID
@@ -745,6 +591,7 @@ extension AgentModeViewModel {
                 lastUserMessageAt: lastUserMessageAt,
                 activityDate: activityDate,
                 isPinned: isPinned,
+                color: color,
                 sessionID: sessionID,
                 canStash: canStash,
                 parentSessionID: parentSessionID,
@@ -785,56 +632,11 @@ extension AgentModeViewModel {
         var stashedTabIDs: Set<UUID> = []
     }
 
-    struct AgentExecutionWorktreeSelection: Equatable, Identifiable {
-        let repositoryID: String
-        let repoKey: String
-        let worktreeID: String
-        let path: String
-        let name: String?
-        let branch: String?
-        let head: String?
-        let isDetached: Bool
-        let label: String
-        let colorHex: String?
-        let isLocked: Bool
-        let lockReason: String?
-        let isPrunable: Bool
-        let prunableReason: String?
+    typealias AgentExecutionWorktreeSelection = RepoPromptAgentRuntime.AgentExecutionWorktreeSelection
 
-        var id: String {
-            presentationID
-        }
+    typealias InitialStartLocation = AgentInitialStartLocation
 
-        /// Stable SwiftUI identity for picker presentation. Selection semantics
-        /// remain repositoryID + worktreeID; this ID also includes the normalized
-        /// path so malformed duplicate Git records cannot collide in ForEach.
-        var presentationID: String {
-            let checkoutPath = CheckoutPathIdentity.canonicalPathOrOriginal(path)
-            return "\(repositoryID)::\(worktreeID)::\(checkoutPath)"
-        }
-    }
-
-    enum InitialStartLocation: Equatable {
-        case local
-        case newWorktree
-        case existingWorktree(AgentExecutionWorktreeSelection)
-
-        var label: String {
-            switch self {
-            case .local:
-                "Work locally"
-            case .newWorktree:
-                "New worktree"
-            case let .existingWorktree(selection):
-                selection.label
-            }
-        }
-    }
-
-    enum ExecutionLocationChangeConfirmation: Equatable {
-        case startedThreadRestart
-        case activeRunStop
-    }
+    typealias ExecutionLocationChangeConfirmation = AgentSessionWorktreeRuntime.Confirmation
 
     enum ExecutionLocationChangeResult: Equatable {
         case applied
@@ -852,11 +654,7 @@ extension AgentModeViewModel {
         let provider: AgentProviderKind
     }
 
-    enum WorktreeBindingTransitionIntent {
-        case initialSend
-        case userExecutionLocationChange(confirmation: ExecutionLocationChangeConfirmation?)
-        case externalManagement
-    }
+    typealias WorktreeBindingTransitionIntent = AgentSessionWorktreeRuntime.Intent
 
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     struct PendingUserTurnState: Equatable {

@@ -6,19 +6,6 @@ import SwiftUI
 import XCTest
 
 final class ModelRouterSettingsNavigationTests: XCTestCase {
-    func testAgentDecisionsBelongsToAgentModeWithoutSeparateRouterSection() {
-        XCTAssertEqual(SettingsView.sidebarSectionOrder.first, .agentMode)
-        XCTAssertFalse(SettingsView.sidebarSectionOrder.map(\.title).contains("Router"))
-        XCTAssertEqual(SettingsTab.modelRouter.section, .agentMode)
-        XCTAssertEqual(SettingsTab.modelRouter.title, "Agent Decisions")
-        XCTAssertTrue(SettingsTab.modelRouter.searchTags.contains("agent decisions"))
-    }
-
-    func testRouterDeepLinkNotificationHasDedicatedIdentity() {
-        XCTAssertEqual(Notification.Name.showModelRouterSettingsTab.rawValue, "showModelRouterSettingsTab")
-        XCTAssertNotEqual(Notification.Name.showModelRouterSettingsTab, .showAgentModeSettingsTab)
-    }
-
     @MainActor
     func testAgentDecisionsSectionRequestsUseFreshTokensAndConsumeOnlyMatchingToken() throws {
         let coordinator = SettingsWindowCoordinator.shared
@@ -36,6 +23,17 @@ final class ModelRouterSettingsNavigationTests: XCTestCase {
         XCTAssertEqual(coordinator.consumeAgentDecisionsSectionRequest(token: latest.token), .autoEffort)
         XCTAssertNil(coordinator.pendingAgentDecisionsSectionRequest)
         XCTAssertNil(coordinator.consumeAgentDecisionsSectionRequest(token: latest.token))
+    }
+}
+
+@MainActor
+final class ExperimentalSettingsNavigationTests: XCTestCase {
+    func testExperimentalIsInGeneralAndSearchableByButtonName() {
+        XCTAssertEqual(SettingsTab.experimental.title, "Experimental")
+        XCTAssertEqual(SettingsTab.experimental.section, .general)
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("re-prompt"))
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("computer use"))
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("code maps"))
     }
 }
 

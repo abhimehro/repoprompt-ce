@@ -1,5 +1,6 @@
 import Cocoa
 import Combine
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
@@ -266,6 +267,32 @@ final class DockMenuTests: XCTestCase {
         XCTAssertEqual(events, ["center", "activate"])
     }
 
+    func testDockCommandCenterRequestCanBeServedBeforeAnyWorkspaceSceneAppears() throws {
+        let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener(isEnabled: { true }))
+        var opens = 0
+        var workspaces = 0
+        func installActions() {
+            opener.installSceneActions(openMainWindow: { _ in workspaces += 1 }, openCommandCenter: { opens += 1 })
+        }
+        let controller = DockMenuController(
+            activateApplication: {},
+            requestNewWindow: { XCTFail("Command Center should not open a workspace") },
+            requestCommandCenter: { opener.commandCenter.show() },
+            commandCenterEnabled: { true }
+        )
+        let item = try XCTUnwrap(controller.makeMenu().items.last)
+        let action = try XCTUnwrap(item.action)
+        XCTAssertTrue(NSApplication.shared.sendAction(action, to: item.target, from: nil))
+        XCTAssertEqual(opens, 0)
+        installActions()
+        XCTAssertEqual(opens, 1)
+        installActions()
+        XCTAssertEqual(opens, 1)
+        XCTAssertTrue(NSApplication.shared.sendAction(action, to: item.target, from: nil))
+        XCTAssertEqual(opens, 2)
+        XCTAssertEqual(workspaces, 0)
+    }
+
     func testDockRequestsQueueUntilOpenerIsInstalled() throws {
         var activationCount = 0
         var openCount = 0
@@ -281,7 +308,7 @@ final class DockMenuTests: XCTestCase {
         XCTAssertEqual(activationCount, 2)
         XCTAssertEqual(openCount, 0)
 
-        AppWindowOpener.shared.install {
+        AppWindowOpener.shared.install { _ in
             openCount += 1
         }
         XCTAssertEqual(activationCount, 2)
@@ -327,6 +354,85 @@ final class DockMenuTests: XCTestCase {
         enabled = true
         queued.install { opens += 1 }
         XCTAssertEqual(opens, 1, "Re-enabling never replays a withdrawn window request")
+    }
+
+    func testLateCancelledSceneDoesNotConsumeAnotherOpenIntent() throws {
+        let opener = AppWindowOpener.shared
+        var values: [UUID] = []
+        opener.install { values.append($0) }
+
+        let abandoned = MainWindowOpenIntent.mcp(requestID: UUID())
+        XCTAssertFalse(opener.canRestoreWindows)
+        XCTAssertThrowsError(try opener.openMainWindow(intent: .restore(slotID: UUID())))
+        XCTAssertTrue(values.isEmpty, "Restore must never fall back to the foreground scene opener")
+
+        let live = MainWindowOpenIntent.mcp(requestID: UUID())
+        try opener.openMainWindow(intent: abandoned)
+        try opener.openMainWindow(intent: live)
+        opener.discardPendingIntent(abandoned)
+
+        let lateValue = try XCTUnwrap(values.first)
+        let liveValue = try XCTUnwrap(values.last)
+        XCTAssertNotEqual(lateValue, liveValue)
+        XCTAssertNil(opener.claimPendingIntent(for: nil))
+        XCTAssertEqual(opener.claimPendingIntent(for: lateValue), .empty)
+        XCTAssertEqual(opener.claimPendingIntent(for: liveValue), live)
+        XCTAssertEqual(opener.claimPendingIntent(for: liveValue), .empty)
+    }
+
+    func testOutOfOrderScenesClaimOnlyTheirOwnOpenIntent() async throws {
+        let opener = AppWindowOpener.shared
+        var values: [UUID] = []
+        opener.install { values.append($0) }
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WindowRequestRouting-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: directory.appendingPathComponent("windowSessions.json"),
+            startupRestorePolicy: .workspaceChooser,
+            openMainWindowTimeout: .seconds(10)
+        )
+        manager.loadWindowRestoreSessionIfNeeded()
+
+        let first = Task { @MainActor in
+            try await manager.openNewMainWindow()
+        }
+        defer { first.cancel() }
+        try await AsyncTestWait.waitUntil("first programmatic open") { values.count == 1 }
+        opener.requestEmptyMainWindow()
+
+        let second = Task { @MainActor in
+            try await manager.openNewMainWindow()
+        }
+        defer { second.cancel() }
+        try await AsyncTestWait.waitUntil("both programmatic opens and the ordinary open") { values.count == 3 }
+
+        func registerWindow(_ requestID: UUID?) -> WindowState {
+            let window = WindowState(openRequestID: requestID, windowStatesManager: manager)
+            manager.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                manager.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            return window
+        }
+
+        let untagged = registerWindow(nil)
+        let empty = registerWindow(values[1])
+        XCTAssertNil(untagged.openIntent)
+        XCTAssertEqual(empty.openIntent, .empty)
+
+        let secondWindow = registerWindow(values[2])
+        let firstWindow = registerWindow(values[0])
+        let resolvedFirst = try await first.value
+        let resolvedSecond = try await second.value
+        XCTAssertTrue(resolvedFirst === firstWindow)
+        XCTAssertTrue(resolvedSecond === secondWindow)
+        XCTAssertNotEqual(firstWindow.openIntent, secondWindow.openIntent)
+        if case .mcp = firstWindow.openIntent {} else { XCTFail("Expected .mcp intent for firstWindow") }
+        if case .mcp = secondWindow.openIntent {} else { XCTFail("Expected .mcp intent for secondWindow") }
     }
 
     func testThrowingOpenMainWindowStillReportsUnavailableOpener() {
@@ -1221,10 +1327,10 @@ final class CommandCenterLibraryAndFolderTests: XCTestCase {
         let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 9001)
         do {
             let file: (WorkspaceModel) -> URL = { root.appendingPathComponent("State/Workspaces/\($0.id)/workspace.json") }
-            let first = try await PersistentFolderWorkspaceResolver.resolve(folderURL: folder, client: client, fileURL: file)
+            let first = try await client.openMatchingOrCreateFolderWorkspace(folderURL: folder, fileURL: file)
             XCTAssertEqual(first.provenance, .created)
             XCTAssertEqual(first.workspace.isSavedWorkspace, true)
-            let second = try await PersistentFolderWorkspaceResolver.resolve(folderURL: folder, client: client, fileURL: file)
+            let second = try await client.openMatchingOrCreateFolderWorkspace(folderURL: folder, fileURL: file)
             XCTAssertEqual(second.provenance, .reused)
             XCTAssertEqual(first.workspace.id, second.workspace.id)
             XCTAssertEqual(first.workspace.lastUsed, second.workspace.lastUsed, "Resolve alone must not advance activation recency")
@@ -1282,7 +1388,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         let file = try write(saved, in: root)
         let original = try Data(contentsOf: file)
         let originalFiles = try FileManager.default.subpathsOfDirectory(atPath: root.path)
-        let originalWindows = Set(WindowStatesManager.shared.sessionRuntimeWindows.map(\.windowID))
+        let originalWindows = Set(WindowStatesManager.shared.allWindows.map(\.windowID))
         let service = AgentSessionDataService()
         let loaded = try await service.readSavedConversation(id: saved.id, workspaceID: workspaceID, directory: root)
         let value = try XCTUnwrap(loaded)
@@ -1298,7 +1404,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         XCTAssertEqual(model.snapshot?.rows.map(\.text), ["Saved question", "Saved answer"])
         XCTAssertEqual(model.snapshot?.runState, "saved")
         XCTAssertNil(model.snapshot?.windowID, "History must not manufacture a workspace-action route")
-        XCTAssertEqual(Set(WindowStatesManager.shared.sessionRuntimeWindows.map(\.windowID)), originalWindows)
+        XCTAssertEqual(Set(WindowStatesManager.shared.allWindows.map(\.windowID)), originalWindows)
         XCTAssertEqual(try Data(contentsOf: file), original)
         XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: root.path), originalFiles)
         XCTAssertEqual(value.serializationVersion, 0, "Browsing must not run persistence migrations")
@@ -1345,8 +1451,8 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         try await runtime.start()
         addTeardownBlock { _ = await runtime.shutdown() }
         let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
-        let resolution = try await PersistentFolderWorkspaceResolver.resolve(
-            folderURL: folder, client: client,
+        let resolution = try await client.openMatchingOrCreateFolderWorkspace(
+            folderURL: folder,
             fileURL: { WorkspaceSessionSidecarMigration.workspaceDirectory(for: $0, root: workspaceRoot).appendingPathComponent("workspace.json") }
         )
         let workspace = resolution.workspace
@@ -1358,7 +1464,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         let before = try Data(contentsOf: file)
         let index = file.deletingLastPathComponent().appendingPathComponent("AgentSessionIndex.json")
         let indexBefore = try Data(contentsOf: index)
-        let windows = WindowStatesManager.shared.sessionRuntimeWindows.map(\.windowID)
+        let windows = WindowStatesManager.shared.allWindows.map(\.windowID)
         XCTAssertNil(SessionAdminWindows.runtimeOwner(for: saved.id))
         let row = CommandCenterSessionRow(
             sessionID: saved.id, workspaceID: workspace.id, tabID: saved.composeTabID,
@@ -1370,10 +1476,10 @@ final class CommandCenterSavedConversationTests: XCTestCase {
             name: saved.name, provider: nil, attention: .saved, detail: nil,
             provenance: .saved(recordedAt: saved.savedAt)
         )
-        let refusal = await CommandCenterConversationHost.load(absentProjectRow, isEnabled: { true }, workspaceStore: runtime.workspaceStore)
+        let refusal = await CommandCenterConversationHost.load(absentProjectRow, isEnabled: { true }, workspaceStore: runtime.workspaceStore, sessionData: service)
         guard case .unavailable = refusal else { return XCTFail("An absent catalog project must not be read or materialized") }
         let model = CommandCenterConversationModel(isEnabled: { true }, load: {
-            await CommandCenterConversationHost.load($0, isEnabled: { true }, workspaceStore: runtime.workspaceStore)
+            await CommandCenterConversationHost.load($0, isEnabled: { true }, workspaceStore: runtime.workspaceStore, sessionData: service)
         })
         defer { model.stop() }
         model.select(row)
@@ -1382,7 +1488,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(model.snapshot).rows.map(\.text), ["Saved question", "Saved answer"])
         XCTAssertNil(model.snapshot?.windowID)
         XCTAssertNil(SessionAdminWindows.runtimeOwner(for: saved.id))
-        XCTAssertEqual(WindowStatesManager.shared.sessionRuntimeWindows.map(\.windowID), windows)
+        XCTAssertEqual(WindowStatesManager.shared.allWindows.map(\.windowID), windows)
         XCTAssertEqual(try Data(contentsOf: file), before)
         XCTAssertEqual(try Data(contentsOf: index), indexBefore)
     }

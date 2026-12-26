@@ -34,48 +34,61 @@ enum MCPAppToolCatalogMaterializationError: Error, Equatable, CustomStringConver
 @MainActor
 final class MCPAppToolCatalogRegistration: WindowScopedService {
     let domainRegistrationID = MCPDomainToolRegistrationID()
+    let routeToolSupport: MCPRouteToolSupport
     let windowID: Int
     let runRouting: MCPHostRouteResources.RunRouting?
+    let hostTransport: MCPService?
+    let hostModelEndpoint: (@MainActor (MCPRequestMetadata) -> MCPHostRouteResources.ModelEndpoint?)?
 
     private let providers: [any MCPAppToolProviding]
     private let sharedBindings: [MCPDomainToolBinding]
     private let runtime: MCPAppToolBinder
     private let requiredToolNames: Set<String>
+    private let hostInteractionAdapter: DomainLongRunningInteractionAdapter?
     private let logger = Logger(label: "com.repoprompt.mcp.app-tool-catalog")
     private var toolsCache: [Tool]?
     private(set) var materializationErrorDescription: String?
 
     init(
         windowID: Int,
+        routeToolSupport: MCPRouteToolSupport = .unrestricted,
         providers: [any MCPAppToolProviding],
         sharedBindings: [MCPDomainToolBinding] = [],
         runtime: MCPAppToolBinder,
         requiredToolNames: Set<String> = Set(MCPAppToolGroup.orderedToolNames),
-        runRouting: MCPHostRouteResources.RunRouting? = nil
+        runRouting: MCPHostRouteResources.RunRouting? = nil,
+        hostInteractionAdapter: DomainLongRunningInteractionAdapter? = nil,
+        hostTransport: MCPService? = nil,
+        hostModelEndpoint: (@MainActor (MCPRequestMetadata) -> MCPHostRouteResources.ModelEndpoint?)? = nil
     ) {
         #if DEBUG || EDIT_FLOW_PERF
             let constructionState = EditFlowPerf.begin(EditFlowPerf.Stage.MCPWindowToolCatalog.construction)
             defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPWindowToolCatalog.construction, constructionState) }
         #endif
+        self.routeToolSupport = routeToolSupport
         self.windowID = windowID
         self.runRouting = runRouting
         self.providers = providers
         self.sharedBindings = sharedBindings
         self.runtime = runtime
         self.requiredToolNames = requiredToolNames
+        self.hostInteractionAdapter = hostInteractionAdapter
+        self.hostTransport = hostTransport
+        self.hostModelEndpoint = hostModelEndpoint
     }
 
     /// One complete app catalog for either a physical presentation or an executable host route.
     /// The binder and all capabilities are supplied by that route's composition owner.
     convenience init(
         windowID: Int,
+        routeToolSupport: MCPRouteToolSupport = .unrestricted,
         runtime: MCPAppToolBinder,
         context: MCPAppPhysicalCapabilityAdapters.Context,
         selection: MCPAppPhysicalCapabilityAdapters.Selection,
         files: MCPAppPhysicalCapabilityAdapters.Files,
         execution: MCPAppPhysicalCapabilityAdapters.Execution,
         fileProvider: MCPFileToolProvider,
-        oracleProvider: MCPOracleToolProvider,
+        oracleProvider: MCPOracleToolProvider, contextBuilderProvider: MCPContextBuilderToolProvider,
         sharedBindings: [MCPDomainToolBinding],
         resolveSpawnParentSessionID: @escaping AgentSessionTargetOperationGuard.SpawnParentSessionResolver,
         resolveObserverEndpoint: @escaping AgentSessionTargetOperationGuard.ObserverEndpointResolver,
@@ -83,6 +96,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
     ) {
         self.init(
             windowID: windowID,
+            routeToolSupport: routeToolSupport,
             providers: [
                 MCPSelectionToolProvider(runtime: runtime, context: context, selection: selection, files: files),
                 fileProvider,
@@ -93,7 +107,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
                     resolveSpawnParentSessionID: resolveSpawnParentSessionID,
                     resolveObserverEndpoint: resolveObserverEndpoint
                 ),
-                MCPContextBuilderToolProvider(runtime: runtime, execution: execution, context: context, files: files),
+                contextBuilderProvider,
                 MCPAskUserToolProvider(runtime: runtime, execution: execution),
                 MCPAgentControlToolProvider(runtime: runtime, execution: execution),
                 MCPSessionAdminToolProvider(runtime: runtime, execution: execution),
@@ -105,8 +119,12 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
         )
     }
 
+    var ownsHostInteractions: Bool {
+        hostInteractionAdapter != nil
+    }
+
     var longRunningInteractionAdapter: DomainLongRunningInteractionAdapter? {
-        providers.compactMap { ($0 as? MCPAskUserToolProvider)?.domainInteractionAdapter }.first
+        hostInteractionAdapter ?? providers.compactMap { ($0 as? MCPAskUserToolProvider)?.domainInteractionAdapter }.first
     }
 
     /// Read-only catalog inspection materializes the same canonical projection used by startup.

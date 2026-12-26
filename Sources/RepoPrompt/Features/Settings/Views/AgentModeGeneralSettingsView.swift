@@ -1,6 +1,8 @@
 import Combine
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import RepoPromptShared
 import SwiftUI
 
@@ -106,14 +108,44 @@ struct AgentModeGeneralSettingsView: View {
 
                 Divider()
 
-                SettingToggle(
-                    title: "Command Center (experimental)",
-                    description: "Enable the cross-workspace session browser for tip experimentation. Off by default; disabling it stops its observations without closing windows or stopping agents.",
-                    isOn: Binding(
-                        get: { globalSettings.experimentalCommandCenter() },
-                        set: { globalSettings.setExperimentalCommandCenter($0) }
+                Picker("Claude context compaction before Auto-wake", selection: Binding(
+                    get: { globalSettings.claudeWakeCompactionThresholdPercent() },
+                    set: { globalSettings.setClaudeWakeCompactionThresholdPercent($0) }
+                )) {
+                    Text("Off").tag(0)
+                    ForEach(Array(70 ... 90), id: \.self) { percent in
+                        Text("\(percent)%").tag(percent)
+                    }
+                }
+                Text("Claude Code only. A measured high context load can trigger one native compaction before an automatic wake. RepoPrompt may start sooner to leave space for the wake and its reply.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                    .foregroundStyle(.secondary)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Wake settings").font(fontPreset.swiftUIFont(sizeAtNormal: 15, weight: .semibold))
+                    SettingToggle(
+                        title: "Pause all automatic wakes",
+                        description: "Stops Keep-alive and Auto-wake in every chat until you turn this off. Updates from overseen sessions are kept for later. Wake now and your own messages still work.",
+                        isOn: Binding(
+                            get: { globalSettings.automaticWakesPaused() },
+                            set: { globalSettings.setAutomaticWakesPaused($0) }
+                        )
                     )
-                )
+                    SettingToggle(
+                        title: "Allow agents to change their own wake settings",
+                        description: "Each agent can change only its own chat's Keep-alive; overseers can also change their Auto-wake settings. More frequent wakes can use more model turns and incur provider charges.",
+                        isOn: Binding(
+                            get: { globalSettings.allowsSelfWakeConfiguration() },
+                            set: {
+                                globalSettings.setAllowsSelfWakeConfiguration($0)
+                                ServerNetworkManager.catalogAdvertisementDidChange()
+                                Task { await ServerNetworkManager.shared.broadcastToolListChanged() }
+                            }
+                        )
+                    )
+                }
             }
             .padding(fontPreset.scaledClamped(20, max: 28))
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -607,9 +639,7 @@ struct AgentModeGeneralSettingsView: View {
     /// lights — one per CLI provider binding — so users can tell at a glance
     /// which providers are connected without opening the CLI Providers tab.
     ///
-    /// The lights are driven by `APISettingsViewModel.is*Connected`, the same
-    /// @Published booleans the full CLI Providers page uses. No async work, no
-    /// network — just UserDefaults-backed connection flags already in memory.
+    /// The lights use the same connection state as the full CLI Providers page.
     private var providersLinkRow: some View {
         Button {
             onNavigate?(.cliProviders)
@@ -647,6 +677,9 @@ struct AgentModeGeneralSettingsView: View {
         let connected = providers.filter(isProviderConnected).count
         let total = providers.count
         if connected == 0 {
+            if apiSettingsVM.antigravitySetupStatus == .installed {
+                return "Google Antigravity is installed. Open CLI Providers to check sign-in."
+            }
             return "Connect a CLI agent (Claude Code, Codex, OpenCode, Cursor) to run anything in Agent Mode."
         }
         return "\(connected) of \(total) CLI providers connected. Manage auth, installs, and models in CLI Providers."
@@ -669,6 +702,17 @@ struct AgentModeGeneralSettingsView: View {
     @ViewBuilder
     private func providerStatusChip(for provider: AgentProviderBindingID) -> some View {
         let connected = isProviderConnected(provider)
+        let installed = provider == .antigravity && apiSettingsVM.antigravitySetupStatus == .installed
+        let status = if provider == .antigravity {
+            apiSettingsVM.antigravitySetupStatus.rawValue.lowercased()
+        } else {
+            connected ? "connected" : "not connected"
+        }
+        let detail = if installed {
+            "Google Antigravity is installed. Open CLI Providers to check sign-in."
+        } else {
+            "\(provider.displayName) is \(status). Open CLI Providers to manage it."
+        }
         HStack(spacing: fontPreset.scaledClamped(5, max: 8)) {
             Circle()
                 .fill(connected ? Color.green : Color.secondary.opacity(0.4))
@@ -683,13 +727,9 @@ struct AgentModeGeneralSettingsView: View {
             Capsule()
                 .fill(connected ? Color.green.opacity(0.12) : Color.secondary.opacity(0.08))
         )
-        .hoverTooltip(
-            connected
-                ? "\(provider.displayName) is connected. Open CLI Providers to review auth, installs, or models."
-                : "\(provider.displayName) is not connected. Open CLI Providers to configure it."
-        )
+        .hoverTooltip(detail)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("\(provider.displayName): \(connected ? "connected" : "not connected")"))
+        .accessibilityLabel(Text("\(provider.displayName): \(status)"))
     }
 
     private func isProviderConnected(_ provider: AgentProviderBindingID) -> Bool {
@@ -697,11 +737,11 @@ struct AgentModeGeneralSettingsView: View {
         case .claude: apiSettingsVM.isClaudeCodeConnected
         case .codex: apiSettingsVM.isCodexConnected
         case .openCode: apiSettingsVM.isOpenCodeConnected
-        case .antigravity: AntigravityRuntimeManager.installedRuntimeSync() != nil
+        case .antigravity: apiSettingsVM.antigravitySetupStatus == .connected
         case .cursor: apiSettingsVM.isCursorConnected
         case .grokBuild: apiSettingsVM.isGrokBuildConnected
         // Devin owns its own auth, so the installed CLI is the connection.
-        case .devin: DevinRuntimeLocator.isInstalledSync()
+        case .devin: apiSettingsVM.isDevinRuntimeInstalled
         }
     }
 

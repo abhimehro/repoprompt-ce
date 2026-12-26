@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -15,7 +16,8 @@ final class AgentSessionStreamRuntime {
     }
 
     weak var codexCoordinator: CodexAgentModeCoordinator?
-    var assistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 250_000_000) }
+    var assistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 25_000_000) }
+    var backgroundAssistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 250_000_000) }
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -545,12 +547,6 @@ final class AgentSessionStreamRuntime {
                 // System messages - skip lifecycle messages that don't need UI display.
                 // Preserve Claude reasoning previews until the next reasoning or assistant message.
                 if let text = result.text, !text.isEmpty {
-                    if session.selectedAgent == .antigravity,
-                       text.trimmingCharacters(in: .whitespacesAndNewlines)
-                       .range(of: #"^I\d{4}\s+\d+\s"#, options: .regularExpression) != nil
-                    {
-                        break
-                    }
                     usage.nonCodexContextUsageEstimator(for: session.selectedAgent)?.ingestSystemSignal(text, session: session)
                     flushPendingAssistantDelta(session)
                     endActiveAssistantSegment(session)
@@ -701,9 +697,12 @@ final class AgentSessionStreamRuntime {
             let taskGeneration = session.assistantDeltaTaskGeneration
             let binding = session.persistentSessionBindingIdentity
             let capturedScope = scope
+            let delay = presentation.isActivelyPresenting(session)
+                ? assistantFlushDelay
+                : backgroundAssistantFlushDelay
             session.assistantDeltaFlushTask = Task { [self, session, capturedScope] in
                 do {
-                    try await assistantFlushDelay()
+                    try await delay()
                 } catch {
                     return
                 }
@@ -758,13 +757,19 @@ final class AgentSessionStreamRuntime {
     @discardableResult
     func applyAssistantDelta(_ delta: String, session: AgentTabSession) -> Bool {
         if let streamingAssistantIndex = resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session) {
-            session.mutateItem(at: streamingAssistantIndex) { item in
-                item.text += delta
-            }
-            return true
+            return session.appendAssistantText(delta, at: streamingAssistantIndex)
         }
 
         guard AgentDisplayableText.hasDisplayableBody(delta) else {
+            // Display filtering must not make a malformed token qualify only because it arrived
+            // in separate flushes. Keep the existing canonical rendering and veto the exact owner.
+            if let owner = session.activeRunOwnership,
+               session.isCurrentRunAttemptForCurrentBinding(owner),
+               session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
+               !delta.utf8.allSatisfy(AgentQuietCheckInMode.isTokenBoundaryWhitespace)
+            {
+                session.quietLedger.noteOccurrence(owner: owner)
+            }
             return false
         }
         var assistantItem = AgentChatItem.assistant(delta, sequenceIndex: session.nextSequenceIndex)

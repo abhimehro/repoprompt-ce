@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import SwiftUI
 
@@ -191,7 +192,10 @@ final class AgentSidebarActiveRowActions {
     func select(_ model: AgentSidebarActiveRowModel) {
         guard let agentModeVM, let promptManager else { return }
         Task {
-            guard agentModeVM.workspaceManager?.activeWorkspaceID == model.workspaceID else { return }
+            guard let workspace = agentModeVM.workspaceManager?.activeWorkspace, workspace.id == model.workspaceID else { return }
+            if agentModeVM.presentRunningSessionTranscript(
+                tabID: model.session.tabID, expectedSessionID: model.session.sessionID, in: workspace
+            ) { return }
             await promptManager.switchComposeTab(model.session.tabID)
         }
     }
@@ -319,6 +323,13 @@ struct AgentSidebarActiveRow: View, Equatable {
                 Task { await AgentSidebarCreatorNavigation.openIfAvailable(creatorSessionID) }
             },
             isPinned: session.isPinned,
+            color: session.color,
+            onSetColor: { color in
+                guard let workspaceID = model.workspaceID else { return }
+                actions.agentModeVM?.setSidebarSessionColor(
+                    color, workspaceID: workspaceID, tabID: session.tabID, expectedSessionID: session.sessionID
+                )
+            },
             isMCPControlled: session.isMCPControlled,
             runState: model.runState,
             attentionRunState: model.attentionRunState,
@@ -404,7 +415,8 @@ struct AgentSidebarActiveRow: View, Equatable {
                             workspaceID: endpoint.workspaceID,
                             tabID: endpoint.tabID,
                             sessionID: endpoint.sessionID
-                        )
+                        ),
+                        canReadRunningTranscript: true
                     )
                 }
             },

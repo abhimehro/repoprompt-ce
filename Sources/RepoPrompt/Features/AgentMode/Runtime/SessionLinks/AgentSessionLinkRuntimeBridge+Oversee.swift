@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentSessionLinkRuntimeBridge {
@@ -26,12 +27,30 @@ extension AgentSessionLinkRuntimeBridge {
         guard targetSessionID != observer.sessionID else {
             return refusal("link_refused", subreason: "self_monitor", detail: "A session cannot oversee itself. Choose a different target.")
         }
-        let resolution = await WindowStatesManager.shared.resolveSavedOversightLocation(targetSessionID)
-        if case let .failure(reason) = resolution {
+        let reason = message.map { "Oversee only this target, establish its link, and deliver the requested message: \($0)" }
+            ?? "Oversee only this target: view, manage and establish its link."
+        func replayIfRetained() async -> Value? {
+            guard let replay = scopes.retainedOverseeInitialOutcome(
+                requesterSessionID: observer.sessionID, targetSessionID: targetSessionID, reason: reason, idempotencyKey: idempotencyKey
+            ) else { return nil }
+            guard !Task.isCancelled, await revalidateObserver(endpoint: observer), !Task.isCancelled else {
+                return refusal("request_refused", subreason: "caller_changed", detail: "The requesting session's exact binding changed.")
+            }
+            switch replay {
+            case let .success(outcome): return outcome
+            case .failure:
+                return refusal("request_refused", subreason: "idempotency_conflict", detail: "The retained request is for a different target or instruction.")
+            }
+        }
+        if let replay = await replayIfRetained() { return replay }
+        let preparationFailure = await WindowStatesManager.shared.checkSavedOversightTarget(targetSessionID)
+        if let replay = await replayIfRetained() { return replay }
+        if let reason = preparationFailure {
             return refusal(
                 "target_not_preparable",
                 subreason: reason.rawValue,
-                detail: "No approval card was created. Ask the user to resolve the exact saved target's missing, conflicting or unreadable state before retrying."
+                detail: reason.userFacingMessage
+                    ?? "No approval card was created. Ask the user to resolve the exact saved target's missing, conflicting or unreadable state before retrying."
             )
         }
         guard !Task.isCancelled, await revalidateObserver(endpoint: observer) else {
@@ -41,9 +60,7 @@ extension AgentSessionLinkRuntimeBridge {
             requesterSessionID: observer.sessionID, requesterTabID: observer.tabID,
             kind: .session(targetSessionID: targetSessionID),
             capabilities: [.observe, .control, .restructure], guardrails: .init(),
-            reason: message == nil
-                ? "Oversee only this target: view, manage and establish its link."
-                : "Oversee only this target, establish its link, and deliver the requested message: \(message!)",
+            reason: reason,
             idempotencyKey: idempotencyKey, reusePendingOnly: true
         )
         guard case let .success(request) = requested else {
@@ -57,7 +74,7 @@ extension AgentSessionLinkRuntimeBridge {
         // must not turn an unchanged key into a second delivery.
         if let outcome = scopes.overseeInitialOutcome(requestID: request.id) { return outcome }
         scopes.beginOverseeInitialOutcome(requestID: request.id)
-        _ = scopes.installOverseeContinuation(requestID: request.id) { [weak self] scope in
+        let originalCaller = scopes.installOverseeContinuation(requestID: request.id) { [weak self] scope in
             guard let self else {
                 scopes.completeOverseeInitialOutcome(requestID: request.id, value: Self.overseeInitialResult(
                     result: "not_applied", code: "runtime_unavailable", subreason: "bridge_released",
@@ -80,8 +97,12 @@ extension AgentSessionLinkRuntimeBridge {
         if case .granted = state {
             // Join only preparation/link/initial delivery, never the ongoing status watch. A
             // standing grant is not a successful assignment until these effects actually settle.
-            let outcome = await scopes.waitForOverseeInitialOutcome(requestID: request.id)
-            guard await revalidateObserver(endpoint: observer) else {
+            let outcome = await scopes.waitForOverseeInitialOutcome(requestID: request.id, originalCaller: originalCaller)
+            let current = await revalidateObserver(endpoint: observer)
+            let canReturn = originalCaller
+                ? scopes.settleOverseeInitialResponse(requestID: request.id, callerIsCurrent: current)
+                : current && !Task.isCancelled
+            guard canReturn else {
                 return Self.overseeInitialResult(
                     result: "partial",
                     code: "caller_changed",
@@ -192,7 +213,8 @@ extension AgentSessionLinkRuntimeBridge {
             scopes.notifyOverseeContinuation(
                 sessionID: observer.sessionID, tabID: observer.tabID, requestID: requestID,
                 result: "oversee target=\(targetSessionID.uuidString); \(result)", continuing: continuing,
-                deliveredNothing: deliveredNothing
+                deliveredNothing: deliveredNothing,
+                outcome: result.components(separatedBy: ";").first, targetSessionID: targetSessionID
             )
         }
         func finish(_ code: String, subreason: String, detail: String, applied: Bool = false, retryable: Bool = false, continuing: Bool = false) {
@@ -211,13 +233,24 @@ extension AgentSessionLinkRuntimeBridge {
                 receipt: acceptedReceipt,
                 retryable: retryable
             )
-            scopes.completeOverseeInitialOutcome(requestID: requestID, value: value)
-            // Only closed app codes/static detail enter this authority notice, never handler text.
-            notify("\(code); result=\(result); subreason=\(subreason); detail=\(detail); link_committed=\(linkCommitted); link_id=\(linkID?.uuidString ?? "unavailable"); next_call=session_admin {op:\"scope_status\"}; retryable=\(retryable)", continuing: continuing, deliveredNothing: result == "not_applied")
+            // Only closed app codes/static detail enter this notice, never handler text.
+            let detailText = "\(code); result=\(result); subreason=\(subreason); detail=\(detail); link_committed=\(linkCommitted); link_id=\(linkID?.uuidString ?? "unavailable"); next_call=session_admin {op:\"scope_status\"}; retryable=\(retryable)"
+            if code == "task_delivered" {
+                scopes.completeOverseeInitialOutcome(requestID: requestID, value: value) { [weak scopes] in
+                    scopes?.notifyOverseeContinuation(
+                        sessionID: observer.sessionID, tabID: observer.tabID, requestID: requestID,
+                        result: "oversee target=\(targetSessionID.uuidString); \(detailText)",
+                        continuing: continuing, outcome: code, targetSessionID: targetSessionID
+                    )
+                }
+            } else {
+                scopes.completeOverseeInitialOutcome(requestID: requestID, value: value)
+                notify(detailText, continuing: continuing, deliveredNothing: result == "not_applied")
+            }
         }
         func consentIsCurrent() -> Bool {
             scopes.reconcileGlobalAutoApprove()
-            return !Task.isCancelled && scopes.linkConsent.permits(
+            return !Task.isCancelled && exactOverseeRequesterIsCurrent(observer) && scopes.linkConsent.permits(
                 scopeID: scopeID, observer: observer.sessionID, target: targetSessionID, at: Date()
             )
         }
@@ -241,11 +274,48 @@ extension AgentSessionLinkRuntimeBridge {
             finish(interruptionCode(), subreason: "before_link", detail: "The current caller/consent fence refused linking; nothing delivered.")
             return
         }
+        let targetWriter: AgentSessionRuntimeStore.Writer
         do {
-            let outcome = try await sessionAdministrationFrontDoor.perform(AgentSessionAdministrationRequest(
+            // Only an approved continuation may materialize a saved writer. The session scope
+            // needs authoritative placement even when the target has no loaded UI index.
+            let owners = WindowStatesManager.shared
+            owners.beginPreparedOversightPreparation(targetSessionID)
+            defer { owners.endPreparedOversightPreparation(targetSessionID) }
+            let prepared = await owners.prepareSavedOversightTarget(targetSessionID, isStillAuthorized: consentIsCurrent)
+            guard consentIsCurrent(), await revalidateObserver(endpoint: observer), consentIsCurrent() else {
+                finish(interruptionCode(), subreason: "after_preparation", detail: "The exact caller or consent changed before linking. Nothing was delivered.")
+                return
+            }
+            switch prepared {
+            case let .success(writer): targetWriter = writer
+            case let .failure(reason):
+                finish(
+                    "link_refused",
+                    subreason: reason.rawValue,
+                    detail: reason.userFacingMessage ?? "The approved target could not be prepared. Nothing was delivered."
+                )
+                return
+            }
+            guard targetWriter.isCurrent else {
+                finish("link_refused", subreason: "target_binding_changed", detail: "The prepared target changed before linking. Nothing was delivered.")
+                return
+            }
+            let request = AgentSessionAdministrationRequest(
                 operation: .adminLink, caller: .agentSession(observer.sessionID), callerTabID: observer.tabID,
                 scopeID: scopeID, targetSessionIDs: [targetSessionID], idempotencyKey: "oversee-link:\(requestID.uuidString)"
-            ))
+            )
+            let origin = await AppSavedAgentSessionExecution.captureApprovedLinkOrigin(observer: observer, writer: targetWriter)
+            guard consentIsCurrent() else {
+                finish(interruptionCode(), subreason: "before_link", detail: "The caller or consent changed before linking. Nothing was delivered.")
+                return
+            }
+            guard targetWriter.isCurrent else {
+                finish("link_refused", subreason: "target_binding_changed", detail: "The prepared target changed before linking. Nothing was delivered.")
+                return
+            }
+            let outcome: AgentSessionAdministrationOutcome = try await AppSavedAgentSessionExecution.approvedLinkOrigin.withValue(origin) {
+                try await sessionAdministrationFrontDoor.perform(request)
+            }
             guard case let .completed(value) = outcome,
                   case let .array(items) = value.objectValue?["items"],
                   case let .string(result) = items.first?.objectValue?["result"], ["linked", "already_linked"].contains(result)
@@ -276,12 +346,12 @@ extension AgentSessionLinkRuntimeBridge {
             finish(interruptionCode(), subreason: "before_delivery", detail: "The link committed but consent ended before delivery. Nothing was delivered; inspect scope_status before making a new task request.")
             return
         }
-        guard case let .success(target) = authorization else {
+        guard case let .success(target) = authorization, targetWriter.isCurrent else {
             finish("control_unavailable", subreason: "steer_authorization_refused", detail: "The link committed, but the current link/endpoint fence refused management. Nothing was delivered. Inspect scope_status and restore management before a new task request.")
             return
         }
         let before = await targetState(for: target.lease)
-        guard consentIsCurrent(), await revalidateObserver(endpoint: observer), consentIsCurrent() else {
+        guard consentIsCurrent(), await revalidateObserver(endpoint: observer), consentIsCurrent(), targetWriter.isCurrent else {
             finish(interruptionCode(), subreason: "delivery_entry", detail: "The link committed, but the final caller/consent fence refused delivery. Nothing was delivered. Inspect scope_status before a new task request.")
             return
         }
@@ -309,19 +379,20 @@ extension AgentSessionLinkRuntimeBridge {
         }
         finish("task_delivered", subreason: receipt.deliveryState.rawValue, detail: "Delivery was accepted; automatically watching for a reply or pending interaction.", applied: true, continuing: true)
         #if DEBUG
+            var completedTimeouts = 0
             test_activeOverseeWatches += 1
             defer { test_activeOverseeWatches -= 1 }
         #endif
         var cursor = before?.waitCursor
-        var deadline = overseeWatchNow().addingTimeInterval(60)
         while consentIsCurrent() {
-            if overseeWatchNow() >= deadline {
-                notify("task_still_pending; automatic watch remains active; no user input is needed", continuing: true)
-                deadline = overseeWatchNow().addingTimeInterval(60)
-            }
+            #if DEBUG
+                let timeout = test_overseeWatchTimeout?(completedTimeouts) ?? 60
+            #else
+                let timeout: TimeInterval = 60
+            #endif
             let update = await wait(
                 requests: [.init(lease: watching.lease, cursor: cursor)], until: .change,
-                timeoutSeconds: max(0.01, deadline.timeIntervalSince(overseeWatchNow()))
+                timeoutSeconds: timeout
             )
             guard consentIsCurrent() else {
                 notify("watch_ended; result=partial; code=\(interruptionCode()); subreason=after_wait; detail=Delivery was already accepted; restore observation and read the target, do not resend; retryable=false; next_call=session_admin {op:\"scope_status\"}")
@@ -329,6 +400,16 @@ extension AgentSessionLinkRuntimeBridge {
             }
             if let state = update.targets.first {
                 cursor = state.waitCursor
+            }
+            // A timeout returns the unchanged snapshot, including any outstanding approval.
+            // Renew the wait without presenting that snapshot as a new decision.
+            if update.outcome == .timedOut {
+                #if DEBUG
+                    completedTimeouts += 1
+                #endif
+                continue
+            }
+            if let state = update.targets.first {
                 if state.snapshot.lastActivityAt > (before?.snapshot.lastActivityAt ?? .distantPast) {
                     switch state.snapshot.board.runOutcome {
                     case .failed:
@@ -352,12 +433,7 @@ extension AgentSessionLinkRuntimeBridge {
                     return
                 }
             }
-            if case .changed = update.outcome { continue }
-            if update.outcome == .timedOut {
-                // Sixty seconds bounds one wait, not ownership of the assigned task. Keep the
-                // app-owned continuation subscribed until a result/interaction or consent ends.
-                notify("task_still_pending; automatic watch remains active; no user input is needed", continuing: true)
-                deadline = overseeWatchNow().addingTimeInterval(60)
+            if case .changed = update.outcome {
                 continue
             }
             notify("watch_status=requires_poll; inspect agent_session_link poll/wait and continue the assigned work")

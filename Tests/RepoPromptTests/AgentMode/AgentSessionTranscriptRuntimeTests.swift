@@ -1,4 +1,6 @@
 import Foundation
+import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -50,6 +52,34 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
+    func testStaleSourceCannotAcknowledgePendingSeedButHydrationCanInstallCompleteBaseline() {
+        let capacity = AgentSessionLinkRetainedLocalInputIndex.capacity
+        let requests = (0 ..< capacity + 3).map { offset in
+            AgentChatItem(kind: .user, text: "Request \(offset)", sequenceIndex: offset * 2, userInputOrigin: .localComposer)
+        }
+        let items = requests.flatMap { request in
+            [request, .assistant("Reply", sequenceIndex: request.sequenceIndex + 1)]
+        }
+        let transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed)
+        let presentation = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+            from: transcript, sourceItems: items, selectedAgent: .codexExec, previousPerformanceSnapshot: .empty
+        )
+        let session = AgentTabSession(tabID: UUID())
+        session.setItemsSilently([.assistant("Working history", sequenceIndex: 0)], reason: .persistedSessionHydration)
+        session.transcript = .empty
+        XCTAssertTrue(session.localInputIndex.needsStructuralSeed)
+        XCTAssertFalse(AgentSessionTranscriptRuntime.apply(presentation, sourceItems: items, to: session))
+        XCTAssertTrue(session.localInputCanonicalCommitPending)
+        XCTAssertNil(session.localInputIndex.snapshot)
+
+        XCTAssertTrue(AgentSessionTranscriptRuntime.apply(presentation, to: session))
+        XCTAssertFalse(session.localInputCanonicalCommitPending)
+        XCTAssertEqual(session.localInputIndex.producedThrough, UInt64(requests.count))
+        XCTAssertEqual(session.localInputIndex.droppedThrough, 3)
+        XCTAssertEqual(session.localInputIndex.records.map(\.itemID), requests.suffix(capacity).map(\.id))
+        XCTAssertEqual(session.localInputIndex.records.map { $0.content?.text }, requests.suffix(capacity).map { Optional($0.text) })
+    }
+
     func testFullPayloadHydrationEarnsReadinessWithoutViewModels() async throws {
         try await withPayload { payload in
             let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
@@ -85,6 +115,118 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
             session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: payload.sessionID))
             XCTAssertFalse(applied.commitReadiness(), "A completed load cannot grant readiness to a later incarnation")
             XCTAssertFalse(session.qualifiedRestorationReadiness.isAuthoritative)
+        }
+    }
+
+    func testRestoredCompletedClaudeAndCodexTurnsSupplyFirstQuietBaseline() async throws {
+        for agent in [AgentProviderKind.claudeCode, .codexExec] {
+            try await assertRestoredQuietBaseline(agent: agent, preparedWithPendingQuestion: false)
+        }
+    }
+
+    func testHydrationWithStalePendingQuestionImportPolicyCannotSupplyQuietBaseline() async throws {
+        for agent in [AgentProviderKind.claudeCode, .codexExec] {
+            try await assertRestoredQuietBaseline(agent: agent, preparedWithPendingQuestion: true)
+        }
+    }
+
+    func testHydrationWithStaleSavedSequenceRejectsPreparedTranscriptReuse() async throws {
+        try await withPayload(mutateSavedTranscript: { $0.nextSequenceIndex = 0 }) { payload in
+            XCTAssertEqual(payload.transcript.nextSequenceIndex, 2)
+            let session = try assertHydrationRejectsPreparedTranscriptReuse(payload)
+            XCTAssertEqual(session.items.map(\.sequenceIndex), [0, 1])
+            XCTAssertEqual(session.nextSequenceIndex, 2)
+            session.appendItem(.assistant("Next response"))
+            XCTAssertEqual(session.items.map(\.sequenceIndex), [0, 1, 2])
+        }
+    }
+
+    func testHydrationWithRepairedSavedRowIDsRejectsPreparedTranscriptReuse() async throws {
+        try await withPayload(mutateSavedTranscript: { transcript in
+            var duplicate = try XCTUnwrap(transcript.turns.first?.responseSpans.first?.activities.first)
+            duplicate.sequenceIndex = transcript.nextSequenceIndex
+            duplicate.text = "Persist this response with a repeated source ID"
+            transcript.turns[0].responseSpans[0].activities.append(duplicate)
+            transcript.nextSequenceIndex += 1
+        }) { payload in
+            XCTAssertEqual(payload.transcript.nextSequenceIndex, 3)
+            let session = try assertHydrationRejectsPreparedTranscriptReuse(payload)
+            XCTAssertEqual(session.items.map(\.text), [
+                "Persist this request", "Persist this response", "Persist this response with a repeated source ID"
+            ])
+            XCTAssertEqual(Set(session.items.map(\.id)).count, 3)
+            XCTAssertEqual(session.nextSequenceIndex, 3)
+        }
+    }
+
+    private func assertHydrationRejectsPreparedTranscriptReuse(_ payload: AgentSessionHydrationPayload) throws -> AgentTabSession {
+        XCTAssertFalse(payload.canReusePreparedTranscript)
+        let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
+        session.installPersistentSessionBinding(.init(
+            tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
+        ))
+        let attempt = try hydrationAttempt(for: session)
+        let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+            payload, attempt: attempt,
+            selection: AgentSessionHydrationRuntime.selection(for: payload, availability: .current, codexDynamicModels: nil),
+            codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
+            indexedPlacement: nil, usage: attempt.writer.scope.usage
+        ))
+        XCTAssertTrue(applied.commitReadiness())
+        XCTAssertNil(session.derivedTranscriptSyncState)
+        XCTAssertFalse(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
+            for: session, projectionProtection: session.transcriptProjectionProtection
+        ))
+        let owner = session.beginRunAttempt(source: "restored quiet wake")
+        XCTAssertNil(session.quietLedger.baseline(owner: owner))
+        return session
+    }
+
+    private func assertRestoredQuietBaseline(agent: AgentProviderKind, preparedWithPendingQuestion: Bool) async throws {
+        try await withPayload(agent: agent, hasPendingQuestionUI: preparedWithPendingQuestion) { payload in
+            let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
+            if agent == .codexExec { XCTAssertNotEqual(session.selectedAgent, agent) }
+            session.installPersistentSessionBinding(.init(
+                tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
+            ))
+            let attempt = try hydrationAttempt(for: session)
+            let policy = AgentCodexSelectionPolicy(options: [.low, .high], defaultEffort: .low, lastUsed: nil)
+            let selection = AgentSessionHydrationRuntime.selection(for: payload, availability: .current, codexDynamicModels: nil)
+            let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+                payload, attempt: attempt, selection: selection, codexPolicy: policy,
+                indexedPlacement: nil, usage: attempt.writer.scope.usage
+            ))
+            XCTAssertTrue(applied.commitReadiness())
+            XCTAssertEqual(payload.normalizedSelection.agent, agent)
+            XCTAssertEqual(session.selectedAgent, agent)
+            XCTAssertEqual(session.runState, .completed)
+            XCTAssertFalse(session.hasPendingQuestionUI)
+            XCTAssertEqual(payload.preparedWithPendingQuestionUI, preparedWithPendingQuestion)
+            XCTAssertTrue(payload.canReusePreparedTranscript)
+            XCTAssertGreaterThan(session.sourceItemsRevision, attempt.transition.sourceItemsRevision)
+            XCTAssertEqual(session.derivedTranscriptSyncState, AgentDerivedTranscriptSyncState(
+                sourceItemsRevision: session.sourceItemsRevision,
+                nextSequenceIndex: payload.transcript.nextSequenceIndex,
+                runState: .completed,
+                selectedAgent: agent,
+                hidePendingQuestionToolCall: preparedWithPendingQuestion,
+                projectionProtection: payload.builtPresentation.projectionProtection
+            ), "Prepared provenance must match for \(agent)")
+            let sync = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: session.transcriptProjectionProtection)
+            XCTAssertEqual(session.derivedTranscriptSyncState == sync, !preparedWithPendingQuestion)
+            XCTAssertEqual(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
+                for: session, projectionProtection: session.transcriptProjectionProtection
+            ), !preparedWithPendingQuestion)
+            let turn = try XCTUnwrap(session.transcript.turns.last)
+            XCTAssertEqual(turn.retentionTier, .full)
+            XCTAssertNotNil(turn.completedAt)
+            let owner = session.beginRunAttempt(source: "restored quiet wake")
+            if preparedWithPendingQuestion {
+                XCTAssertNil(session.quietLedger.baseline(owner: owner), "The prepared import policy no longer matches the live session")
+            } else {
+                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.turnID, turn.id)
+                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.sourceRevision, session.sourceItemsRevision)
+            }
         }
     }
 
@@ -225,7 +367,55 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
-    private func withPayload(legacyWorkspace: Bool = false, _ body: (AgentSessionHydrationPayload) throws -> Void) async throws {
+    func testRestoredKeepAliveArmsOnlyAfterAuthoritativeCommit() async throws {
+        for standalone in [false, true] {
+            try await withPayload(keepAlive: true, standaloneKeepAlive: standalone) { payload in
+                let viewModel = AgentModeViewModel(
+                    testWindowID: 42,
+                    codexControllerFactory: { _, _, _, _, _, _ in fatalError("Hydration must not start a provider") }
+                )
+                let runtime = viewModel.linkExecutionRuntime
+                let scope = try XCTUnwrap(runtime.scope)
+                let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
+                viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+                for _ in 0 ..< 2 {
+                    let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
+                    session.installPersistentSessionBinding(.init(
+                        tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
+                    ))
+                    scope.replaceSessions([session.tabID: session])
+                    session.oversight.snoozeClock = clock.clock
+                    let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+                        session, in: scope, transition: session.persistentBindingTransitionToken()
+                    ))
+                    let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+                        payload, attempt: attempt,
+                        selection: .init(agent: .codexExec, modelRaw: "gpt-5", explicitReasoningEffortRaw: nil),
+                        codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
+                        indexedPlacement: nil, usage: scope.usage
+                    ))
+                    XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+                    XCTAssertEqual(session.oversight.periodicIdleWakeRequiresOversight, !standalone)
+                    XCTAssertNil(session.oversight.periodicDeadline)
+                    XCTAssertTrue(applied.commitReadiness())
+                    XCTAssertEqual(session.oversight.periodicDeadline, standalone ? clock.instant.advanced(by: .seconds(7200)) : nil)
+                    XCTAssertNil(session.oversight.pendingAutoWake)
+                    session.oversight.retirePeriodicScheduling()
+                    clock.advanceWithoutFiring(seconds: 10000)
+                }
+            }
+        }
+    }
+
+    private func withPayload(
+        legacyWorkspace: Bool = false,
+        agent: AgentProviderKind? = nil,
+        hasPendingQuestionUI: Bool = false,
+        keepAlive: Bool = false,
+        standaloneKeepAlive: Bool = false,
+        mutateSavedTranscript: ((inout AgentTranscript) throws -> Void)? = nil,
+        _ body: (AgentSessionHydrationPayload) throws -> Void
+    ) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9TranscriptRuntime-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = WorkspaceModel(name: "Window-free transcript", repoPaths: [], customStoragePath: root)
@@ -239,17 +429,29 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
             ].map { AgentChatItemPersist(from: $0) },
             lastRunState: "completed"
         )
+        if let agent { saved.agentKind = agent.rawValue }
         saved.parentSessionID = UUID()
         saved.createdByOverseerSessionID = UUID()
         saved.isMCPOriginated = true
         saved.autoEditEnabled = true
         saved.agentSessionLinkAutoWakeTargetSessionIDs = [UUID()]
         saved.providerSessionID = "persisted-provider"
+        saved.periodicIdleWakeEnabled = keepAlive
+        saved.periodicIdleWakeAllowsStandalone = standaloneKeepAlive ? true : nil
+        if keepAlive { saved.periodicIdleWakeIntervalSeconds = 7200 }
         saved.contextWindowCapacity = .init(tokens: 200_000, agentRaw: "codexExec", modelRaw: "gpt-5")
-        _ = try await service.saveAgentSession(saved, for: workspace)
+        let savedURL = try await service.saveAgentSession(saved, for: workspace)
+        if let mutateSavedTranscript {
+            // Edit the existing envelope on disk so the regular save path cannot repair the fixture.
+            var stored = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: savedURL))
+            var transcript = try XCTUnwrap(stored.transcript)
+            try mutateSavedTranscript(&transcript)
+            stored.transcript = transcript
+            try JSONEncoder().encode(stored).write(to: savedURL, options: .atomic)
+        }
         let payload = try await service.preparePersistedHydration(.init(
             workspace: workspace, tabID: tabID, sessionID: sessionID, resolvedDisplayName: "Saved transcript",
-            hasPendingQuestionUI: false, transcriptViewportState: .init(isDetachedFromLiveBottom: false), isCompressedHistoryRevealed: false,
+            hasPendingQuestionUI: hasPendingQuestionUI, transcriptViewportState: .init(isDetachedFromLiveBottom: false), isCompressedHistoryRevealed: false,
             initialPerformanceSnapshot: .empty
         ))
         try body(XCTUnwrap(payload))
@@ -374,5 +576,216 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
         XCTAssertTrue(scope.observation.canSynchronizeDerivedTranscript(for: session, requiringLoadedPersistedState: false))
         scope.observation.prepareTerminalPublication(for: session)
         XCTAssertTrue(session.transcript.turns.isEmpty)
+    }
+}
+
+/// Saved transcripts drop tool args and reduce tool results to summaries. These tests pin that an
+/// `ask_user` card replayed from storage still shows the questions and answers, instead of the
+/// placeholder "Question / No response" a bare status summary produced.
+final class AgentAskUserTranscriptPersistenceTests: XCTestCase {
+    private let structuredArgs = """
+    {"title":"Phase 3 decisions","context":"Pricing and rollout depend on these.","questions":[\
+    {"id":"pricing","header":"Pricing","question":"Publish our own prices?","options":[{"label":"Yes","description":"Show them"},"No"]},\
+    {"id":"regions","question":"Which regions launch first?","allows_multiple":true},\
+    {"id":"later","question":"Anything else?"}]}
+    """
+
+    private let structuredResult = """
+    {"answers":{\
+    "pricing":{"answers":["Yes"],"selected_options":["Yes"],"custom_response":null,"skipped":false},\
+    "regions":{"answers":[],"selected_options":["JP","US"],"custom_response":"EU later","skipped":false},\
+    "later":{"answers":[],"selected_options":[],"custom_response":null,"skipped":true}},\
+    "timed_out":false,"skipped":false,"elapsed_seconds":42}
+    """
+
+    private func persistedResultJSON(args: String?, result: String) throws -> String {
+        let item = AgentChatItem.toolResult(name: "ask_user", argsJSON: args, resultJSON: result, isError: false, sequenceIndex: 1)
+        return try XCTUnwrap(AgentToolResultPersistencePolicy.persistedToolResultSummary(for: item)).resultJSON
+    }
+
+    func testPersistedSummaryKeepsQuestionsAndAnswersForTheSavedCard() throws {
+        let persisted = try persistedResultJSON(args: structuredArgs, result: structuredResult)
+        XCTAssertLessThanOrEqual(persisted.utf8.count, AgentToolResultPersistencePolicy.maxPersistedToolSummaryBytes)
+
+        // Saved transcripts carry no args, so the card must render from the persisted result alone.
+        let card = parseAskUserQuestionSummaryRobust(args: nil, result: persisted)
+        XCTAssertFalse(card.detailsUnavailable)
+        XCTAssertEqual(card.displayTitle, "Phase 3 decisions (3 questions)")
+        XCTAssertEqual(card.questions.map(\.header), ["Pricing", nil, nil])
+        XCTAssertEqual(
+            card.questions.map(\.question),
+            ["Publish our own prices?", "Which regions launch first?", "Anything else?"]
+        )
+        XCTAssertEqual(card.questions.map(\.answer), ["Yes", "JP, US, EU later", "Skipped"])
+        XCTAssertNil(card.statusText)
+    }
+
+    func testPersistedRecordIsAFixedPointUnderResanitization() throws {
+        let first = try persistedResultJSON(args: structuredArgs, result: structuredResult)
+        let second = try persistedResultJSON(args: nil, result: first)
+        XCTAssertEqual(second, first)
+    }
+
+    func testProviderFormattedAndEnvelopedResultsPersistTheSameRecord() throws {
+        let raw = try persistedResultJSON(args: structuredArgs, result: structuredResult)
+        let fenced = "```json\n\(structuredResult)\n```"
+        let response = try JSONDecoder().decode(Value.self, from: Data(structuredResult.utf8))
+        let content = ToolOutputFormatter.buildContentBlocks(
+            toolName: "ask_user", args: [:], result: response, emitResources: false
+        )
+        let envelope = try String(
+            decoding: JSONEncoder().encode(["Ok": CallTool.Result(content: content, isError: false)]),
+            as: UTF8.self
+        )
+
+        XCTAssertEqual(try persistedResultJSON(args: structuredArgs, result: fenced), raw)
+        XCTAssertEqual(try persistedResultJSON(args: structuredArgs, result: envelope), raw)
+    }
+
+    func testOversizedExchangeIsClippedWithinTheBudget() throws {
+        let longText = String(repeating: "long question text ", count: 60)
+        let questions = (1 ... 10).map { #"{"id":"q\#($0)","header":"\#(longText)","question":"\#(longText)"}"# }
+        let answers = (1 ... 10).map { #""q\#($0)":{"answers":["\#(longText)"],"skipped":false}"# }
+        let args = #"{"title":"\#(longText)","questions":[\#(questions.joined(separator: ","))]}"#
+        let result = #"{"answers":{\#(answers.joined(separator: ","))},"timed_out":false,"skipped":false}"#
+
+        let persisted = try persistedResultJSON(args: args, result: result)
+        XCTAssertLessThanOrEqual(persisted.utf8.count, AgentToolResultPersistencePolicy.maxPersistedToolSummaryBytes)
+        let card = parseAskUserQuestionSummaryRobust(args: nil, result: persisted)
+        XCTAssertEqual(card.questions.count, 10)
+        for question in card.questions {
+            XCTAssertTrue(question.question.hasSuffix("…"))
+            XCTAssertTrue(question.answer?.hasSuffix("…") == true)
+        }
+        XCTAssertEqual(try persistedResultJSON(args: nil, result: persisted), persisted)
+    }
+
+    func testLongIDsSharingAPrefixKeepTheirOwnAnswers() throws {
+        let prefix = String(repeating: "x", count: 63) + " "
+        let args = #"{"questions":[{"id":"\#(prefix)a","question":"First?"},{"id":"\#(prefix)b","question":"Second?"}]}"#
+        let result = #"{"answers":{"\#(prefix)a":{"answers":["one"]},"\#(prefix)b":{"answers":["two"]}},"timed_out":false,"skipped":false}"#
+
+        let persisted = try persistedResultJSON(args: args, result: result)
+        let card = parseAskUserQuestionSummaryRobust(args: nil, result: persisted)
+        XCTAssertEqual(card.questions.map(\.answer), ["one", "two"])
+        XCTAssertEqual(try persistedResultJSON(args: nil, result: persisted), persisted)
+    }
+
+    func testMultibyteHeavyExchangeKeepsEveryRowAcrossPasses() throws {
+        let emoji = String(repeating: "🧪", count: 48)
+        let questions = (1 ... 10).map { #"{"id":"q\#($0)","question":"\#(emoji)"}"# }
+        let answers = (1 ... 10).map { #""q\#($0)":{"answers":["\#(emoji)"]}"# }
+        let args = #"{"questions":[\#(questions.joined(separator: ","))]}"#
+        let result = #"{"answers":{\#(answers.joined(separator: ","))},"timed_out":false,"skipped":false}"#
+
+        let persisted = try persistedResultJSON(args: args, result: result)
+        XCTAssertLessThanOrEqual(persisted.utf8.count, AgentToolResultPersistencePolicy.maxPersistedToolSummaryBytes)
+        let card = parseAskUserQuestionSummaryRobust(args: nil, result: persisted)
+        XCTAssertEqual(card.questions.count, 10)
+        XCTAssertTrue(card.questions.allSatisfy { $0.answer?.hasPrefix("🧪") == true })
+        XCTAssertEqual(try persistedResultJSON(args: nil, result: persisted), persisted)
+    }
+
+    func testEnvelopePrefersStructuredContentOverConflictingText() throws {
+        let decoy = #"{"answers":{"pricing":{"answers":["decoy"]}},"timed_out":false,"skipped":false}"#
+        let canonical = #"{"answers":{"pricing":{"answers":["canonical"]}},"timed_out":false,"skipped":false}"#
+        let decoyText = try String(decoding: JSONEncoder().encode(decoy), as: UTF8.self)
+        let envelope = """
+        {"Ok":{"content":[{"type":"text","text":\(decoyText)}],\
+        "isError":false,"structuredContent":\(canonical)}}
+        """
+
+        let card = try parseAskUserQuestionSummaryRobust(args: nil, result: persistedResultJSON(args: structuredArgs, result: envelope))
+        XCTAssertEqual(card.questions.first?.answer, "canonical")
+    }
+
+    func testLegacyScalarExchangePersistsItsQuestionAndResponse() throws {
+        let args = #"{"question":"Which database?","options":["Postgres","SQLite"]}"#
+        let result = """
+        {"answers":{"response":{"answers":["Postgres"],"selected_options":["Postgres"],"custom_response":null,"skipped":false}},\
+        "response":"Postgres","timed_out":false,"skipped":false,"elapsed_seconds":3}
+        """
+
+        let card = try parseAskUserQuestionSummaryRobust(args: nil, result: persistedResultJSON(args: args, result: result))
+        XCTAssertEqual(card.questions.map(\.question), ["Which database?"])
+        XCTAssertEqual(card.questions.map(\.answer), ["Postgres"])
+    }
+
+    func testTimedOutExchangeKeepsItsStatus() throws {
+        let result = #"{"answers":{"pricing":{"answers":["No"],"skipped":false}},"timed_out":true,"skipped":false}"#
+        let card = try parseAskUserQuestionSummaryRobust(args: nil, result: persistedResultJSON(args: structuredArgs, result: result))
+        XCTAssertEqual(card.questions.map(\.answer), ["No", "No response (timed out)", "No response (timed out)"])
+        XCTAssertEqual(card.statusText, "Timed out")
+    }
+
+    func testSkippedInteractionKeepsItsStatus() throws {
+        let result = #"{"answers":{},"timed_out":false,"skipped":true}"#
+        let card = try parseAskUserQuestionSummaryRobust(args: nil, result: persistedResultJSON(args: structuredArgs, result: result))
+        XCTAssertEqual(card.questions.map(\.answer), ["Skipped", "Skipped", "Skipped"])
+        XCTAssertEqual(card.statusText, "Skipped")
+    }
+
+    func testLegacyStatusOnlyRecordRendersAnUnavailableStateInsteadOfAPlaceholderAnswer() {
+        let legacy = #"{"status":"success","summary_only":true,"summary_text":"ask_user • success"}"#
+        let card = parseAskUserQuestionSummaryRobust(args: nil, result: legacy)
+        XCTAssertTrue(card.detailsUnavailable)
+        XCTAssertTrue(card.questions.isEmpty)
+        XCTAssertEqual(card.displayTitle, "Question")
+    }
+
+    func testTranscriptPersistenceDropsArgsButKeepsTheExchange() throws {
+        let startedAt = Date(timeIntervalSince1970: 0)
+        let execution = AgentTranscriptToolExecution(
+            stableExecutionID: "exec-ask-user",
+            // Provider-prefixed name as Claude reports it; persistence normalizes it to ask_user.
+            toolName: "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__ask_user",
+            invocationID: UUID(),
+            argsJSON: structuredArgs,
+            resultJSON: structuredResult,
+            toolIsError: false,
+            status: .success
+        )
+        let activity = AgentTranscriptActivity(
+            id: UUID(),
+            timestamp: startedAt,
+            sequenceIndex: 1,
+            role: .toolExecution,
+            itemKind: .toolResult,
+            text: structuredResult,
+            toolExecution: execution
+        )
+        let transcript = AgentTranscript(
+            turns: [
+                AgentTranscriptTurn(
+                    id: UUID(),
+                    request: AgentTranscriptRequestAnchor(from: AgentChatItem.user("request", sequenceIndex: 0)),
+                    responseSpans: [
+                        AgentTranscriptProviderResponseSpan(
+                            lifecycle: .completed,
+                            startedAt: startedAt,
+                            lastActivityAt: startedAt,
+                            completedAt: startedAt,
+                            activities: [activity]
+                        )
+                    ],
+                    retentionTier: .full,
+                    terminalState: .completed,
+                    startedAt: startedAt,
+                    lastActivityAt: startedAt,
+                    completedAt: startedAt
+                )
+            ],
+            nextSequenceIndex: 2
+        )
+
+        let persisted = AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistence(transcript)
+        let persistedActivity = try XCTUnwrap(persisted.turns.first?.responseSpans.first?.activities.first)
+        let persistedExecution = try XCTUnwrap(persistedActivity.toolExecution)
+        XCTAssertNil(persistedExecution.argsJSON)
+
+        let row = persistedActivity.toItem()
+        let card = parseAskUserQuestionSummaryRobust(args: row.toolArgsJSON, result: row.toolResultJSON)
+        XCTAssertEqual(card.questions.map(\.answer), ["Yes", "JP, US, EU later", "Skipped"])
+        XCTAssertEqual(AgentToolResultPersistencePolicy.sanitizeTranscriptForPersistence(persisted), persisted)
     }
 }

@@ -108,6 +108,9 @@ package struct ToolInvocationContext: Sendable {
     /// Pinned Codex request correlation only; never admission or host invocation authority.
     package let codexCallID: String?
     package let codexThreadID: String?
+    package let publicationHandoff: MCPToolPublicationHandoff?
+    /// Outer end-to-end tool-call budget captured at `tools/call` ingress.
+    package let budget: MCPToolCallBudget?
 
     package init(
         origin: Origin,
@@ -118,7 +121,9 @@ package struct ToolInvocationContext: Sendable {
         dispatchAuthorization: MCPToolDispatchAuthorization?,
         claudeToolUseID: String? = nil,
         codexCallID: String? = nil,
-        codexThreadID: String? = nil
+        codexThreadID: String? = nil,
+        publicationHandoff: MCPToolPublicationHandoff? = nil,
+        budget: MCPToolCallBudget? = nil
     ) {
         self.origin = origin
         self.invocationID = invocationID
@@ -129,6 +134,8 @@ package struct ToolInvocationContext: Sendable {
         self.claudeToolUseID = claudeToolUseID
         self.codexCallID = codexCallID
         self.codexThreadID = codexThreadID
+        self.publicationHandoff = publicationHandoff
+        self.budget = budget
     }
 
     package static func candidateClaudeToolUseID(_ value: MCP.Value?) -> String? {
@@ -169,7 +176,9 @@ package struct ToolInvocationContext: Sendable {
             dispatchAuthorization: authorization,
             claudeToolUseID: claudeToolUseID,
             codexCallID: codexCallID,
-            codexThreadID: codexThreadID
+            codexThreadID: codexThreadID,
+            publicationHandoff: publicationHandoff,
+            budget: budget
         )
     }
 
@@ -203,7 +212,21 @@ package enum MCPInvocationContextBridge {
         currentTaskLocal.get()
     }
 
-    @TaskLocal package static var diagnosticSink: (@Sendable (MCPInvocationContextFailure) -> Void)?
+    #if DEBUG
+        package static let diagnosticSinkTaskLocal = BoxedTaskLocal<(@Sendable (MCPInvocationContextFailure) -> Void)?>(nil)
+    #endif
+
+    /// Invocation-context diagnostics are only reported in debug builds.
+    package static func withDiagnosticSink<T>(
+        _ sink: @escaping @Sendable (MCPInvocationContextFailure) -> Void,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        #if DEBUG
+            try await diagnosticSinkTaskLocal.withValue(sink, operation: operation)
+        #else
+            try await operation()
+        #endif
+    }
 
     package static func require(
         toolName: String,
@@ -246,7 +269,7 @@ package enum MCPInvocationContextBridge {
         fallback: @Sendable (MCPInvocationContextFailure) -> Void
     ) -> MCPInvocationContextFailure {
         #if DEBUG
-            if let diagnosticSink {
+            if let diagnosticSink = diagnosticSinkTaskLocal.get() {
                 diagnosticSink(failure)
             } else {
                 fallback(failure)

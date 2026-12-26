@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import XCTest
 
@@ -43,6 +44,22 @@ final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCa
         guard case .sessionIndex? = delegate.notifications.first?.reason else {
             return XCTFail("the combined replacement should publish one session-index change")
         }
+    }
+
+    func testBulkLocalRemovalPublishesOneSettledIndexAndSortDateChange() {
+        let fixture = makeInstalledStore()
+        let first = entry(id(101), tabID: id(11))
+        let second = entry(id(102), tabID: id(12))
+        let retained = entry(id(103), tabID: id(13))
+        fixture.store.setSessionIndexAndRebuildSortDates([first.id: first, second.id: second, retained.id: retained])
+        fixture.delegate.notifications.removeAll()
+
+        fixture.store.applyLocalRemovals(sessionIDs: [first.id, second.id])
+
+        XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.sessionIndex])
+        XCTAssertEqual(fixture.delegate.notifications.first?.indexCount, 1)
+        XCTAssertEqual(fixture.delegate.notifications.first?.sortDateCount, 1)
+        XCTAssertEqual(Set(fixture.store.ownerValidatedSessionIndex.keys), [retained.id])
     }
 
     // MARK: - Restoration baseline join (§5.2/§5.5/§5.6)
@@ -170,19 +187,6 @@ final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCa
         store.beginSidebarRestoreIndex(generation: 2, owner: owner)
         store.recordSidebarRestoreIndexTerminal(generation: 2, owner: owner, outcome: .success, entries: [:], ready: true)
         XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.restoreProjection])
-    }
-
-    func testDeferredSystemLaunchAbandonedAsSkipReleasesWithEmptyReadyBase() {
-        let fixture = makeInstalledStore()
-        let store = fixture.store
-        store.beginSidebarRestoreIndex(generation: 1, owner: fixture.owner)
-        store.deferSidebarRestoreIndex(.initialSystemDeferral, owner: fixture.owner)
-        store.recordSidebarRestoreSelected(.settled(.restoration(.unbound)), owner: fixture.owner)
-        XCTAssertNotNil(store.ownerValidatedSidebarRestoreBaseline, "deferral is not a terminal skip")
-        fixture.delegate.notifications.removeAll()
-        store.recordSidebarRestoreIndexTerminal(generation: nil, owner: fixture.owner, outcome: .skipped, entries: [:], ready: true)
-        XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.restoreProjection])
-        XCTAssertTrue(store.ownerValidatedSessionListCacheReady)
     }
 
     func testOwnerSupersessionDiscardsOldJoinAndOldOwnerCannotPublishIntoSuccessor() {

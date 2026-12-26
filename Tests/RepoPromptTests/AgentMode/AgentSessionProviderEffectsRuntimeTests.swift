@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
@@ -453,7 +454,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
             weak let scope = fixture?.scope
             let gate = TestReleaseFence(name: "runtime assistant delta")
             defer { gate.release() }
-            runtime.assistantFlushDelay = { await gate.enterAndWait() }
+            runtime.backgroundAssistantFlushDelay = { await gate.enterAndWait() }
             runtime.enqueueAssistantDelta("buffered without a view model", session: session)
             let task = try XCTUnwrap(session.assistantDeltaFlushTask)
             guard await gate.waitUntilEntered() else { return }
@@ -1226,7 +1227,7 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
                 tabID: session.tabID, lifecycle: session.runLifecycle, hooks: hooks,
                 validatesOwnership: { owner, runID in session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) },
                 providerDrainGeneration: { 0 }, terminalTurnID: { nil },
-                queuedFollowUp: { session.pendingInstructions.first?.providerText },
+                queuedFollowUp: { session.pendingInstructions.first },
                 setFollowUpPending: { session.mcpFollowUpRunPending = $0 },
                 removeFirstQueuedFollowUp: { session.pendingInstructions.isEmpty ? nil : session.pendingInstructions.removeFirst() },
                 appendError: { _ in },
@@ -1314,6 +1315,47 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
 
 @MainActor
 final class AgentSessionInteractionRuntimeTests: XCTestCase {
+    func testCancelledClaudeInterruptLeavesLaterApprovalsAnswerable() async {
+        let session = AgentTabSession(tabID: UUID())
+        func approval(_ id: String) -> AgentApprovalRequest {
+            AgentApprovalRequest(
+                requestID: .claudeControl(id), method: "permission", kind: .commandExecution,
+                threadID: "thread", turnID: "turn", itemID: id
+            )
+        }
+        let first = approval("first"), second = approval("second")
+        session.enqueuePendingApproval(first)
+        session.enqueuePendingApproval(second)
+        session.runState = .waitingForApproval
+        let started = expectation(description: "First provider cancel suspended")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let interrupt = Task { @MainActor in
+            var submitted: [String] = []
+            let finished = await ClaudeAgentModeCoordinator.cancelApprovalsForInterrupt(
+                session: session, listener: nil, isCurrent: { !Task.isCancelled }, changed: {},
+                cancel: { id in
+                    submitted.append(id)
+                    if id == "first" {
+                        started.fulfill()
+                        for await _ in gate {
+                            break
+                        }
+                    }
+                }
+            )
+            return (finished, submitted)
+        }
+        await fulfillment(of: [started], timeout: 5)
+        interrupt.cancel()
+        release.finish()
+        let (finished, submitted) = await interrupt.value
+        XCTAssertFalse(finished)
+        XCTAssertEqual(submitted, ["first"])
+        XCTAssertEqual(session.pendingApprovals, [second])
+        XCTAssertEqual(session.pendingApproval, second)
+        XCTAssertEqual(session.removePendingApproval(id: second.id), second)
+    }
+
     private func questionSession(in scope: AgentSessionRuntimeStore.Scope, tabID: UUID = UUID()) -> AgentTabSession {
         let session = AgentTabSession(tabID: tabID)
         session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: UUID(), workspaceID: UUID()))
@@ -1349,6 +1391,86 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
                 }
             }
         ))
+    }
+
+    func testCardActivityRenewsSharedDeadlineAndTimeoutReturnsPartialDraft() async throws {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let session = questionSession(in: scope)
+        let runtime = scope.interactions(routeID: 42, approvalStore: ApplyEditsApprovalStore())
+        let command = try questionCommand(in: scope, for: session)
+        let interaction = AgentAskUserInteraction(
+            timeoutSeconds: 0.5,
+            questions: [AgentAskUserQuestion(id: "notes", question: "Notes?", allowsCustom: true)]
+        )
+        let installed = expectation(description: "Question installed")
+        let attachment = observeQuestionInstallation(scope: scope, session: session, installed: installed)
+        let deadline = DomainInteractionBroker.Deadline(
+            deadline: Date().addingTimeInterval(1.3), renewalTimeoutSeconds: interaction.timeoutSeconds
+        )
+        let oldDeadline = try XCTUnwrap(deadline.acceptanceDeadline())
+        let task = Task {
+            try await DomainInteractionPresentationContext.deadlineTaskLocal.withValue(deadline) {
+                try await runtime.askUser(command: command, interaction: interaction)
+            }
+        }
+        addTeardownBlock { @MainActor in
+            task.cancel()
+            _ = await task.result
+        }
+        await fulfillment(of: [installed], timeout: 3)
+        scope.presentation.detach(attachment)
+        XCTAssertTrue(session.askUserDeadline === deadline)
+        XCTAssertTrue(runtime.updateAskUserDraft(
+            command: command, interactionID: interaction.id, questionID: "notes",
+            draft: AgentAskUserDraft(customResponse: "unfinished draft")
+        ))
+        XCTAssertTrue(runtime.noteAskUserCardActivity(command: command, interactionID: interaction.id))
+        let renewed = try XCTUnwrap(deadline.acceptanceDeadline())
+        XCTAssertGreaterThan(renewed, oldDeadline)
+        let anchor = try XCTUnwrap(session.pendingAskUser?.timeoutStartedAt)
+        XCTAssertEqual(anchor.addingTimeInterval(interaction.timeoutSeconds), renewed.addingTimeInterval(-1))
+        let response = try await task.value
+        XCTAssertTrue(response.timedOut)
+        XCTAssertFalse(response.skipped)
+        XCTAssertEqual(response.answersByQuestionID["notes"]?.answers, ["unfinished draft"])
+        XCTAssertNil(session.pendingAskUser)
+        XCTAssertNil(session.askUserDeadline)
+    }
+
+    func testCancelledCardIgnoresLaterActivity() async throws {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let session = questionSession(in: scope)
+        let runtime = scope.interactions(routeID: 42, approvalStore: ApplyEditsApprovalStore())
+        let command = try questionCommand(in: scope, for: session)
+        let interaction = runtimeQuestion()
+        let installed = expectation(description: "Question installed")
+        let attachment = observeQuestionInstallation(scope: scope, session: session, installed: installed)
+        let deadline = DomainInteractionBroker.Deadline(
+            deadline: Date().addingTimeInterval(interaction.timeoutSeconds + 1),
+            renewalTimeoutSeconds: interaction.timeoutSeconds
+        )
+        let task = Task {
+            try await DomainInteractionPresentationContext.deadlineTaskLocal.withValue(deadline) {
+                try await runtime.askUser(command: command, interaction: interaction)
+            }
+        }
+        addTeardownBlock { @MainActor in
+            task.cancel()
+            _ = await task.result
+        }
+        await fulfillment(of: [installed], timeout: 3)
+        scope.presentation.detach(attachment)
+        let waitID = try XCTUnwrap(runtime.questionWaits[ObjectIdentifier(session)]?.id)
+        XCTAssertTrue(runtime.cancelAskUserInteraction(session: session, interactionID: interaction.id, waitID: waitID))
+        let previous = deadline.acceptanceDeadline()
+        XCTAssertFalse(runtime.noteAskUserCardActivity(command: command, interactionID: interaction.id))
+        XCTAssertEqual(deadline.acceptanceDeadline(), previous)
+        XCTAssertNil(session.pendingAskUser)
+        XCTAssertNil(session.askUserDeadline)
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
     }
 
     func testProviderSwitchDeclineUsesOnlyItsOriginalLifecycleClaim() async throws {
@@ -2642,6 +2764,35 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
         await session.codexController?.shutdown()
     }
 
+    func testQueuedApprovalMatchingNewTurnReplacesStaleHead() {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let coordinator = makeCoordinator(scope: scope)
+        let session = AgentTabSession(tabID: UUID())
+        func approval(_ turnID: String, receipt: Int) -> AgentApprovalRequest {
+            AgentApprovalRequest(
+                requestID: .codex(.fixture(.int(receipt))),
+                method: "item/commandExecution/requestApproval",
+                kind: .commandExecution,
+                threadID: "thread",
+                turnID: turnID,
+                itemID: "item-\(receipt)"
+            )
+        }
+        let staleHead = approval("turn-old", receipt: 1)
+        let matchingNonHead = approval("turn-new", receipt: 2)
+        session.enqueuePendingApproval(staleHead)
+        session.enqueuePendingApproval(matchingNonHead)
+
+        coordinator.clearStaleCodexPendingInteractionsForNewTurn("turn-new", session: session)
+        XCTAssertEqual(session.pendingApprovals, [matchingNonHead])
+        XCTAssertEqual(session.pendingApproval, matchingNonHead)
+        XCTAssertNil(session.removePendingApproval(id: staleHead.id))
+        XCTAssertEqual(session.pendingApproval, matchingNonHead)
+
+        coordinator.clearStaleCodexPendingInteractionsForNewTurn("turn-unrelated", session: session)
+        XCTAssertTrue(session.pendingApprovals.isEmpty)
+    }
+
     func testProductionAttachmentPublishesNativeEffectsButRejectsRecycledTab() async {
         let viewModel = AgentModeViewModel(
             testWindowID: -902, testWorkspacePath: nil, shouldManageCodexTooling: false,
@@ -2870,7 +3021,7 @@ final class AgentProviderResponseCommandTests: XCTestCase {
         func install(on session: AgentTabSession, receipt: CodexServerRequestReceipt = .fixture(.int(1)), id: UUID? = UUID()) -> UUID {
             switch self {
             case .approval:
-                session.pendingApproval = .init(id: id, requestID: .codex(receipt), method: "item/commandExecution/requestApproval", kind: .commandExecution, threadID: "thread", turnID: "turn", itemID: "item")
+                session.enqueuePendingApproval(.init(id: id, requestID: .codex(receipt), method: "item/commandExecution/requestApproval", kind: .commandExecution, threadID: "thread", turnID: "turn", itemID: "item"))
             case .permissions:
                 session.pendingPermissionsRequest = .init(id: id, receipt: receipt, method: "item/permissions/requestApproval", threadID: "thread", turnID: "turn", itemID: "item", cwd: "/tmp", permissionsJSON: "{}")
             case .elicitation:

@@ -69,13 +69,103 @@ public struct Tool: Sendable {
     }
 }
 
+enum MCPCanonicalToolSchemaCache {
+    private static let schemasByName: [String: JSONSchema] = {
+        var result: [String: JSONSchema] = [:]
+        result.reserveCapacity(MCPDomainCanonicalToolDefinitions.definitions.count)
+        for definition in MCPDomainCanonicalToolDefinitions.definitions {
+            guard let schema = try? schema(from: definition.inputSchema) else { continue }
+            result[definition.name] = schema
+        }
+        return result
+    }()
+
+    /// All entry points join one process-wide task. Only creating the task is synchronous
+    /// so a main-actor consumer never waits on the catalog's static initializer (REPOPROMPT-1GW).
+    private static let preparation = Task.detached(priority: .utility) {
+        _ = MCPDomainCanonicalToolDefinitions.warmUp()
+        _ = schemasByName.count
+    }
+
+    static func startPreparing() {
+        _ = preparation
+    }
+
+    #if DEBUG
+        @TaskLocal static var beforeFirstUseForTesting: (@Sendable () async -> Void)?
+    #endif
+
+    static func prepareForUse() async {
+        await preparation.value
+        #if DEBUG
+            await beforeFirstUseForTesting?()
+        #endif
+    }
+
+    static func schema(for definition: MCPDomainToolDefinition) throws -> JSONSchema {
+        if let canonical = MCPDomainCanonicalToolDefinitions.definition(named: definition.name),
+           canonical.inputSchema == definition.inputSchema,
+           let cached = schemasByName[definition.name]
+        {
+            return cached
+        }
+        return try schema(from: definition.inputSchema)
+    }
+
+    static func canonicalDefinitionAndSchema(named name: String) -> (MCPDomainToolDefinition, JSONSchema) {
+        guard let definition = MCPDomainCanonicalToolDefinitions.definition(named: name) else {
+            preconditionFailure("Missing canonical MCP tool definition for '\(name)'")
+        }
+        if let cached = schemasByName[name] {
+            return (definition, cached)
+        }
+        do {
+            let schema = try schema(for: definition)
+            return (definition, schema)
+        } catch {
+            preconditionFailure("Canonical MCP schema for '\(name)' failed to convert to JSONSchema: \(error)")
+        }
+    }
+}
+
 extension Tool {
+    /// Builds a tool directly from its canonical definition in `MCPDomainCanonicalToolDefinitions`.
+    init(
+        canonicalName: String,
+        implementation: @Sendable @escaping ([String: Value]) async throws -> some Encodable
+    ) {
+        let (definition, schema) = MCPCanonicalToolSchemaCache.canonicalDefinitionAndSchema(named: canonicalName)
+        self.init(
+            name: definition.name,
+            description: definition.description,
+            inputSchema: schema,
+            annotations: definition.annotations.mcpAnnotations,
+            isEnabledByDefault: definition.isEnabledByDefault,
+            implementation: implementation
+        )
+    }
+
+    /// Builds a `Value`-returning tool directly from its canonical definition in `MCPDomainCanonicalToolDefinitions`.
+    init(
+        canonicalName: String,
+        returnsValue implementation: @Sendable @escaping ([String: Value]) async throws -> Value
+    ) {
+        let (definition, schema) = MCPCanonicalToolSchemaCache.canonicalDefinitionAndSchema(named: canonicalName)
+        self.init(
+            name: definition.name,
+            description: definition.description,
+            inputSchema: schema,
+            annotations: definition.annotations.mcpAnnotations,
+            isEnabledByDefault: definition.isEnabledByDefault,
+            returnsValue: implementation
+        )
+    }
+
     /// Reprojects canonical schema metadata without adding another execution wrapper.
     /// The supplied tool already owns the app `runTool` envelope.
     init(canonicalizing implementation: Tool) throws {
         let binding = try implementation.domainBinding()
-        let schemaData = try JSONEncoder().encode(binding.definition.inputSchema)
-        let schema = try JSONDecoder().decode(JSONSchema.self, from: schemaData)
+        let schema = try MCPCanonicalToolSchemaCache.schema(for: binding.definition)
         self.init(
             name: binding.definition.name,
             description: binding.definition.description,
@@ -89,8 +179,7 @@ extension Tool {
     }
 
     init(domainBinding: MCPDomainToolBinding) throws {
-        let schemaData = try JSONEncoder().encode(domainBinding.definition.inputSchema)
-        let schema = try JSONDecoder().decode(JSONSchema.self, from: schemaData)
+        let schema = try MCPCanonicalToolSchemaCache.schema(for: domainBinding.definition)
         self.init(
             name: domainBinding.definition.name,
             description: domainBinding.definition.description,
@@ -108,8 +197,7 @@ extension Tool {
         domainBinding: MCPDomainToolBinding,
         runtime: MCPAppToolBinder
     ) throws {
-        let schemaData = try JSONEncoder().encode(domainBinding.definition.inputSchema)
-        let schema = try JSONDecoder().decode(JSONSchema.self, from: schemaData)
+        let schema = try MCPCanonicalToolSchemaCache.schema(for: domainBinding.definition)
         self = runtime.tool(
             name: domainBinding.definition.name,
             freshnessPolicy: .providerManaged,

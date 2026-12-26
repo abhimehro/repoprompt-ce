@@ -31,7 +31,7 @@ final class CodexDiscoveredEffortTests: XCTestCase {
 
     func testUltrafastAppearsOnlyAfterCapabilityRefreshAndPreservesRequestSelection() throws {
         let tier = CodexModelServiceTier(id: "ultrafast", name: "Ultrafast", description: "Account speed tier")
-        for id in ["gpt-6-astra", "gpt-6.1-sol", "future-model"] {
+        for id in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "future-model"] {
             let without = CodexDynamicModelRecord(
                 id: id, model: id, displayName: id, description: "", isDefault: true,
                 supportedReasoningEfforts: [.init(reasoningEffort: "max", description: "")],
@@ -70,6 +70,34 @@ final class CodexDiscoveredEffortTests: XCTestCase {
             XCTAssertEqual(selection.cliModelArgs, ["--model", "gpt-future"], option.id)
             XCTAssertEqual(selection.cliReasoningConfigArgs, ["-c", "model_reasoning_effort=\(effort.rawValue)"], option.id)
         }
+    }
+
+    func testSavedGPTEffortsResolveBeforeCodexDiscovery() {
+        for id in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"] {
+            for effort in ["max", "ultra"] {
+                let selection = CodexModelSpecifier(raw: "\(id)-\(effort)", discoveredRecords: [])
+                XCTAssertEqual(selection.appServerModelParam, id)
+                XCTAssertEqual(selection.appServerEffortParam, effort)
+            }
+        }
+    }
+
+    func testAstraPersistentRoundTripsWithoutOverridingExactIDs() {
+        let id = "gpt-6.3-astra"
+        let records = [record(id, efforts: ["low", "max", "ultra", "persistent"])]
+        let options = CodexDynamicModelMapper.options(from: records)
+        XCTAssertTrue(options.contains { $0.id == "gpt-6.3-astra-persistent" && $0.reasoningEffort == .persistent })
+        for catalog in [records, []] {
+            let saved = CodexModelSpecifier(raw: "gpt-6.3-astra-fast-persistent", discoveredRecords: catalog)
+            XCTAssertEqual(saved.appServerModelParam, id)
+            XCTAssertEqual(saved.appServerEffortParam, "persistent")
+            XCTAssertEqual(saved.appServerServiceTierParam, "fast")
+        }
+        let literal = "gpt-6.3-astra-persistent"
+        let collision = records + [record(literal, efforts: ["high"])]
+        XCTAssertNil(CodexModelSpecifier(raw: literal, discoveredRecords: collision).reasoningEffort)
+        XCTAssertFalse(CodexDynamicModelMapper.options(from: collision).contains { $0.id == literal })
+        XCTAssertNil(CodexModelSpecifier(raw: "gpt-6.2-astra-persistent", discoveredRecords: []).reasoningEffort)
     }
 
     func testOnlyAdvertisedExtendedEffortsAreDecoded() {

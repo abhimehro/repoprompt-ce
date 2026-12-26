@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
 /// Owns startup orchestration and its exact-object lifetime. Composition supplies the existing
@@ -21,6 +22,7 @@ final class AgentSessionRunStartRuntime {
         let initialThreadInput: (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
         let composition: () -> AgentModeRunComposition
         var hostResources: AgentSessionHostStartupResources?
+        var captureVisualProviderLaunchInput: ((AgentSessionRuntimeStore.Command) throws -> AgentProviderLaunchInput)?
         var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .beforeSkillExpansion
         #if DEBUG
             var test_startOverride: ((AgentTabSession, String, String) async -> Bool)?
@@ -40,6 +42,7 @@ final class AgentSessionRunStartRuntime {
         attachments: [AgentFileAttachment] = [],
         taggedFileAttachments: [AgentTaggedFileAttachment] = [],
         codexFallbackContext: AgentTabSession.CodexFallbackSubmissionContext? = nil,
+        appliedWorkflow: AgentWorkflowDefinition? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         directStartOptions: AgentDirectRunStartOptions = .default,
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
@@ -60,6 +63,14 @@ final class AgentSessionRunStartRuntime {
               !owner.isRetiring, !owner.hasReleasedWriterClaims,
               let originalMembership = owner.membership(of: session) else { return nil }
         defer { withExtendedLifetime(owner) {} }
+        func overflowInputIsAllowed() -> Bool {
+            !session.pendingHandoff.awaitsLocalClaudeOverflowInput || directStartOptions.localComposerCandidate != nil
+        }
+        guard overflowInputIsAllowed() else {
+            let message = "Send a new message in the composer to continue the fresh Claude conversation."
+            startOutcome?.recordStartFailure(message: message)
+            return .failed(message: message)
+        }
         let tabID = session.tabID
         var writer: AgentSessionRuntimeStore.Writer?
         if let sessionID = session.activeAgentSessionID {
@@ -89,7 +100,11 @@ final class AgentSessionRunStartRuntime {
         }
         func isCurrent() -> Bool {
             guard owner.sessions[tabID] === session, !owner.isRetiring, !owner.hasReleasedWriterClaims,
-                  resourcesAreCurrent() else { return false }
+                  overflowInputIsAllowed(), resourcesAreCurrent(), startOutcome?.allowsStartup() != false else { return false }
+            if let id = session.activeAgentSessionID,
+               AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: id)
+               || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id)
+            { return false }
             if let writer { return writer.isCurrent }
             // A blank draft has no persistent Writer yet. Its slot still has exact provenance:
             // preparation must not adopt a remove/re-add of the same unbound object.
@@ -110,7 +125,10 @@ final class AgentSessionRunStartRuntime {
             startOutcome?.recordStartFailure(message: "This scheduled run was cancelled by Stop.")
             return nil
         }
-        func periodicStartIsCurrent() -> Bool {
+        func wakeStartIsCurrent() -> Bool {
+            if let wakeID = directStartOptions.laneUpdateWakeID {
+                return directStartOptions.periodicWakeID == nil && links.linkedWakeStartIsCurrent(session, wakeID: wakeID)
+            }
             guard let wakeID = directStartOptions.periodicWakeID else { return true }
             guard directStartOptions.laneUpdateWakeID == nil,
                   let attempt = session.oversight.pendingAutoWake,
@@ -121,15 +139,15 @@ final class AgentSessionRunStartRuntime {
                   links.agentSessionLinkPeriodicPreparationIsUnblocked(session) else { return false }
             return true
         }
-        guard periodicStartIsCurrent() else { return nil }
+        guard wakeStartIsCurrent() else { return nil }
         let originalStopFence = directStartOptions.stopFence ?? AgentRunStartStopFence(session: session)
         /// One async host-resource admission boundary. Resource currency does not authorize a
         /// writer or scheduled turn: recheck all originating facts after the authority hop.
         func admitHostResources(_ fence: AgentRunStartStopFence) async -> Bool {
             guard let resources = environment.hostResources else { return true }
-            guard !Task.isCancelled, isCurrent(), periodicStartIsCurrent(), fence.permitsStart(of: session) else { return false }
+            guard !Task.isCancelled, isCurrent(), wakeStartIsCurrent(), fence.permitsStart(of: session) else { return false }
             guard await resources.validate() else { return false }
-            return !Task.isCancelled && isCurrent() && periodicStartIsCurrent() && fence.permitsStart(of: session)
+            return !Task.isCancelled && isCurrent() && wakeStartIsCurrent() && fence.permitsStart(of: session)
         }
         guard await admitHostResources(originalStopFence) else { return nil }
         var preparedClaudeEvents: ClaudeAttemptEventReservation?
@@ -140,15 +158,17 @@ final class AgentSessionRunStartRuntime {
                 preparedClaudeEvents.listener.terminalPublished(for: preparedClaudeEvents.subscription)
             }
         }
-        func recordClaudeStartRefusal() {
-            let message = ClaudeAgentModeCoordinator.inputNotSentMessage
+        func refuseClaudeStart() -> CodexAgentModeCoordinator.NativeSendOutcome? {
+            let message = attachments.isEmpty ? ClaudeCoordinatorPolicy.inputNotSentMessage : AgentSessionAttachmentRuntime.activeSendRefusalMessage
             startOutcome?.recordStartFailure(message: message)
+            if !attachments.isEmpty { return .preDispatchRejected(message: message) }
             if directStartOptions.localComposerCandidate != nil {
                 session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
                 session.isDirty = true
                 owner.persistence.scheduleSave(for: session)
                 owner.presentation.requestUIRefresh(for: session, urgent: true)
             }
+            return nil
         }
         if session.selectedAgent.usesClaudeNativeRuntime, session.claudeController != nil {
             // Reserve before host preparation suspends. If adoption already won preparation,
@@ -165,11 +185,11 @@ final class AgentSessionRunStartRuntime {
             // The resource authority hop can admit a new provider adoption. Do not reserve
             // events or steer through that operation's preparation ownership.
             guard claudeCoordinator.pendingProviderAdoption(for: session) == nil else {
-                recordClaudeStartRefusal()
-                return nil
+                return refuseClaudeStart()
             }
             if session.runState.isActive {
-                guard let writer, case .success = writer.admitCommand(), let execution = owner.execution,
+                guard attachments.isEmpty || (!session.terminalCommitInProgress && (session.runState == .running || session.runState == .waitingForApproval)),
+                      let writer, case .success = writer.admitCommand(), let execution = owner.execution,
                       session.activeRunOwnership.map({ session.claudeTerminalAnchor?.0 == $0 }) == true,
                       directStartOptions.localComposerCandidate != nil,
                       directStartOptions.periodicWakeID == nil, directStartOptions.laneUpdateWakeID == nil,
@@ -177,8 +197,7 @@ final class AgentSessionRunStartRuntime {
                       !directStartOptions.skipsUserAugmentation, !directStartOptions.ignoresPendingHandoff,
                       codexFallbackContext == nil
                 else {
-                    recordClaudeStartRefusal()
-                    return nil
+                    return refuseClaudeStart()
                 }
                 let existingItem = directStartOptions.initialUserItemID.flatMap { id in session.items.first { $0.id == id } }
                 let userItem = existingItem ?? AgentChatItem.user(initialMessage, sequenceIndex: session.nextSequenceIndex)
@@ -191,10 +210,12 @@ final class AgentSessionRunStartRuntime {
                     draftText: directStartOptions.restorationDraftText ?? initialMessage, userItem: userItem,
                     localComposerCandidate: directStartOptions.localComposerCandidate,
                     skipsSlashExpansion: directStartOptions.skipsSlashExpansion,
-                    providerTaggedFiles: taggedFileAttachments
+                    providerTaggedFiles: taggedFileAttachments,
+                    accepted: {
+                        owner.usage.enqueueUserTurnEstimate(message: initialMessage, attachments: attachments, for: session)
+                    }
                 ) else {
-                    recordClaudeStartRefusal()
-                    return nil
+                    return refuseClaudeStart()
                 }
                 candidateTransferred = true
                 startOutcome?.recordAccepted()
@@ -205,8 +226,7 @@ final class AgentSessionRunStartRuntime {
             }
             if session.claudeController != nil {
                 guard let reservation = claudeCoordinator.reserveEventsForHostPreparation(for: session) else {
-                    recordClaudeStartRefusal()
-                    return nil
+                    return refuseClaudeStart()
                 }
                 preparedClaudeEvents = reservation
             }
@@ -261,7 +281,7 @@ final class AgentSessionRunStartRuntime {
             return nil
         }
         await environment.prepareSession(session)
-        guard periodicStartIsCurrent(), stopFence.permitsStart(of: session), isCurrent(),
+        guard wakeStartIsCurrent(), stopFence.permitsStart(of: session), isCurrent(),
               session.operationAdmissionFailureMessage == nil,
               case let .success(command) = writer.admitCommand() else { return nil }
         // The one provider-neutral fence for an automatic lane-update turn, placed here because this
@@ -287,13 +307,32 @@ final class AgentSessionRunStartRuntime {
                 return nil
             }
         }
+        let visualLaunchInput: AgentProviderLaunchInput?
+        do {
+            if environment.hostResources == nil, directStartOptions.externalInputFence != nil {
+                guard let captured = try environment.captureVisualProviderLaunchInput?(command) else {
+                    throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+                }
+                visualLaunchInput = captured
+            } else {
+                visualLaunchInput = nil
+            }
+        } catch {
+            startOutcome?.recordStartFailure(message: "The originating provider launch resources are no longer available.")
+            return nil
+        }
         var inputSources = providerSwitchPreparation?.inputSources ?? []
         func inputIsCurrent() -> Bool {
-            command.isCurrent && resourcesAreCurrent() && stopFence.permitsStart(of: session) && periodicStartIsCurrent()
+            startOutcome?.allowsStartup() != false && command.isCurrent && resourcesAreCurrent()
+                && stopFence.permitsStart(of: session) && wakeStartIsCurrent()
+                && directStartOptions.externalInputFence?.isCurrent() != false && visualLaunchInput?.isCurrent(for: session) != false
                 && inputSources.allSatisfy { $0.isCurrent() }
         }
         func runInputIsCurrent() -> Bool {
-            periodicStartIsCurrent() && stopFence.permitsStart(of: session) && command.isCurrent && resourcesAreCurrent()
+            startOutcome?.allowsStartup() != false
+                && directStartOptions.providerControlCommand?.claudeWakeCompaction?.isCurrent(for: session) != false
+                && wakeStartIsCurrent() && stopFence.permitsStart(of: session) && command.isCurrent && resourcesAreCurrent()
+                && directStartOptions.externalInputFence?.isCurrent() != false && visualLaunchInput?.isCurrent(for: session) != false
                 && session.operationAdmissionFailureMessage == nil && inputSources.allSatisfy { $0.isCurrent() }
         }
         guard await owner.mcp.prepareWaitTrackingForRunStart(session: session, stopFence: stopFence) else { return nil }
@@ -304,6 +343,7 @@ final class AgentSessionRunStartRuntime {
         // the rendered lane claim the supplement path attaches.
         let switchMessages: (user: String, initial: String)?
         if session.pendingHandoff.providerSwitchDelivery != nil {
+            guard directStartOptions.providerControlCommand?.claudeWakeCompaction == nil else { return nil }
             switchMessages = await links.prepareProviderSwitchHandoverForSend(providerSwitchPreparation, session: session, stopFence: stopFence)
             guard inputIsCurrent() else { return nil }
             guard switchMessages != nil else {
@@ -336,6 +376,11 @@ final class AgentSessionRunStartRuntime {
                 )
             }
             guard inputIsCurrent() else { return nil }
+            if directStartOptions.requiresCompleteTaggedFiles, !taggedFileFailures.isEmpty {
+                let message = taggedFileFailures.map(\.message).joined(separator: "\n")
+                startOutcome?.recordStartFailure(message: message)
+                return .failed(message: message)
+            }
             // A provider control command is exactly its fixed native text: prepending initial-thread
             // context would make it ordinary prose the provider no longer recognizes as a command.
             initialMessageForRun = if let switchMessages { switchMessages.initial } else { directStartOptions.providerControlCommand != nil
@@ -366,7 +411,8 @@ final class AgentSessionRunStartRuntime {
                 origin: context.origin,
                 dispatchTicket: context.dispatchTicket,
                 stopFence: context.stopFence ?? stopFence,
-                isLocalUserInput: context.isLocalUserInput
+                isLocalUserInput: context.isLocalUserInput,
+                externalInputFence: context.externalInputFence ?? directStartOptions.externalInputFence
             )
         }
 
@@ -381,23 +427,46 @@ final class AgentSessionRunStartRuntime {
         guard runInputIsCurrent() else { return nil }
         let providerLaunchInput: AgentProviderLaunchInput?
         do {
-            providerLaunchInput = try await environment.hostResources?.captureProviderLaunchInput(for: command).retainingInputSources(inputSources)
+            let captured: AgentProviderLaunchInput? = if let resources = environment.hostResources {
+                try await resources.captureProviderLaunchInput(for: command, inputSources: inputSources)
+            } else {
+                visualLaunchInput?.retainingInputSources(inputSources)
+            }
+            providerLaunchInput = captured?.retainingDispatchAuthority(
+                directStartOptions.externalInputFence, observation: startOutcome?.dispatchObservation
+            )
+            if directStartOptions.externalInputFence != nil, providerLaunchInput == nil {
+                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+            }
         } catch {
             startOutcome?.recordStartFailure(message: "The originating provider launch resources are no longer available.")
             return nil
         }
-        guard await admitHostResources(stopFence), runInputIsCurrent() else { return nil }
-        for source in inputSources {
-            guard await source.validate(), runInputIsCurrent() else { return nil }
+        guard isCurrent(), runInputIsCurrent() else { return nil }
+        if providerLaunchInput == nil {
+            for source in inputSources {
+                guard await source.validate(), runInputIsCurrent() else { return nil }
+            }
+        }
+        // Preparation suspends after the only Claude handoff above. A new owner must
+        // not turn a fresh file-bearing start into an unrelated follow-up.
+        if !attachments.isEmpty, session.selectedAgent != .codexExec,
+           session.runState.isActive || session.activeRunOwnership != nil || session.terminalCommitInProgress
+        {
+            let message = AgentSessionAttachmentRuntime.activeSendRefusalMessage
+            startOutcome?.recordStartFailure(message: message)
+            return .preDispatchRejected(message: message)
         }
         guard preparedClaudeEvents?.listener.isCurrent() != false else {
-            recordClaudeStartRefusal()
-            return nil
+            return refuseClaudeStart()
         }
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
         candidateTransferred = true
         claudeEventsTransferred = true
-        return await environment.composition().startRun(
+        let wasActiveBeforeStart = session.runState.isActive
+        let startedAt = Date()
+        let outcomeRecorder = startOutcome ?? AgentRunStartOutcomeRecorder()
+        let outcome = await environment.composition().startRun(
             tabID: tabID,
             session: session,
             origin: command,
@@ -409,12 +478,22 @@ final class AgentSessionRunStartRuntime {
             autoEffortSelection: autoEffortSelection,
             providerControlCommand: directStartOptions.providerControlCommand,
             selfCompactDispatchID: directStartOptions.selfCompactDispatchID,
-            startOutcome: startOutcome,
+            startOutcome: outcomeRecorder,
             stopFence: stopFence,
             localComposerCandidate: directStartOptions.localComposerCandidate,
             initialUserItemID: directStartOptions.initialUserItemID,
             preparedClaudeEvents: preparedClaudeEvents
         )
+        if writer.isCurrent, session.recordRunMetadataIfAccepted(
+            wasActiveBeforeStart: wasActiveBeforeStart,
+            dispatchAccepted: outcomeRecorder.outcome.didStart,
+            workflow: appliedWorkflow,
+            startedAt: startedAt
+        ) {
+            owner.presentation.bindingChanged(session)
+            owner.persistence.scheduleSave(for: session)
+        }
+        return outcome
     }
 
     /// Accepted steering has a runtime-owned producer even when its presentation detaches.
@@ -432,10 +511,22 @@ final class AgentSessionRunStartRuntime {
               !owner.hasReleasedWriterClaims else { return false }
         // Claude Code preserves draft text and wakes current MCP waiters as soon
         // as the local steering request is accepted, then sends after MCP tools idle.
+        let deliveryMode: AgentTabSession.ClaudeSteeringDeliveryMode =
+            if session.selectedAgent.usesClaudeNativeRuntime,
+            session.runState == .running || session.runState == .waitingForApproval,
+            session.runID != nil,
+            session.activeRunAttemptID != nil,
+            let controller = session.claudeController,
+            session.supportsClaudeCooperativeSteeringForCurrentController {
+                .cooperativeNext(controllerID: ObjectIdentifier(controller as AnyObject))
+            } else {
+                .legacyInterrupt
+            }
         let steering = AgentTabSession.ClaudeSteeringInstruction(
             id: UUID(),
             targetRunID: session.runID,
             targetRunAttemptID: session.activeRunAttemptID,
+            deliveryMode: deliveryMode,
             providerText: wrappedText,
             attachments: attachments,
             taggedFileAttachments: taggedFiles,
@@ -450,14 +541,17 @@ final class AgentSessionRunStartRuntime {
         session.pendingClaudeSteeringInstructions.append(steering)
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         accepted?()
-        service.protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: steering.id)
+        if steering.isCooperative, let attemptID = steering.targetRunAttemptID {
+            session.acquireClaudeCooperativeSettlementHold(id: steering.id, attemptID: attemptID)
+        } else {
+            service.protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: steering.id)
+        }
         Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingClaudeSteeringInstructions.count) mcpDispatch=\(session.isMCPInstructionDispatchInProgress)")
         guard !session.isMCPInstructionDispatchInProgress else {
             Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering flush owned by MCP dispatch tab=\(session.tabID) queue=\(session.pendingClaudeSteeringInstructions.count)")
             return true
         }
-        Task { [owner, service] in
-            defer { withExtendedLifetime(owner) {} }
+        owner.retainMessageEffect(for: session) {
             _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
         }
         return true

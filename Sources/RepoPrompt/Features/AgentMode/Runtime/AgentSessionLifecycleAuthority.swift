@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
 import OSLog
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 /// Single decision authority for Agent compose-tab/session identity transitions.
 ///
@@ -16,6 +18,32 @@ struct AgentProvisionalAdmissionIdentity: Equatable, Hashable {
 }
 
 final class AgentProvisionalAdmissionClaim: Equatable {
+    struct EmptyTabRestore: Hashable {
+        struct Rename: Hashable {
+            let applied: String
+            let original: String
+        }
+
+        var wasForegroundDraft = false
+        var rename: Rename?
+
+        func apply(to tab: inout ComposeTabState) {
+            tab.activeAgentSessionID = nil
+            tab.isForegroundAgentDraft = wasForegroundDraft
+            if let rename, tab.name == rename.applied { tab.name = rename.original }
+        }
+    }
+
+    enum RecoveryMutation: Hashable {
+        case removeTab
+        case clearBinding(EmptyTabRestore)
+
+        var isClearBinding: Bool {
+            if case .clearBinding = self { return true }
+            return false
+        }
+    }
+
     enum State: Equatable {
         case provisional
         case recoveringWorkspace
@@ -28,6 +56,23 @@ final class AgentProvisionalAdmissionClaim: Equatable {
     let identity: AgentProvisionalAdmissionIdentity
     @MainActor
     private(set) var state: State = .provisional
+
+    /// A reused tab survives discard. Retain its exact compensation across retries.
+    @MainActor
+    private(set) var recoveryMutation: RecoveryMutation = .removeTab
+
+    @MainActor
+    func retainExistingTabBinding(wasForegroundDraft: Bool = false) {
+        guard state == .provisional else { return }
+        recoveryMutation = .clearBinding(.init(wasForegroundDraft: wasForegroundDraft))
+    }
+
+    @MainActor
+    func retainProvisionalRename(applied: String, original: String) {
+        guard state == .provisional, case var .clearBinding(restore) = recoveryMutation else { return }
+        restore.rename = .init(applied: applied, original: original)
+        recoveryMutation = .clearBinding(restore)
+    }
 
     init(identity: AgentProvisionalAdmissionIdentity) {
         self.identity = identity
@@ -116,6 +161,9 @@ final class AgentSessionLifecycleAuthority {
         let isActive: Bool
         let isPinned: Bool
         let hasActiveRun: Bool
+        /// Only the presenting window can adopt writes to a live independent-host carrier.
+        var hostContextWrites: HostContextWrites?
+        var presentedHostPrompt: String?
 
         var isProtected: Bool {
             isLive || isPinned
@@ -125,6 +173,14 @@ final class AgentSessionLifecycleAuthority {
     struct MutationTarget: Equatable {
         let tabID: UUID
         let identity: Identity?
+        let workspaceID: UUID?
+
+        /// An unbound tab has no lifecycle identity yet. Retain the workspace that resolved it.
+        init(tabID: UUID, identity: Identity?, unboundWorkspaceID: UUID? = nil) {
+            self.tabID = tabID
+            self.identity = identity
+            workspaceID = identity?.workspaceID ?? unboundWorkspaceID
+        }
     }
 
     enum CallerCategory: String {
@@ -204,6 +260,10 @@ final class AgentSessionLifecycleAuthority {
         let protectedClaimCount: Int
         /// Newly owed dirty/diagnostic notifications, not all applied repairs.
         let newlyRequiredRepairWorkspaceIDs: Set<UUID>
+        /// Host commits this projection carried through; their owners consume them exactly once.
+        var adoptedHostContextCommitIDs: Set<UUID> = []
+        /// The window mirrors only the fields this write changed, if they still match.
+        var adoptedHostContextTabs: [WorkspaceSelectionIdentity: HostContextCommit] = [:]
     }
 
     enum ProjectionRepairBaseline: Equatable {
@@ -214,12 +274,10 @@ final class AgentSessionLifecycleAuthority {
     private struct ProjectionTabState: Equatable {
         let composeTabs: [ComposeTabState]
         let stashedTabs: [StashedTab]
-        let activeComposeTabID: UUID?
 
         init(_ workspace: WorkspaceModel) {
             composeTabs = workspace.composeTabs
             stashedTabs = workspace.stashedTabs
-            activeComposeTabID = workspace.activeComposeTabID
         }
     }
 
@@ -297,7 +355,7 @@ final class AgentSessionLifecycleAuthority {
     ) -> DurableAdmissionDecision {
         let hasCanonicalCommit = switch receipt.commitEvidence {
         case .none: false
-        case .canonicalWorking, .saved: true
+        case .canonicalWorking, .journaled, .saved: true
         }
         let durabilityRequiresRecovery = hasCanonicalCommit || {
             if case .persisted = receipt.outcome { return true }
@@ -323,8 +381,8 @@ final class AgentSessionLifecycleAuthority {
         }
 
         switch receipt.commitEvidence {
-        case .saved:
-            // Exact canonical/disk evidence wins over a lost or cancelled save response.
+        case .saved, .journaled:
+            // The publisher proved durable placement of this exact carrier.
             return .commit
         case .canonicalWorking:
             return .recoverWorkspace(.workspacePersistenceRejected)
@@ -397,6 +455,8 @@ final class AgentSessionLifecycleAuthority {
         var protectedWorkspaceIDs = Set<UUID>()
         var protectedClaimCount = 0
         var newlyRequiredRepairWorkspaceIDs = Set<UUID>()
+        var adoptedHostContextCommitIDs = Set<UUID>()
+        var adoptedHostContextTabs: [WorkspaceSelectionIdentity: HostContextCommit] = [:]
 
         for (workspaceID, workspaceClaims) in claimsByWorkspace {
             guard let currentWorkspace = currentByID[workspaceID] else { continue }
@@ -464,6 +524,7 @@ final class AgentSessionLifecycleAuthority {
                 }
             }
             indexTabs()
+            var preservedTabsByID: [UUID: ComposeTabState] = [:]
             for claim in workspaceClaims {
                 let tabID = claim.identity.tabID
                 if let sessionID = claim.identity.sessionID {
@@ -480,11 +541,34 @@ final class AgentSessionLifecycleAuthority {
                     if let previousSessionID = next.composeTabs[index].activeAgentSessionID {
                         sessionCarriers[previousSessionID]?.remove(index)
                     }
-                    next.composeTabs[index] = claim.tab
-                    if let sessionID = claim.tab.activeAgentSessionID {
+                    var preserved = claim.tab
+                    let canonical = next.composeTabs[index]
+                    if let commit = claim.hostContextWrites?.matching(canonical),
+                       commit.after.sessionID == claim.identity.sessionID,
+                       preserved.activeAgentSessionID == claim.identity.sessionID
+                    {
+                        // The editor may have advanced since the last model capture.
+                        if let livePrompt = claim.presentedHostPrompt, preserved.promptText == commit.before.promptText {
+                            preserved.promptText = livePrompt
+                        }
+                        preserved = commit.applying(to: preserved)
+                        preserved.lastModified = max(preserved.lastModified, canonical.lastModified)
+                        adoptedHostContextCommitIDs.insert(commit.id)
+                        adoptedHostContextTabs[WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)] = commit
+                    }
+                    // A set_status rename may share the same projection as a selection write.
+                    if preserved.hasDefaultName, !canonical.hasDefaultName,
+                       canonical.activeAgentSessionID == claim.identity.sessionID
+                    {
+                        preserved.name = canonical.name
+                        preserved.lastModified = max(preserved.lastModified, canonical.lastModified)
+                    }
+                    preservedTabsByID[tabID] = preserved
+                    next.composeTabs[index] = preserved
+                    if let sessionID = preserved.activeAgentSessionID {
                         sessionCarriers[sessionID, default: []].insert(index)
                     }
-                    if claim.tab.id != tabID { indexTabs() }
+                    if preserved.id != tabID { indexTabs() }
                 } else if let localIndex = currentIndicesByID[tabID] {
                     next.composeTabs.insert(claim.tab, at: min(localIndex, next.composeTabs.count))
                     // Structural repair shifts positions; ordinary overlays never rebuild.
@@ -499,20 +583,14 @@ final class AgentSessionLifecycleAuthority {
                 }
             }
 
-            if let activeTabID = currentWorkspace.activeComposeTabID,
-               protectedTabIDs.contains(activeTabID)
-            {
-                next.activeComposeTabID = activeTabID
-            }
-
             guard next != previous else { continue }
             reconciled[projectedIndex] = next
             protectedWorkspaceIDs.insert(workspaceID)
             let changedClaims = workspaceClaims.filter { claim in
                 let previousTab = previousTabsByID[claim.identity.tabID]
-                return previousTab != claim.tab
+                let expectedTab = preservedTabsByID[claim.identity.tabID] ?? claim.tab
+                return previousTab != expectedTab
                     || previousStashedTabIDs.contains(claim.identity.tabID)
-                    || (claim.isActive && previous.activeComposeTabID != claim.identity.tabID)
             }
             protectedClaimCount += changedClaims.count
             if requiresRepairNotification(
@@ -533,7 +611,9 @@ final class AgentSessionLifecycleAuthority {
             workspaces: reconciled,
             protectedWorkspaceIDs: protectedWorkspaceIDs,
             protectedClaimCount: protectedClaimCount,
-            newlyRequiredRepairWorkspaceIDs: newlyRequiredRepairWorkspaceIDs
+            newlyRequiredRepairWorkspaceIDs: newlyRequiredRepairWorkspaceIDs,
+            adoptedHostContextCommitIDs: adoptedHostContextCommitIDs,
+            adoptedHostContextTabs: adoptedHostContextTabs
         )
     }
 

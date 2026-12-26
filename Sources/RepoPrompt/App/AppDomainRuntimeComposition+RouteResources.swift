@@ -30,6 +30,32 @@ extension AppDomainRuntimeComposition {
         if independentRouteOwners[key]?.isEmpty == true { independentRouteOwners.removeValue(forKey: key) }
     }
 
+    /// The synchronous owner fence used when checking a previously registered provider route.
+    @MainActor
+    func hasRecordedRouteResources(_ owner: MCPHostRouteResources, in runtime: MCPDomainRuntime) -> Bool {
+        independentRouteOwners[ObjectIdentifier(runtime)]?[owner.identity.routeID]?.owner === owner
+    }
+
+    @MainActor
+    func liveIndependentRouteOwners() async -> [MCPHostRouteResources] {
+        let runtime = runtime
+        let key = ObjectIdentifier(runtime)
+        guard let entries = independentRouteOwners[key] else { return [] }
+        for (id, entry) in entries where entry.owner == nil {
+            independentRouteOwners[key]?.removeValue(forKey: id)
+        }
+        guard let remaining = independentRouteOwners[key], !remaining.isEmpty else {
+            independentRouteOwners.removeValue(forKey: key)
+            return []
+        }
+        let descriptors = await runtime.routingCoordinator.windowDescriptors(for: Array(remaining.keys))
+        return descriptors.compactMap { descriptor in
+            guard !descriptor.isClosing, let owner = independentRouteOwners[key]?[descriptor.windowID]?.owner,
+                  !owner.isClosing, owner.descriptor?.generation == descriptor.generation else { return nil }
+            return owner
+        }
+    }
+
     /// Resolve only an independently registered route. No window, writer, catalog or admission
     /// is manufactured by this index, and a stale owner cannot win against the domain generation.
     @MainActor

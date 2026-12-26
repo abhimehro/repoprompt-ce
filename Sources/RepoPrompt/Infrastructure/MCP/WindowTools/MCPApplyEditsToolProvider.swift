@@ -1,7 +1,7 @@
 import Foundation
-import JSONSchema
 import MCP
-import Ontology
+import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptShared
 import RepoPromptWorkspaceContext
@@ -36,7 +36,26 @@ enum MCPApplyEditsMissingTargetPolicy {
 final class MCPApplyEditsToolProvider: MCPAppToolProviding {
     let group: MCPAppToolGroup = .applyEdits
 
-    private typealias EditSummary = ToolResultDTOs.EditSummary
+    typealias EditSummary = ToolResultDTOs.EditSummary
+
+    struct ExecutionContext {
+        let metadata: MCPRequestMetadata
+        let workspaceID: UUID?
+        let tabID: UUID
+        let store: WorkspaceFileContextStore
+        let lookup: WorkspaceLookupContext
+        let approvalStore: ApplyEditsApprovalStore
+        let approvalScope: ApplyEditsApprovalScope?
+        var selectionCoordinator: WorkspaceSelectionCoordinator?
+        var capturedSelectedPaths: Set<String>?
+        var requireCurrent: @Sendable () async throws -> Void = {}
+        let selectCreated: (WorkspaceFileRecord?) async -> String?
+    }
+
+    private enum Admission {
+        case admitted(ExecutionContext)
+        case refused(MCPMutationRetryableFailure)
+    }
 
     private let runtime: MCPAppToolBinder
     private typealias Dependencies = (
@@ -52,62 +71,11 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
     }
 
     func buildTools() -> [Tool] {
-        [applyEditsTool()]
-    }
-
-    private func applyEditsTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.applyEdits,
-            freshnessPolicy: .providerManaged,
-            description: """
-            Apply direct file edits. Provide exactly ONE of these three modes:
-
-            **Mode 1: Rewrite** - Replace entire file content
-            `{"path": "file.swift", "rewrite": "new content...", "on_missing": "create"}`
-
-            **Mode 2: Single replacement** - Find and replace text
-            `{"path": "file.swift", "search": "oldCode", "replace": "newCode", "all": true}`
-
-            **Mode 3: Multiple edits** - Apply several replacements
-            `{"path": "file.swift", "edits": [{"search": "old1", "replace": "new1"}, {"search": "old2", "replace": "new2"}]}`
-
-            Note: Modes are mutually exclusive. Providing more than one will result in an error.
-            Existing workspace files use exact, literal-first paths. Reuse the path returned by `read_file`; `<root-alias>//<relative-path>` explicitly selects a root when needed. Approved external read paths are not editable. Missing-file creation accepts contained absolute paths and unqualified relative destinations; explicit `//` paths and resolved display aliases identify existing files only.
-
-            Options: `verbose` (show diff), `on_missing` (for rewrite only: "error" | "create", default: "error")
-            Edits are literal. Use real JSON newlines for multi-line search/replace (not `\\n`). If a match fails, the tool may retry internally with escape decoding.
-            """,
-            annotations: .repoPromptLocalDestructive,
-            inputSchema: .object(
-                properties: [
-                    "path": .string(description: "File path"),
-                    "operation_id": .string(description: "Optional caller-stable correlation ID echoed in applied mutation replies; this does not provide deduplication or replay safety"),
-                    "rewrite": .string(description: "Replace the entire file content with this string"),
-                    "search": .string(description: "Text to find"),
-                    "replace": .string(description: "Replacement text"),
-                    "all": .boolean(description: "Replace all occurrences (default: false)"),
-                    "edits": .array(
-                        description: "Multiple edits",
-                        items: .object(
-                            properties: [
-                                "search": .string(description: "Text to find"),
-                                "replace": .string(description: "Replacement text"),
-                                "all": .boolean(description: "Replace all occurrences (default: false)")
-                            ],
-                            required: ["search", "replace"]
-                        )
-                    ),
-                    "verbose": .boolean(description: "Include diff preview"),
-                    "on_missing": .string(
-                        description: "Behavior when the file is missing (only for `rewrite`)",
-                        enum: ["error", "create"]
-                    )
-                ],
-                required: ["path"]
-            )
-        ) { [self] _, args in
-            try await Value(executeApplyEdits(args: args))
-        }
+        [
+            runtime.canonicalTool(name: MCPWindowToolName.applyEdits, freshnessPolicy: .providerManaged) { [self] _, args in
+                try await Value(executeApplyEdits(args: args))
+            }
+        ]
     }
 
     static func resolveMutationTargetAfterFreshness(
@@ -116,19 +84,96 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         store: WorkspaceFileContextStore,
         timeout: Duration = .seconds(MCPTimeoutPolicy.workspaceFreshnessWaitTimeoutSeconds)
     ) async throws -> WorkspaceExactExistingFileResolution {
-        _ = try await store.awaitAppliedIngressForExplicitRequest(
-            input,
-            namespace: namespace,
-            timeout: timeout
-        )
-        try Task.checkCancellation()
-        let resolution = try await WorkspaceFileMutationService(store: store)
-            .resolveExactExistingFile(input, namespace: namespace)
-        try Task.checkCancellation()
-        return resolution
+        let call = MCPDomainMutationCall.current
+        let effectiveDeadline = call?.preWriteWaitDeadline.clamped(to: timeout)
+            ?? MCPDomainAdmissionDeadline.after(timeout)
+        let span = call?.begin(.targetResolution)
+        func finish(_ outcome: MCPDomainMutationCall.Outcome) {
+            if let call, let span { call.end(span, outcome) }
+        }
+        do {
+            try Task.checkCancellation()
+            try effectiveDeadline.check()
+            _ = try await store.awaitAppliedIngressForExplicitRequest(
+                input,
+                namespace: namespace,
+                timeout: effectiveDeadline.remaining()
+            )
+            try Task.checkCancellation()
+            try effectiveDeadline.check()
+            let resolution = try await withThrowingTaskGroup(
+                of: WorkspaceExactExistingFileResolution.self
+            ) { group in
+                group.addTask {
+                    try await WorkspaceFileMutationService(store: store)
+                        .resolveExactExistingFile(input, namespace: namespace)
+                }
+                group.addTask {
+                    try await effectiveDeadline.waitUntilExpired()
+                }
+                guard let resolved = try await group.next() else {
+                    throw CancellationError()
+                }
+                group.cancelAll()
+                return resolved
+            }
+            try Task.checkCancellation()
+            try effectiveDeadline.check()
+            finish(.completed)
+            return resolution
+        } catch is MCPDomainAdmissionDeadline.Expired {
+            if Task.isCancelled {
+                finish(.cancelled)
+                throw CancellationError()
+            }
+            finish(.expired)
+            throw WorkspaceSeededAuthorityWaitTimeout()
+        } catch is CancellationError {
+            finish(.cancelled)
+            throw CancellationError()
+        } catch {
+            finish(.failed)
+            throw error
+        }
     }
 
     private func executeApplyEdits(args: [String: Value]) async throws -> EditSummary {
+        let dependencies = dependencies
+        return try await Self.execute(args: args, resolve: {
+            let metadata = await dependencies.context.captureRequestMetadata()
+            let (resolved, lookup) = try await dependencies.selection.resolveMutationFileToolContext(metadata, MCPWindowToolName.applyEdits)
+            if let failure = MCPMutationRetryableFailure.unresolvedRouteFailure(for: resolved.snapshot) {
+                return .refused(failure)
+            }
+            let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
+            let purpose: MCPRunPurpose? = if let connectionID = metadata.connectionID {
+                await ServerNetworkManager.shared.runPurpose(for: connectionID)
+            } else { nil }
+            let tabID = try Self.resolveApplyEditsAgentModeTabID(
+                runPurpose: purpose, virtualTabID: resolved.snapshot.tabID, rawTabID: args["_tabID"]?.stringValue,
+                availableTabIDs: Set(dependencies.context.workspaceManager?.activeWorkspace?.composeTabs.map(\.id) ?? [])
+            )
+            let scope = purpose == .agentModeRun ? tabID.map { ApplyEditsApprovalScope(windowID: dependencies.context.windowID, tabID: $0) } : nil
+            return .admitted(.init(
+                metadata: metadata, workspaceID: resolved.snapshot.workspaceID, tabID: resolved.snapshot.tabID,
+                store: store, lookup: lookup, approvalStore: dependencies.context.applyEditsApprovalStore, approvalScope: scope,
+                selectionCoordinator: dependencies.context.selectionCoordinator,
+                selectCreated: { await dependencies.selection.selectCreatedFile($0, resolved, metadata, lookup) }
+            ))
+        }, mapFileError: { await dependencies.context.mapFileManagerErrorToMCP($0, MCPWindowToolName.applyEdits, $1) })
+    }
+
+    static func executeHost(args: [String: Value], context: ExecutionContext) async throws -> Value {
+        try await Value(execute(args: args, resolve: { .admitted(context) }, mapFileError: { error, _ in
+            if case let .fileSystemServiceNotFoundWithContext(message) = error { return MCPError.invalidParams(message) }
+            return MCPError.invalidParams(error.localizedDescription)
+        }))
+    }
+
+    private static func execute(
+        args: [String: Value], resolve: () async throws -> Admission,
+        mapFileError: (FileManagerError, String?) async -> MCPError
+    ) async throws -> EditSummary {
         var requestPath: String? = nil
         do {
             let request = try EditFlowPerf.measure(EditFlowPerf.Stage.ApplyEdits.requestBuild) {
@@ -138,20 +183,18 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             let suppliedOperationID = args["operation_id"]?.stringValue?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let operationID = suppliedOperationID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
-            let metadata = await dependencies.context.captureRequestMetadata()
-            let (resolvedContext, lookupContext) = try await dependencies.selection.resolveMutationFileToolContext(
-                metadata,
-                MCPWindowToolName.applyEdits
-            )
-            if let failure = MCPMutationRetryableFailure.unresolvedRouteFailure(
-                for: resolvedContext.snapshot
-            ) {
-                return Self.retryableFailureSummary(request: request, failure: failure)
+            let context: ExecutionContext
+            switch try await resolve() {
+            case let .admitted(value): context = value
+            case let .refused(failure): return retryableFailureSummary(request: request, failure: failure)
             }
-            if let failure = try await MCPMutationRetryableFailure.mutationScopeFailure(
-                for: lookupContext,
-                store: (dependencies.context.requirePromptVM()).workspaceFileContextStore
-            ) {
+            #if DEBUG
+                let metadata = context.metadata
+            #endif
+            let lookupContext = context.lookup
+            let store = context.store
+            try await context.requireCurrent()
+            if let failure = await MCPMutationRetryableFailure.mutationScopeFailure(for: lookupContext, store: store) {
                 return Self.retryableFailureSummary(request: request, failure: failure)
             }
             let exactInput: WorkspaceExactFileInput
@@ -160,7 +203,6 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             } catch let issue as PathResolutionIssue {
                 throw MCPError.invalidParams(PathResolutionIssueRenderer.message(for: issue))
             }
-            let store = try await MainActor.run { try (dependencies.context.requirePromptVM()).workspaceFileContextStore }
             let roots = await store.rootRefs(scope: lookupContext.rootScope)
             let namespace = lookupContext.exactFileNamespace(storeRoots: roots)
             let resolution: WorkspaceExactExistingFileResolution
@@ -204,30 +246,18 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             let host = WorkspaceFileEditHost(
                 store: store,
                 target: target,
-                selectionCoordinator: dependencies.context.selectionCoordinator,
+                selectionCoordinator: context.selectionCoordinator,
                 lookupRootScope: lookupContext.rootScope,
+                capturedSelectedPaths: context.capturedSelectedPaths,
                 createPathResolutionPolicy: .canonicalAliasFirst,
                 selectCreatedFiles: false,
                 mutationRootMappings: mutationRootMappings,
-                writeReceipt: writeReceipt
+                writeReceipt: writeReceipt,
+                originalReadDeadline: MCPDomainMutationCall.current?.preWriteWaitDeadline
             )
             let service = ApplyEditsService(engine: .default, host: host)
 
-            let runPurpose: MCPRunPurpose? = if let connectionID = metadata.connectionID {
-                await ServerNetworkManager.shared.runPurpose(for: connectionID)
-            } else {
-                nil
-            }
-            let virtualTabID: UUID? = resolvedContext.snapshot.tabID
-            let availableTabIDs = await MainActor.run {
-                Set(dependencies.context.workspaceManager?.activeWorkspace?.composeTabs.map(\.id) ?? [])
-            }
-            let tabID = try Self.resolveApplyEditsAgentModeTabID(
-                runPurpose: runPurpose,
-                virtualTabID: virtualTabID,
-                rawTabID: args["_tabID"]?.stringValue,
-                availableTabIDs: availableTabIDs
-            )
+            try await context.requireCurrent()
 
             #if DEBUG
                 let probeRequestIdentity = MCPRequestTimelineContext.current
@@ -236,22 +266,18 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                     )
                 MCPApplyEditsRebaseProbeRecorder.recordApplyEditsInvocation(
                     connectionID: metadata.connectionID,
-                    workspaceID: resolvedContext.snapshot.workspaceID,
-                    tabID: resolvedContext.snapshot.tabID,
+                    workspaceID: context.workspaceID,
+                    tabID: context.tabID,
                     physicalPath: effectivePath,
                     requestIdentity: probeRequestIdentity
                 )
             #endif
 
-            let approvalScope: ApplyEditsApprovalScope? = if runPurpose == .agentModeRun, let tabID {
-                ApplyEditsApprovalScope(windowID: dependencies.context.windowID, tabID: tabID)
-            } else {
-                nil
-            }
+            let approvalScope = context.approvalScope
 
             var shouldRequireApproval = false
             if let approvalScope {
-                let autoEditEnabled = await dependencies.context.applyEditsApprovalStore.autoEditEnabled(for: approvalScope)
+                let autoEditEnabled = await context.approvalStore.autoEditEnabled(for: approvalScope)
                 shouldRequireApproval = !autoEditEnabled
             }
 
@@ -270,7 +296,8 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                 let reviewUnifiedDiff = previewResult.unifiedDiffForToolCard(filePath: displayPath)
                     ?? "No textual diff available for this apply_edits request."
 
-                let decision = await dependencies.context.applyEditsApprovalStore.requestReview(
+                try await context.requireCurrent()
+                let decision = await context.approvalStore.requestReview(
                     scope: approvalScope,
                     path: displayPath,
                     unifiedDiff: reviewUnifiedDiff,
@@ -280,6 +307,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                 switch decision {
                 case .accept:
                     try Task.checkCancellation()
+                    try await context.requireCurrent()
                     try await EditFlowPerf.measure(
                         EditFlowPerf.Stage.ApplyEdits.hostWrite,
                         EditFlowPerf.Dimensions(fileBytes: previewResult.updatedText.utf8.count, appliedCount: previewResult.editsApplied)
@@ -304,17 +332,17 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                     }
                     let freshness = await postMutationFreshness(
                         userPath: effectivePath,
-                        rootScope: lookupContext.rootScope
+                        rootScope: lookupContext.rootScope, store: store
                     )
                     let persistedResult = previewResult.withFileMetadata(created: !preview.exists, overwritten: false)
                     let selectionWarning = persistedResult.fileCreated
-                        ? await dependencies.selection.selectCreatedFile(writeReceipt.file, resolvedContext, metadata, lookupContext)
+                        ? await context.selectCreated(writeReceipt.file)
                         : nil
                     #if DEBUG
                         MCPApplyEditsRebaseProbeRecorder.recordApplyEditsOutcome(
                             connectionID: metadata.connectionID,
-                            workspaceID: resolvedContext.snapshot.workspaceID,
-                            tabID: resolvedContext.snapshot.tabID,
+                            workspaceID: context.workspaceID,
+                            tabID: context.tabID,
                             physicalPath: effectivePath,
                             requestIdentity: probeRequestIdentity,
                             editsApplied: persistedResult.editsApplied,
@@ -364,15 +392,16 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
 
             let effectiveRequest = ApplyEditsRequest(path: effectivePath, mode: request.mode, verbose: request.verbose)
             try Task.checkCancellation()
+            try await context.requireCurrent()
             let result = try await service.run(effectiveRequest)
             let selectionWarning = result.fileCreated
-                ? await dependencies.selection.selectCreatedFile(writeReceipt.file, resolvedContext, metadata, lookupContext)
+                ? await context.selectCreated(writeReceipt.file)
                 : nil
             let freshness: String?
             if result.editsApplied > 0 {
                 freshness = await postMutationFreshness(
                     userPath: effectivePath,
-                    rootScope: lookupContext.rootScope
+                    rootScope: lookupContext.rootScope, store: store
                 )
             } else {
                 freshness = nil
@@ -384,8 +413,8 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             #if DEBUG
                 MCPApplyEditsRebaseProbeRecorder.recordApplyEditsOutcome(
                     connectionID: metadata.connectionID,
-                    workspaceID: resolvedContext.snapshot.workspaceID,
-                    tabID: resolvedContext.snapshot.tabID,
+                    workspaceID: context.workspaceID,
+                    tabID: context.tabID,
                     physicalPath: effectivePath,
                     requestIdentity: probeRequestIdentity,
                     editsApplied: result.editsApplied,
@@ -401,8 +430,14 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as WorkspaceSeededAuthorityWaitTimeout {
+            // The protected mutation journal must settle the failed read before the
+            // transport returns the retryable failure to the caller.
+            throw error
+        } catch let error as DomainMutationRefusedBeforeEffects {
+            throw error
         } catch let error as FileManagerError {
-            throw await dependencies.context.mapFileManagerErrorToMCP(error, MCPWindowToolName.applyEdits, requestPath)
+            throw await mapFileError(error, requestPath)
         } catch let error as ApplyEditsError {
             throw Self.mapApplyEditsError(error)
         } catch let error as MCPError {
@@ -412,13 +447,13 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         }
     }
 
-    private func postMutationFreshness(
+    private static func postMutationFreshness(
         userPath: String,
-        rootScope: WorkspaceLookupRootScope
+        rootScope: WorkspaceLookupRootScope, store: WorkspaceFileContextStore
     ) async -> String {
         await EditFlowPerf.measure(EditFlowPerf.Stage.ApplyEdits.flushDeltas) {
             do {
-                _ = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.awaitAppliedIngressForExplicitRequest(
+                _ = try await store.awaitAppliedIngressForExplicitRequest(
                     userPath: userPath,
                     fallbackScope: rootScope,
                     timeout: .seconds(2)
@@ -493,7 +528,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private func editSummary(
+    private static func editSummary(
         from result: ApplyEditsResult,
         path: String,
         statusOverride: String? = nil,

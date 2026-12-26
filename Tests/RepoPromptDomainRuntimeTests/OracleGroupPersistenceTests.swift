@@ -47,6 +47,22 @@ final class OracleGroupPersistenceTests: XCTestCase {
         }
     }
 
+    func testDirectHeadlessUUIDAliasIsNotVisibleToAppTab() async throws {
+        let fixture = makeStore(profile: "uuid-alias-owner")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let directOwner = try OracleConversationOwner(kind: "direct-headless", identifier: "fixture")
+        let appOwner = try OracleConversationOwner.appTab(workspaceID: UUID(), tabID: UUID())
+        let aliases = [UUID().uuidString, UUID().uuidString]
+        let group = try makeGroup(count: 2, seed: "uuid-alias", owner: directOwner, aliases: aliases)
+        try await fixture.store.create(group)
+
+        let lookup = try OracleMemberLookup(publicChatID: aliases[0])
+        let directMatch = try await fixture.store.load(member: lookup, owner: directOwner)
+        let appMatch = try await fixture.store.load(member: lookup, owner: appOwner)
+        XCTAssertEqual(directMatch, group)
+        XCTAssertNil(appMatch)
+    }
+
     func testPartialFailureRoundTripRetainsCanonicalOutcome() async throws {
         let fixture = makeStore(profile: "partial-round-trip")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -479,6 +495,27 @@ final class OracleGroupPersistenceTests: XCTestCase {
             try await fixture.store.loadArtifact(id: artifactIDs[2])
         } verify: {
             XCTAssertEqual($0 as? OraclePersistenceError, .artifactMissing(artifactIDs[2]))
+        }
+    }
+
+    func testGroupDeletionRevalidatesBeforeCommittingRemoval() async throws {
+        let fixture = makeStore(profile: "guarded-deletion")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let owner = try OracleConversationOwner(kind: "app-tab", identifier: "workspace:fixture:tab:open")
+        let group = try makeGroup(count: 2, seed: "guarded", owner: owner)
+        try await fixture.store.create(group)
+        let refuse: @Sendable (OracleGroupDocument) throws -> Void = { _ in throw OracleGroupClaimError.conflict }
+        for bulk in [false, true] {
+            do {
+                if bulk {
+                    try await fixture.store.deleteAllGroups(ownerKind: owner.kind, identifierPrefix: "workspace:fixture:", validateDeletion: refuse)
+                } else {
+                    try await fixture.store.delete(groupID: group.group.id, owner: owner, expectedRevision: group.revision, validateDeletion: refuse)
+                }
+                XCTFail("Refusal did not protect the group")
+            } catch OracleGroupClaimError.conflict {}
+            let retained = try await fixture.store.load(groupID: group.group.id, owner: owner)
+            XCTAssertEqual(retained?.revision, group.revision)
         }
     }
 
@@ -1035,7 +1072,8 @@ final class OracleGroupPersistenceTests: XCTestCase {
         seed: String,
         owner: OracleConversationOwner? = nil,
         artifactID: String? = nil,
-        timestamp: Date = Date(timeIntervalSince1970: 1000)
+        timestamp: Date = Date(timeIntervalSince1970: 1000),
+        aliases: [String]? = nil
     ) throws -> OracleGroupDocument {
         let owner = try owner ?? OracleConversationOwner(kind: "workspace", identifier: seed)
         let models = try (0 ..< count).map {
@@ -1046,7 +1084,7 @@ final class OracleGroupPersistenceTests: XCTestCase {
         let members = try (0 ..< count).map {
             try OracleGroupMember(
                 laneID: OracleLaneID(index: $0),
-                publicChatID: "\(seed)-chat-\($0)",
+                publicChatID: aliases?[$0] ?? "\(seed)-chat-\($0)",
                 model: models[$0]
             )
         }

@@ -53,8 +53,27 @@ runtime. Switching another chat, unstashing or closing the source window does no
 run or discard a live-consent link. A closing window transfers the exact witness to the already-bound
 private owner. Its live API-settings subscriptions are process-leased until the final managed owner
 settles; window close cannot tear down that shared source prematurely. An idle user visit settles
-its payload before handing off to the visible binding. A visit during a run queues that handoff and
-hydrates automatically when the run settles, without a second click or a duplicate writer.
+its payload before handing off to the visible binding. When the sidebar or Overseer opens a lane
+whose run belongs to another runtime, the window displays a read-only transcript from that exact
+writer. The Overseer can open a running historical session even when its carrier displays a
+different chat. The reader observes streaming and settled transcript values without attaching a
+command presenter, switching carriers, or requesting retirement. Routes that require the
+interactive binding can still defer a handoff until the current runtime settles.
+
+Two windows may open the same workspace. A saved tab is evidence of a session binding.
+Only the current writer for that binding can own provider dispatch, persistence, approvals and
+oversight. Agreeing workspace copies count as one identity. Conflicts fail closed. Command
+Center and session links resolve the live presenter by workspace, tab and session, including
+after asynchronous restore. An explicitly scoped MCP request keeps its window boundary.
+
+A second window can display an idle or streaming chat through an independent value projection.
+Its editor keeps a separate draft and submits through the exact writer’s composer claim.
+Switching tabs or workspaces, closing the reader, or replacing the writer invalidates that
+capability. After the original presenter closes, Continue Here adopts the retained host through
+the workspace adoption transaction. Other tabs remain usable throughout. Only focus-or-open
+navigation waits for another navigation to the same workspace. New Window and each saved
+restore slot retain their own identity.
+
 Scoped exact-target saved intents restore through targeted preparation before missing-target
 classification; ordinary unscoped links do not eagerly construct background window compositions.
 The reconciliation pass holds temporary ownership through establishment's actor hops and releases
@@ -67,8 +86,10 @@ than instructions for the agent to select a target.
 The target provider starts only for an actually requested message. Each event-driven watch wait is
 bounded to 60 seconds, but the app-owned continuation rearms while the assigned task is unfinished.
 It delivers one terminal result and stops on completed, failed or cancelled status, revocation,
-deletion or shutdown. Pending status and genuine approvals resume the requester without abandoning
-the final result. Cancellation releases the pending wait; no polling timer survives teardown. No target text is embedded in an app-authored
+deletion or shutdown. Timeouts renew the watch silently. A pending interaction resumes the requester
+without abandoning the final result. The original tool call receives delivery confirmation directly
+when it waits for dispatch. After a pending approval response or cancelled wait, the app sends that
+confirmation asynchronously. Cancellation releases the pending wait; no polling timer survives teardown. No target text is embedded in an app-authored
 authority notice, and pending security approvals are never inferred from a managed task.
 
 Exact-target links persist their source scope ID with their ordinary intent. The scope owner
@@ -147,6 +168,23 @@ Presentation labels and refreshes are optional. Canonical endpoint admission, ru
 commands, self-compaction settlement and composer claims remain required composition inputs. The
 legacy app adapter still supplies those inputs; this relocation alone does not make the saved-session
 execution host independent of windows.
+
+Claude Code proactive compaction runs inside the existing wake producer, before it reserves any
+prompt claim. This applies to automatic idle lane updates (including attention) and periodic wakes,
+not `Wake now`, waiting continuations, or local sends. The threshold defaults to 80% of the
+provider-vouched effective window, with an earlier trigger if the bounded wake and output reserve
+would not fit. The context pill shows measured pressure. Billing totals, restored counts, and
+unverified windows never qualify. The session's existing save keeps one spent reservation per
+provider conversation, shared with provider-initiated compaction boundaries. Only verified low load
+(at most 60%, with room for the reserve) rearms that episode; a fresh conversation with its own
+live measurement has its own budget. A process restart or new lane fingerprint cannot rearm it.
+
+This path sends only native `/compact` against the same live Claude controller. It cannot start a
+replacement process, interrupt a turn, acknowledge a lane batch, or consume a staged handoff. A
+successful drained command with a compact boundary re-enters wake admission; an absent
+post-compact measurement is not reported as headroom. An unverified compact, or a result that still
+shows high pressure, withholds that wake attempt without consuming the notices. This is not a
+context-exhaustion hold: future eligible wakes still use their ordinary policy.
 
 The lane board is derived data in the existing passive observation pipeline, not a fifth owner. The target view model combines its own run outcome, stamped failure reason, send-readiness blockers, and a current child-session census into the observation snapshot; the runtime bridge publishes that snapshot through link authority, and `poll`/`wait` render it. A board change can advance the existing `wait(until: "change")` cursor, but it creates no new status or attention edge for the passive reducer, changes no Auto-wake admission rule, and persists no board state.
 
@@ -453,10 +491,18 @@ Arbitrary cross-session text and agent tool arguments cannot stand in for that a
 
 ## Same-process window reopen
 
-Window close still revokes live authority, leases, queues, and wakes. Before teardown, the runtime
-bridge captures only reference-backed saved pairs in the existing launch coordinator. Its current
-parked reference owns restoration or an already-admitted Unlink; historical closed references only
-fence late cleanup. Exact endpoints, durable token, and assertion generation fence both paths.
+Window close and non-deletion workspace switches still revoke live authority, leases, queues, and
+wakes scoped to the departing window or `(windowID, workspaceID)` binding. Before teardown, the
+runtime bridge captures only reference-backed saved pairs in the existing launch coordinator (and
+marks observed waiting endpoints on the departing `(windowID, workspaceID)` as
+workspace-switch-paused so unhydrated saved links wait instead of retiring as `.bindingDrift`).
+Canonical workspace adoption pauses grants on the departing presenter's exact executable route
+while leaving retained execution running. A retained offscreen candidate cannot resume a waiting
+pair. The corresponding saved compose-tab descriptor must return.
+Workspace deletion (`WorkspaceActivityCoordinator.isDeleting(workspaceID:)`) does not park links.
+Its current parked reference owns restoration or an already-admitted Unlink; historical closed
+references only fence late cleanup. Exact endpoints, durable token, and assertion generation fence
+both paths.
 Parking survives transient hydration and sequential closes until a valid restoration proof enters
 the ordinary establishment path. Unlink and committed deletion forget intent; failed removal uses
 the existing cleanup warning/retry. Parking is process-local, preserves no capabilities, and adds no
@@ -693,6 +739,15 @@ An overseer role is derived from one exact live endpoint's stored `AgentMonitorP
 a session UUID, a durable intent, or an authority-wide query. `isOverseer` means exactly that the
 projection has at least one outbound row. An inbound-only session is not an overseer.
 
+The bridge publishes those rows to the endpoint's runtime host. The host's presentation store
+keeps both directions while the window is detached. An attached window reads that same store and
+repaints after publication. The observer's route ID comes from its host and can differ from the
+window ID. Auto-wake settings, snooze, and `Wake now` address the same exact executor.
+
+Target status publication and projection refresh have separate completion boundaries. Poll and
+wait join the status publication they requested. The projection coalescer continues to converge
+sidebar rows, prompt inventory, and passive notices from the accepted authority state.
+
 `agentSessionLinkIsOverseer(tabID:expectedSessionID:)` therefore fails closed unless all of these
 still agree:
 
@@ -707,6 +762,14 @@ applies the same rule only to the active compose tab, decorates a freshly resolv
 `U+1F441 U+FE0E U+0020`, and keeps its fallback title cache undecorated. The final decorated value
 flows through `displayedWindowTitle` to native tabs, the Agent titlebar cluster, `NSWindow.title`,
 and Dock window lists.
+
+## Transcript reads use the session writer
+
+The link read captures a canonical transcript snapshot from the exact writer and materializes the
+sanitized page off the main actor. Before releasing it, the runtime compares the writer
+incarnation again. Removing and reacquiring the same session object invalidates an in-flight
+read even when its visible endpoint fields still match. The bridge revalidates both endpoints and
+mints the successor cursor under the current read grant before the tool returns the page.
 
 ## One post-storage invalidation seam, two consumer schedulers
 
@@ -840,14 +903,14 @@ operations and a retry replays the stored receipt.
 | Fully idle and send-ready | The attributed send transaction (durable row, then run start) | `run_started` / `run_start_failed` |
 | Running Codex turn | Native steer, or the durable fallback queue, reported by the steer acknowledgement tracker; the deferred dispatch re-proves the exact endpoint and the exact active run, and withdraws the row (`steer_not_accepted`) if either moved | `steered` / `queued_follow_up` |
 | Running Claude-native turn | The provider's interrupt-steering queue | `queued_interrupt` |
-| Running ACP turn | The target's serialized ACP steering queue; an interrupt refusal becomes a follow-up with the original provider envelope | `steered` / `queued_follow_up` |
+| Running ACP turn | The target's serialized ACP steering queue; an interrupt refusal becomes a follow-up with the original provider envelope | `provider_prompt_written` / `queued_follow_up` |
 | Waiting for its next instruction | That instruction | `delivered_to_waiting_instruction` |
 | Any pending prompt | Refused before the fence | `target_awaiting_interaction` |
 | Between states, idle but not yet send-ready, or settled during the fence | Refused; nothing staged and the key is released | `target_busy` |
 | A provider or state with no live steering | Refused before staging | `steer_unavailable` |
 
-The running routes go through the target's own `submitPreparedUserTurn`, so a steer reaches the
-provider exactly as a local composer message would. What they never touch is composer state: no
+The running routes use the target session writer's managed input runtime. The runtime captures
+the host's workspace resources before authorizing delivery. It leaves composer state untouched: no
 draft, attachment, tagged file, workflow, interview preference, or file-selection side effect is
 read, cleared, or restored, and every withdrawal path carries an empty restoration draft, so an
 overseer's words can never reappear in the target user's composer as the user's own. ACP uses a
@@ -858,14 +921,15 @@ original provider envelope in `pendingInstructions` for the follow-up, not in th
 An interrupted attributed ACP row replays its exact dispatched envelope from
 `dispatchedProviderText`; older attributed rows lacking that field are still dropped rather than
 reconstructed from raw transcript words. After the commit fence the transaction re-proves both
-endpoints, the workspace, and admission synchronously; a run that settled during the fence is
-refused as `target_busy` rather than started from a deferred path.
+endpoints, workspace, writer, attempt, and Stop generation synchronously. A settled or replaced
+attempt returns `target_busy`. Stop or caller cancellation before the row is staged leaves no row or
+provider input. Once the runtime accepts input, its originating provider producer settles the receipt.
 A provider path that withdraws the row reports `steer_not_accepted` (key released); one whose
 outcome cannot be observed reports `steer_unconfirmed` with `delivered_unknown: true` (key spent).
-ACP records the `session/prompt` pipe write independently of its end-of-turn response. If that
-response fails after the write (including Stop shutting down the transport), the batch is not
-restored or requeued, its transcript rows remain, and managed sinks settle as unconfirmed. A write
-alone is not proof of provider acceptance or successful completion.
+ACP reports `submitted` with `delivery_state: provider_prompt_written` once the transport writes
+`session/prompt`. The write receipt spends the idempotency key and preserves the transcript row
+even if a later provider error or Stop prevents a terminal response. Read or wait on the target
+for evidence of provider acceptance and the turn outcome.
 
 The provider sees a RepoPrompt-authored envelope with `delegation="user_delegated_management"`:
 direction from the user's delegated overseer, to be followed within the session's workspace and
@@ -968,29 +1032,34 @@ below, but it still cannot enqueue, authorize, or alter the Auto-wake itself.
 
 Quietness and delivery have different owners. `AgentTabSession` owns one exact run-attempt ledger.
 A normal drained terminal barrier seals the finished range synchronously, after its second ownership
-check and before teardown. A positively routine first physical dispatch may be quiet only when no
-accepted task input, other tool, interaction, recovery, uncertainty, incomplete range, or queued successor
-occurred. Exactly one accepted same-run `self_noop` declaration and its successfully completed,
-identity-correlated canonical result are required. Leading assistant output is ordinary; text-only
-closing output after the declaration need not use a keyword. Silence, `[ack]` and all other magic
-replies without that declaration remain ordinary. Completion notifications are unchanged. Unsupported providers, natural/manual/periodic/waiting/control work,
-watchdog completion, and replay onto a new owner are ordinary.
+check and before teardown. A routine Auto-wake or periodic Keep-alive can qualify at the first physical handoff.
+Accepted work, attention, interaction, recovery, incomplete evidence, or a queued successor
+keeps the turn ordinary. Manual wakes, natural turns, waiting continuations, control commands,
+watchdog completion and replay onto a new owner remain ordinary.
 
-The owed batch is reserved early; the existing attempt retains its original idle-follow-up candidacy,
-not frozen quiet qualification. After provider preparation, the prompt owner finalizes the claim/render
-`routineQuietCheckIn` Boolean from an actual returned definition for the same run, observer incarnation,
-connection and lifecycle, plus the ordinary-occurrence veto, before physical input. Current route
-authorization remains required. The returned offer keeps its original routing-generation token. It may
-survive a generation renewal only while the advertisement inputs are unchanged: the manager checks
-producer revisions, registry and membership revisions, semantic policy identities, and captured consent
-expiry. An absent or invalidated observation cannot be restored from expected definitions. A material
-change followed by reversal still needs a fresh actual list.
-Qualification may upgrade only before acquisition and may still be removed until release. Missing,
-withdrawn, ambiguous, stale or after-send evidence cannot qualify; there is no added wait or relist.
-Actual rendered attention makes it false. Qualified Claude Code and Codex get
-`Nothing needed? Call self_noop.` in that dispatch's lane guidance only with that proof,
-inside the existing 24 KiB budget and deterministic subset selection; adding the hint cannot replace
-the reserved receipt.
+Antigravity receives a request for exactly `[rp:noop]` without tools. The instruction uses only
+space left after selecting the owed lane batch. A periodic wake can carry it without a lane claim.
+The provider must start idle and finish with `end_turn` and a known empty tool inventory.
+The ACP controller tracks open tools across warm prompts and load replay. Uncertainty lasts
+until a fresh session. Any native tool activity or host request, including a refused request,
+vetoes the attempt. Certification compares the complete assistant suffix byte by byte, ignoring
+only outer ASCII spaces, tabs, CR and LF. Reasoning and the registered wake marker add no text.
+Streaming output stays visible until certification. The canonical transcript keeps the reply.
+
+The prompt owner rechecks the captured provider, attempt, local opt-out and rendered attention
+at handoff. Antigravity requires no returned catalog entry. Claude Code and Codex require one
+accepted same-run `self_noop` declaration with its successful, identity-correlated result.
+Leading assistant output remains ordinary. Closing text after the declaration is allowed.
+Current route authorization remains required. The returned offer keeps its original routing-generation token. It can
+survive a generation renewal or unrelated registry and link revisions when `self_noop` retains its
+original scoped registration, identical client-shaped definition, and live outbound consent. The manager
+checks the exact client and endpoint, the advertisement and connection policy revisions, and the
+captured and current consent expiries. Invalidated evidence requires a fresh returned list.
+
+Qualification may upgrade only before acquisition and may still be removed until release. For tool-based
+qualification, the proof requires one matching returned definition before dispatch. Claude Code receives `Nothing needed? Call self_noop, then reply briefly.` and Codex
+receives `Nothing needed? Call self_noop.` in the dispatch's lane guidance within the existing 24 KiB
+budget and deterministic subset selection. The reserved receipt still governs delivery.
 Devin's classification and copy
 remain disabled together until its raw negative-evidence qualification closes. No standing guidance
 revision, autonomy rule, public field, provider protocol, or saved state changes.
@@ -1064,6 +1133,11 @@ exception is limited to this tool and a server-routed exact endpoint: a static p
 manufacture it, global MCP disable remains absolute, and the disabled-tool setting still wins for
 catalog advertisement. Reachability never supplies outbound or inverse operation authority; the
 service authorizes each direction independently.
+
+When the selector is omitted, an `ambiguous_observer` response aligns
+`candidate_observer_session_names` with `candidate_observer_session_ids` in the same order.
+Names are display labels, not selectors. A `null` entry means no name is available from a
+unique live endpoint for that UUID. Explicit selectors and denials do not enumerate candidates.
 
 After inverse authorization, the bridge awaits the existing observer-scoped authoritative projection
 refresh before revalidating the proof and enqueuing. This repairs a missing or lagging observer-local
@@ -1182,6 +1256,14 @@ A snooze is observer-local policy on one exact lane. It is keyed by
 `(observer endpoint, generation-qualified link reference)`, held only in process memory on the
 owning `AgentTabSession`, and dies with that incarnation — a rebind, unlink/relink, or relaunch
 always starts unsnoozed.
+
+Both user and agent requests use a 60–86,400-second clamp, with a 600-second default.
+The user menu reuses the periodic idle interval choices and compact labels; agents may request any
+integer in the range, including durations absent from that menu. A set keeps the later of the active
+deadline and `now + duration`, so a shorter agent request preserves a longer user snooze and its
+origin. Poll reports the exact remaining seconds (rounded upward), not the nearest menu choice.
+Historical one-hour tool definitions pass through an outer schema migration; their exact-match
+anchors remain intact. Lane guidance revision 15 teaches the widened range.
 
 What it does: stops routine status and overflow on that lane from being reasons an automatic turn
 starts. One still-pending attention occurrence from that exact lane may bypass this snooze, master
@@ -1303,14 +1385,45 @@ the interval is the one thing delaying a wake that would otherwise be accepted r
 omitted rather than shown as zero once elapsed. `agent_session_link` is unchanged: the interval and
 `Wake now` have no agent-facing surface.
 
+## Claude conversation size hold
+
+A correlated Claude size rejection installs a process-local hold before the run publishes idle.
+The hold names the provider and conversation, not its process, model, or last wake fingerprint.
+An unknown conversation identity does not prove a replacement. An output cap alone does not hold
+wakes. Status, exact attention, Wake now, and periodic wakes all obey the hold, including at the
+first physical acquisition. The hold does not change preferences, link authority, pending notices,
+or receipts. Explicit local input and maintenance remain available. Holds are not restored on app restart.
+
+A typed input-context refusal with a vouched context already at or above 90% can schedule one
+host-owned native `/compact` per live Claude conversation. The terminal scheduler requires the
+original failed attempt's accepted publication without a successor, exclusive binding ownership,
+and drained teardown/tools. The physical command also requires the exact idle provider
+conversation. The controller accepts an unkeyed `local_command: compact` result only in the
+uncontested command interval on that conversation; ordinary results still require their existing
+correlation. Release requires a correlated manual boundary with a positive `post_tokens` drop,
+a successful compact terminal and drained teardown/tools, and at least 20% of the vouched model
+window free. Only that request's hold can be released. The host sends no continuation prompt,
+replays no failed work, and does not touch consumed wake receipts. Newly eligible wake work can
+use the usual admission path.
+
+If recovery is unavailable or unverified, **Continue fresh in this session** stages a bounded
+handoff and retires only the Claude provider conversation. The next local composer message can
+start it with the existing session UUID, worktree, links, and grants. The saved handoff excludes
+prior prompts and tool activity. Pending fresh handoff inhibits Auto-wake, even after restore or
+failed dispatch, until the new local input is accepted. Fresh rollover is never automatic.
+
 ## Periodic idle wake
 
-Periodic waking is a separate, default-off observer-session preference, not notification admission
-spacing. It applies only while the session has at least one live outbound oversight relationship.
-The `Wake after being idle for:` checkbox and adjacent picker offer 10/30/60/120/360 minutes
-(default 30). The separate routine-interval picker includes `No delay`. The entire
-wake-controls block is visible only with outbound oversight; inbound-only sessions do not show it.
-Hiding these controls does not clear the session's saved preferences.
+Periodic waking is a separate, default-off session preference. The composer’s **Keep-alive** pill
+offers 10 or 30 minutes, or 1, 2, 3, 6, 12 or 24 hours (default 30). Enabling it in this pill
+explicitly permits the exact chat to wake without an oversight link. The routine notification
+interval remains a separate oversight control.
+
+A legacy enabled preference without the standalone opt-in retains its duration and continues to
+require at least one exact live outbound oversight relationship. An absent, withheld, or empty
+inventory cannot authorize that legacy timer. A linked-only setting can opt in through
+**Allow without oversight**. Changing the duration leaves the scheduling scope as it was.
+The standalone opt-in is read from the authoritative session payload after hydration.
 
 A periodic wake starts an ordinary turn after the observer has remained idle for the chosen interval
 since its last completed turn. It may run with no pending notifications. The turn receives:
@@ -1390,6 +1503,19 @@ budget. Otherwise the optional location is omitted and the full sanitized task l
 Labels are stripped of format and bidi scalars, and the sentence's own curly quote delimiters are
 folded to ASCII inside a label, so an untrusted name cannot close the
 quoted span the grammar opened around it. The transcript row's canonical raw text remains unchanged.
+
+## Link activity for local viewers
+
+`Overseer/link-activity.sqlite` is a disposable database beside `Overseer/continuity.sqlite` in the app's application-support directory. It stores only link and session UUIDs and the most recent timestamp of each kind. RepoPrompt never reads it for authorization, delivery, or restoration.
+
+Schema version 1 (`PRAGMA user_version`) has two tables:
+
+- `link_activity`: `link_id` (primary key), `observer_session_id`, `target_session_id`, `last_wake_at`, `last_instruction_at`, `last_watch_at`, `last_attention_at`. IDs are UUID text. Timestamps are fractional Unix seconds in UTC (`REAL`). A `NULL` timestamp means no recorded activity of that kind.
+- `activity_state`: `singleton` (always `1`) and `revision`, incremented in the same transaction as each successful flush. Recreating the database resets the revision. Read both tables in one read transaction if you need the revision and rows from the same snapshot.
+
+A **wake** records when a provider accepts a lane-update wake, including Wake now, for every link whose status or attention request was rendered. The recorder skips overflow that does not identify links, wakes started by an observer's timer, and passive content in ordinary user turns. An **instruction** records accepted send, steer, stop, respond, or compact work for that target, excluding idempotent replays. A **watch** uses the start time of a successful poll or read, or the admission time of a wait. An admitted wait counts even if it later times out or is cancelled. **Attention** records an accepted explicit `request_attention` from the target toward the observer, including requests that coalesce with an existing one. Automatic user-wait notices do not count.
+
+The recorder batches writes in the background at least five seconds apart. When a saved relationship is restored, the recorder carries the timestamps for its directed session pair forward to the new runtime link ID. A new relationship starts with empty history, even when the same sessions were linked before. Unlink cleanup is best effort. Removing a dormant relationship without a live grant can leave an orphaned row. A failed write or app exit can also leave stale rows or lose recent activity. Viewers should get current relationships from the live inventory or saved continuity and use this database only for timestamps. If SQLite reports corruption, the recorder attempts to rename the damaged database and its companion files aside before recreating the database. In SQLite's DELETE journal mode, each successful flush commits to the main file. Open the live file with `mode=ro` for SQLite locking without write access. SQLite's [`immutable=1`](https://sqlite.org/uri.html) skips locking and change detection, so results can be unreliable during a write. For best-effort display with that flag, reopen on each refresh.
 
 ## Bounded race fixes and known deferred work
 
@@ -1615,15 +1741,15 @@ does not converge.
 
 Quiet work is omitted only from local transcript presentation. Canonical items and structured audit,
 Read (including link reads and MCP logs/handoff), replay/save/export, previews and completion
-notifications remain intact. Existing exact-owner provisional candidates are staged before local
+notifications remain intact. Tool-based provisional candidates are staged before local
 grouping, so their marker, reasoning, declaration card and closing text do not flash. An ordinary veto
 or failed certification releases the actual ordinary work. Provisional staging never mints saved proof.
 The UI synchronization owner prepares one derived presentation keyed by exact session/binding,
 base presentation revision and internal display-mask revision. Getters never rebuild it. Every
 archive install/reset invalidates it; unchanged reads reuse the same archived array buffer.
 Terminal sealing only changes membership/revision and requests the existing transcript-runtime
-refresh. Inline UI synchronization during the terminal barrier waits for its existing phase-end
-signal before preparing a mask; hiding never bumps the canonical presentation revision.
+refresh. Quiet-related UI updates during the terminal barrier retry at phase end, even if the owner
+has retired. Other turns publish immediately. Hiding leaves the canonical presentation revision intact.
 
 Masks follow positively retained source anchors, including a synthetic conclusion's original source
 ID. Mixed groups retain ordinary siblings and rebuild counts/narration/anchors with the existing

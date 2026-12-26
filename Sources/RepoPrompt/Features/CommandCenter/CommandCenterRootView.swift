@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
@@ -37,13 +38,13 @@ struct CommandCenterRootView: View {
                 ContentUnavailableView(
                     "Command Center is disabled",
                     systemImage: "rectangle.split.2x1",
-                    description: Text("Enable Command Center (experimental) at the bottom of Settings → Overview.")
+                    description: Text("Enable Command Center in Settings → Experimental.")
                 )
             }
         }
         .frame(minWidth: 900, minHeight: 600)
         .onAppear {
-            AppWindowOpener.shared.install { openWindow(id: "main") }
+            AppWindowOpener.shared.install { openWindow(id: "main", value: $0) }
             AppWindowOpener.shared.commandCenter.install { openWindow(id: "command-center") }
             installCreationCallback()
             if settings.experimentalCommandCenter() { model.start()

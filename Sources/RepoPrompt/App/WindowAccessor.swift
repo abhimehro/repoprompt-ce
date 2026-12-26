@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import RepoPromptDesignSystem
 import SwiftUI
 
 struct WindowAccessor: NSViewRepresentable {
@@ -15,9 +16,19 @@ struct WindowAccessor: NSViewRepresentable {
         Coordinator(callback: callback)
     }
 
+    private final class AttachmentView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            coordinator?.schedule(window: window)
+        }
+    }
+
     func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        context.coordinator.schedule(window: view.window)
+        // SwiftUI may finish updating before AppKit inserts the view into its window.
+        let view = AttachmentView(frame: .zero)
+        view.coordinator = context.coordinator
         return view
     }
 
@@ -38,9 +49,10 @@ struct WindowAccessor: NSViewRepresentable {
 
         func schedule(window: NSWindow?) {
             guard lastWindow !== window else { return }
+            let isInitialAttach = lastWindow == nil && window != nil
             lastWindow = window
             installObservers(for: window)
-            fireCallbackDebounced(for: window)
+            fireCallbackDebounced(for: window, delay: isInitialAttach ? 0 : 0.05)
         }
 
         private func fireCallbackDebounced(for window: NSWindow?, delay: TimeInterval = 0.05) {

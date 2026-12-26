@@ -1,6 +1,8 @@
 import AppKit
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 extension AgentWorktreeMergeAttention.Kind {
@@ -51,6 +53,12 @@ struct AgentSessionRow: View {
     /// The label itself comes from the shared menu model.
     var onOpenCreator: (() -> Void)?
     let isPinned: Bool
+    /// The chat's own colour. Its row background is always tinted with it, stronger when the chat is
+    /// open or selected; no separate marker is drawn.
+    var color: WorkspaceColor?
+    /// Applies a colour chosen from the row's `Color` context submenu; nil clears it. When nil the
+    /// submenu is not offered.
+    var onSetColor: ((WorkspaceColor?) -> Void)?
     let isMCPControlled: Bool
     let runState: AgentSessionRunState
     /// When non-nil, the session raised a completed/failed/waiting transition
@@ -440,6 +448,9 @@ struct AgentSessionRow: View {
                 items.append(.separator)
                 items.append(.action(pinActionLabel) { onTogglePin() })
                 items.append(.action(renameActionLabel) { beginRename() })
+                if onSetColor != nil {
+                    items.append(colorSubmenuItem)
+                }
             }
 
             if onCopySessionID != nil {
@@ -840,8 +851,34 @@ struct AgentSessionRow: View {
         isInteractionEnabled && !showsSelectionPresentation
     }
 
+    /// `Color ▸`: None, then the Apple palette with swatches and a checkmark on the current choice.
+    private var colorSubmenuItem: StableMenuItem {
+        let current = color
+        var items: [StableMenuItem] = [
+            .action("None", isSelected: current == nil, imageSystemName: "circle") { setColor(nil) },
+            .separator
+        ]
+        items += WorkspaceColor.pickerColors(including: current).map { option -> StableMenuItem in
+            .action(
+                option.displayName,
+                isSelected: option == current,
+                imageSystemName: "circle.fill",
+                imageColor: option.nsColor
+            ) { setColor(option) }
+        }
+        return .submenu("Color", accessibilityValue: current?.displayName ?? "None", items: items)
+    }
+
+    private func setColor(_ newColor: WorkspaceColor?) {
+        guard allowsDirectMutations else { return }
+        onSetColor?(newColor)
+    }
+
     private var rowAccessibilityValue: String {
         var parts = [isSelected ? "Selected" : "Not selected"]
+        if let worktree {
+            parts.append(worktree.accessibilityText)
+        }
         // VoiceOver reads the same combined line the mark shows on hover.
         if oversightRole.hasMark {
             parts.append(oversightMarkTooltip())
@@ -979,7 +1016,39 @@ struct AgentSessionRow: View {
         #endif
         let sidebarOversightSummary = resolveSidebarOversightSummary?()
         let sidebarOversightTargetEndpoint = resolveSidebarOversightTargetEndpoint?()
-        HStack(spacing: rowSpacing) {
+        interactiveRow(oversightSummary: sidebarOversightSummary, targetEndpoint: sidebarOversightTargetEndpoint)
+            .popover(isPresented: $showDeleteConfirmation, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+                deleteConfirmation
+            }
+            .sheet(isPresented: $showRenameAlert) {
+                AgentSessionRenameSheet(
+                    renameText: $renameText,
+                    onConfirm: { newName in
+                        guard allowsDirectMutations else { return }
+                        showRenameAlert = false
+                        onRename(newName)
+                    },
+                    onCancel: {
+                        showRenameAlert = false
+                    }
+                )
+            }
+            .sheet(item: $oversightSessionIDSheet) { request in
+                oversightSessionIDSheetView(for: request)
+            }
+            .onChange(of: isInteractionEnabled) { _, isEnabled in
+                guard !isEnabled else { return }
+                showDeleteConfirmation = false
+                showRenameAlert = false
+                oversightSessionIDSheet = nil
+            }
+    }
+
+    private func interactiveRow(
+        oversightSummary: AgentSidebarOversightSummary?,
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity?
+    ) -> some View {
+        let content = HStack(spacing: rowSpacing) {
             if showsSelectionPresentation {
                 agentSidebarSelectionButton(isSelected: isSelected, isInteractionEnabled: isInteractionEnabled, title: title, action: toggleSelection)
             }
@@ -1005,188 +1074,179 @@ struct AgentSessionRow: View {
             // row transitioned in/out of running/waiting/failed.
             statusPlate
 
-            // Session name
-            VStack(alignment: .leading, spacing: titleVStackSpacing) {
-                HStack(spacing: titlePinSpacing) {
-                    // The oversight role mark sits inline just before the title text; the status
-                    // plate keeps carrying the dot/chevron run state ahead of it.
-                    if oversightRole.hasMark {
-                        oversightMark(
-                            summary: sidebarOversightSummary,
-                            tooltip: oversightMarkTooltip(),
-                            interactive: allowsDirectMutations
-                                && onAddSidebarOversight != nil
-                                && onStopSidebarOversight != nil
-                                && agentSessionRowOversightMarkIsInteractive(role: oversightRole)
-                        )
-                    }
-
-                    Text(title)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: isActive ? .semibold : .regular))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(0)
-
-                    if isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: pinFontSize))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let attention = worktreeMergeAttention {
-                        mergeAttentionBadge(for: attention)
-                    }
-
-                    if isThreadCollapsed, hiddenThreadDescendantCount > 0 {
-                        hiddenCountChip
-                    }
-                }
-
-                sidebarOversightFailureLine
-            }
+            rowTitle(oversightSummary: oversightSummary)
 
             Spacer()
-
-            // Trailing command progress or hover actions.
-            if let commandProgressKind {
-                commandProgressIndicator(for: commandProgressKind)
-            } else if isHovered {
-                if !showsSelectionPresentation, attentionRunState != nil, let onDismissAttention {
-                    Button(action: onDismissAttention) {
-                        Image(systemName: "bell.slash")
-                            .font(.system(size: 11))
-                            .foregroundColor(isDismissAttentionHovered ? .accentColor : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { isDismissAttentionHovered = $0 }
-                    .hoverTooltip(dismissAttentionActionLabel)
-                    .accessibilityLabel(dismissAttentionActionLabel)
-                }
-
-                if !showsSelectionPresentation, onCopySessionID != nil {
-                    Button(action: performCopySessionID) {
-                        Image(systemName: showsCopiedFeedback ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11))
-                            .foregroundColor(copySessionIDIconColor)
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { isCopySessionIDHovered = $0 }
-                    .hoverTooltip(showsCopiedFeedback ? "Session ID copied" : copySessionIDActionLabel)
-                    .accessibilityLabel(copySessionIDActionLabel)
-                    .accessibilityValue(showsCopiedFeedback ? "Session ID copied" : "")
-                }
-
-                if allowsDirectMutations {
-                    agentSidebarRowActionButton(systemImage: isPinned ? "pin.slash" : "pin", isHovered: $isPinHovered, highlightColor: .accentColor, tooltip: pinActionLabel, action: onTogglePin)
-
-                    agentSidebarRowActionButton(systemImage: "pencil", isHovered: $isRenameHovered, highlightColor: .accentColor, tooltip: renameActionLabel, action: beginRename)
-
-                    if let onStash {
-                        agentSidebarRowActionButton(systemImage: "tray.and.arrow.down", isHovered: $isStashHovered, highlightColor: .accentColor, tooltip: stashActionLabel, action: onStash)
-                    }
-
-                    agentSidebarRowActionButton(systemImage: "trash", isHovered: $isDeleteHovered, highlightColor: .red, tooltip: deleteActionLabel, action: requestDeleteConfirmation)
-                }
-            }
-            // Selected state is already signaled by the accent-tinted background +
-            // semibold title weight; a trailing checkmark was redundant.
+            trailingControls
         }
-        .padding(.horizontal, rowHorizontalPadding)
-        .padding(.vertical, rowVerticalPadding)
-        .frame(maxWidth: .infinity, minHeight: rowMinHeight, alignment: .leading)
-        .background(
-            Group {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
-                        .fill(Color.accentColor.opacity(isActive ? 0.28 : 0.18))
-                } else if isActive {
-                    RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.15))
-                } else if isHovered {
-                    RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
-                        .stroke(Color(NSColor.systemGray).opacity(0.5), lineWidth: 1)
+        let framedRow = content
+            .padding(.horizontal, rowHorizontalPadding)
+            .padding(.vertical, rowVerticalPadding)
+            .frame(maxWidth: .infinity, minHeight: rowMinHeight, alignment: .leading)
+            .background(rowBackground)
+        return framedRow
+            .contentShape(Rectangle())
+            // A SwiftUI `.contextMenu` tracks its menu inside SwiftUI's own machinery, which
+            // dismantles it when this row re-renders — the disappearing-lists defect Cristian
+            // reported. The AppKit-backed region presents through the window-scoped
+            // `StableMenuPresenter` instead, so rebuilds cannot tear the menu down and window
+            // close still can. The hit gate passes every non-context event through untouched.
+            .overlay(
+                StableMenuContextRegion(anchor: contextMenuAnchor) {
+                    sidebarContextMenuItems(currentContextMenuSnapshot())
                 }
-            }
-        )
-        .contentShape(Rectangle())
-        // A SwiftUI `.contextMenu` tracks its menu inside SwiftUI's own machinery, which
-        // dismantles it when this row re-renders — the disappearing-lists defect Cristian
-        // reported. The AppKit-backed region presents through the window-scoped
-        // `StableMenuPresenter` instead, so rebuilds cannot tear the menu down and window
-        // close still can. The hit gate passes every non-context event through untouched.
-        .overlay(
-            StableMenuContextRegion(anchor: contextMenuAnchor) {
-                sidebarContextMenuItems(currentContextMenuSnapshot())
-            }
-            .accessibilityHidden(true)
-        )
-        .accessibilityAction(.showMenu) {
-            (contextMenuAnchor.view as? StableMenuContextView)?.presentAtRegionOrigin()
-        }
-        .onHover { hovered in
-            isHovered = hovered
-        }
-        // Presentation is frozen in the independent native menu. Endpoint changes reset only
-        // feedback; Add re-resolves eligibility and Stop remains generation-reference qualified.
-        .onChange(of: sidebarOversightTargetEndpoint) { previous, current in
-            guard previous != current else { return }
-            resetSidebarOversightPresentation()
-        }
-        .onTapGesture(perform: handleRowTap)
-        .focusable()
-        .onKeyPress(.space) {
-            toggleSelection()
-            return .handled
-        }
-        .accessibilityLabel(title)
-        .accessibilityValue(rowAccessibilityValue)
-        .accessibilityAction(named: Text(isSelected ? "Deselect chat" : "Select chat"), toggleSelection)
-        .popover(isPresented: $showDeleteConfirmation, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Delete chat?")
-                    .font(.headline)
-                Text("This permanently deletes this chat.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Spacer()
-                    Button("Cancel") {
-                        showDeleteConfirmation = false
-                    }
-                    Button("Delete") {
-                        guard allowsDirectMutations else { return }
-                        showDeleteConfirmation = false
-                        onDelete()
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!allowsDirectMutations)
-                }
-            }
-            .padding()
-            .frame(width: 280)
-        }
-        .sheet(isPresented: $showRenameAlert) {
-            AgentSessionRenameSheet(
-                renameText: $renameText,
-                onConfirm: { newName in
-                    guard allowsDirectMutations else { return }
-                    showRenameAlert = false
-                    onRename(newName)
-                },
-                onCancel: {
-                    showRenameAlert = false
-                }
+                .accessibilityHidden(true)
             )
+            .accessibilityAction(.showMenu) {
+                (contextMenuAnchor.view as? StableMenuContextView)?.presentAtRegionOrigin()
+            }
+            .onHover { hovered in
+                isHovered = hovered
+            }
+            // Presentation is frozen in the independent native menu. Endpoint changes reset only
+            // feedback; Add re-resolves eligibility and Stop remains generation-reference qualified.
+            .onChange(of: targetEndpoint) { previous, current in
+                guard previous != current else { return }
+                resetSidebarOversightPresentation()
+            }
+            .onTapGesture(perform: handleRowTap)
+            .focusable()
+            .onKeyPress(.space) {
+                toggleSelection()
+                return .handled
+            }
+            .accessibilityLabel(title)
+            .accessibilityValue(rowAccessibilityValue)
+            .accessibilityAction(named: Text(isSelected ? "Deselect chat" : "Select chat"), toggleSelection)
+    }
+
+    private func rowTitle(oversightSummary: AgentSidebarOversightSummary?) -> some View {
+        VStack(alignment: .leading, spacing: titleVStackSpacing) {
+            HStack(spacing: titlePinSpacing) {
+                // The oversight role mark sits inline just before the title text; the status
+                // plate keeps carrying the dot/chevron run state ahead of it.
+                if oversightRole.hasMark {
+                    oversightMark(
+                        summary: oversightSummary,
+                        tooltip: oversightMarkTooltip(),
+                        interactive: allowsDirectMutations
+                            && onAddSidebarOversight != nil
+                            && onStopSidebarOversight != nil
+                            && agentSessionRowOversightMarkIsInteractive(role: oversightRole)
+                    )
+                }
+
+                Text(title)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: isActive ? .semibold : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(0)
+
+                if isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: pinFontSize))
+                        .foregroundStyle(.secondary)
+                }
+
+                if let attention = worktreeMergeAttention {
+                    mergeAttentionBadge(for: attention)
+                }
+
+                if isThreadCollapsed, hiddenThreadDescendantCount > 0 {
+                    hiddenCountChip
+                }
+            }
+
+            sidebarOversightFailureLine
         }
-        .sheet(item: $oversightSessionIDSheet) { request in
-            oversightSessionIDSheetView(for: request)
+    }
+
+    @ViewBuilder
+    private var trailingControls: some View {
+        if let commandProgressKind {
+            commandProgressIndicator(for: commandProgressKind)
+        } else if isHovered {
+            if !showsSelectionPresentation, attentionRunState != nil, let onDismissAttention {
+                Button(action: onDismissAttention) {
+                    Image(systemName: "bell.slash")
+                        .font(.system(size: 11))
+                        .foregroundColor(isDismissAttentionHovered ? .accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .onHover { isDismissAttentionHovered = $0 }
+                .hoverTooltip(dismissAttentionActionLabel)
+                .accessibilityLabel(dismissAttentionActionLabel)
+            }
+
+            if !showsSelectionPresentation, onCopySessionID != nil {
+                Button(action: performCopySessionID) {
+                    Image(systemName: showsCopiedFeedback ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11))
+                        .foregroundColor(copySessionIDIconColor)
+                }
+                .buttonStyle(.plain)
+                .onHover { isCopySessionIDHovered = $0 }
+                .hoverTooltip(showsCopiedFeedback ? "Session ID copied" : copySessionIDActionLabel)
+                .accessibilityLabel(copySessionIDActionLabel)
+                .accessibilityValue(showsCopiedFeedback ? "Session ID copied" : "")
+            }
+
+            if allowsDirectMutations {
+                agentSidebarRowActionButton(systemImage: isPinned ? "pin.slash" : "pin", isHovered: $isPinHovered, highlightColor: .accentColor, tooltip: pinActionLabel, action: onTogglePin)
+
+                agentSidebarRowActionButton(systemImage: "pencil", isHovered: $isRenameHovered, highlightColor: .accentColor, tooltip: renameActionLabel, action: beginRename)
+
+                if let onStash {
+                    agentSidebarRowActionButton(systemImage: "tray.and.arrow.down", isHovered: $isStashHovered, highlightColor: .accentColor, tooltip: stashActionLabel, action: onStash)
+                }
+
+                agentSidebarRowActionButton(systemImage: "trash", isHovered: $isDeleteHovered, highlightColor: .red, tooltip: deleteActionLabel, action: requestDeleteConfirmation)
+            }
         }
-        .onChange(of: isInteractionEnabled) { _, isEnabled in
-            guard !isEnabled else { return }
-            showDeleteConfirmation = false
-            showRenameAlert = false
-            oversightSessionIDSheet = nil
+    }
+
+    private var rowBackground: some View {
+        Group {
+            if isSelected {
+                RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
+                    .fill(highlightColor.opacity(selectedRowOpacity))
+            } else if isActive {
+                RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
+                    .fill(highlightColor.opacity(color == nil ? 0.15 : 0.32))
+            } else if let color {
+                // A coloured chat always keeps a soft background in its colour.
+                RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
+                    .fill(color.color.opacity(isHovered ? 0.2 : 0.14))
+            } else if isHovered {
+                RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
+                    .stroke(Color(NSColor.systemGray).opacity(0.5), lineWidth: 1)
+            }
         }
+    }
+
+    private var deleteConfirmation: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Delete chat?")
+                .font(.headline)
+            Text("This permanently deletes this chat.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    showDeleteConfirmation = false
+                }
+                Button("Delete") {
+                    guard allowsDirectMutations else { return }
+                    showDeleteConfirmation = false
+                    onDelete()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!allowsDirectMutations)
+            }
+        }
+        .padding()
+        .frame(width: 280)
     }
 
     /// True when this row should advertise that it was opened by an
@@ -1213,23 +1273,19 @@ struct AgentSessionRow: View {
 
     private var hiddenCountChip: some View {
         let hasHiddenAttention = hiddenThreadDescendantAttentionCount > 0
-        return Text("\(hiddenThreadDescendantCount)")
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: hasHiddenAttention ? .semibold : .medium))
-            .foregroundStyle(hasHiddenAttention ? Color.orange : Color.secondary)
+        let weight: Font.Weight = hasHiddenAttention ? .semibold : .medium
+        let textColor: Color = hasHiddenAttention ? .orange : .secondary
+        let fillColor: Color = hasHiddenAttention ? .orange : Color(NSColor.systemGray)
+        let outline = Color.orange.opacity(hasHiddenAttention ? 0.6 : 0)
+
+        let label = Text("\(hiddenThreadDescendantCount)")
+            .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: weight))
+            .foregroundStyle(textColor)
             .padding(.horizontal, chipHorizontalPadding)
             .padding(.vertical, chipVerticalPadding)
-            .background(
-                Capsule()
-                    .fill(
-                        hasHiddenAttention
-                            ? Color.orange.opacity(0.18)
-                            : Color(NSColor.systemGray).opacity(0.18)
-                    )
-            )
-            .overlay(
-                Capsule()
-                    .stroke(Color.orange.opacity(hasHiddenAttention ? 0.6 : 0), lineWidth: 1)
-            )
+        return label
+            .background(Capsule().fill(fillColor.opacity(0.18)))
+            .overlay(Capsule().stroke(outline, lineWidth: 1))
             .hoverTooltip(hiddenCountTooltip)
             .accessibilityLabel(hiddenCountTooltip)
     }
@@ -1269,6 +1325,15 @@ struct AgentSessionRow: View {
     /// plate. Orange is the same hue used elsewhere for MCP affordances
     /// (file drawer chips, in-progress streaming badge, etc).
     private static let mcpAccentColor = Color.orange
+
+    private var selectedRowOpacity: Double {
+        if color == nil { return isActive ? 0.28 : 0.18 }
+        return isActive ? 0.45 : 0.3
+    }
+
+    private var highlightColor: Color {
+        color?.color ?? .accentColor
+    }
 
     // MARK: - Unified status plate
 
@@ -1332,16 +1397,17 @@ struct AgentSessionRow: View {
     /// Compact bound-worktree marker overlaid on the status plate's
     /// bottom-right corner. Purely decorative for hit-testing so it never
     /// blocks the disclosure chevron, and layout-neutral so the title's
-    /// leading X stays a pure function of `threadDepth`. Its identity is
-    /// folded into `plateTooltip` / `plateAccessibilityLabel`.
+    /// leading X stays a pure function of `threadDepth`. The plate tooltip
+    /// and focusable row expose the worktree identity.
     @ViewBuilder
     private var worktreeMarker: some View {
         if let worktree {
-            worktreeMarkerShape(for: worktree)
-                .frame(width: 7, height: 7)
+            let marker = worktree.compactMarker
+            worktreeMarkerShape(marker, color: worktree.color)
+                .frame(width: marker.size.width, height: marker.size.height)
                 .padding(1.3)
                 .background(
-                    Circle().fill(Color(NSColor.controlBackgroundColor))
+                    Capsule().fill(Color(NSColor.controlBackgroundColor))
                 )
                 .offset(x: 2.5, y: 2.5)
                 .allowsHitTesting(false)
@@ -1349,25 +1415,23 @@ struct AgentSessionRow: View {
         }
     }
 
-    /// Marker geometry. Available worktrees use the persisted marker style
-    /// (filled dot for dot/capsule, hollow ring for ring); missing worktrees
-    /// always render a muted dashed ring so a stale binding reads as such.
     @ViewBuilder
-    private func worktreeMarkerShape(for worktree: AgentWorktreeIndicator) -> some View {
-        if !worktree.isAvailable {
+    private func worktreeMarkerShape(_ marker: AgentWorktreeIndicator.CompactMarker, color: Color) -> some View {
+        switch marker {
+        case .unavailable:
             Circle()
                 .strokeBorder(
-                    Color.secondary,
+                    Color.orange,
                     style: StrokeStyle(lineWidth: 1.3, dash: [1.6, 1.4])
                 )
-        } else if worktree.markerStyle == .ring {
+        case .ring:
             Circle()
-                .strokeBorder(worktree.color, lineWidth: 1.7)
-        } else {
-            Circle()
-                .fill(worktree.color)
+                .strokeBorder(color, lineWidth: 1.7)
+        case .dot, .capsule:
+            Capsule()
+                .fill(color)
                 .overlay(
-                    Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
+                    Capsule().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
                 )
         }
     }
@@ -1541,14 +1605,9 @@ struct AgentSessionRow: View {
         }
     }
 
-    /// Accessibility companion to `plateTooltip`. Always returns a
-    /// non-empty label for MCP-controlled roots so VoiceOver still
-    /// announces the affordance after the rail was removed.
+    /// The focusable row announces worktree identity; the plate announces run status.
     private var plateAccessibilityLabel: String {
-        if let tip = plateTooltip {
-            return tip
-        }
-        return isMCPControlledRoot ? "MCP controlled" : ""
+        statusPlateTooltip ?? (isMCPControlledRoot ? "MCP controlled" : "")
     }
 
     private func commandProgressIndicator(

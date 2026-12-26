@@ -2,6 +2,7 @@ import Combine
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
+import RepoPromptWorkspaceCore
 import XCTest
 
 @MainActor
@@ -482,7 +483,6 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
 
         let composition = WindowStateCompositionFactory.make(
             windowID: -602,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService(),
             settingsStore: store
         )
