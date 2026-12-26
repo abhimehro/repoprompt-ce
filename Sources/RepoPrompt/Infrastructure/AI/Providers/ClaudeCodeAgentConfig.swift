@@ -1,7 +1,9 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
+import RepoPromptProcess
 
 #if DEBUG
     private var claudeCodeAgentConfigDebugLoggingEnabled = false
@@ -141,7 +143,7 @@ extension ClaudeCodeAgentConfig {
         let resolvedCommand = commandName ?? "claude"
         let modelSpecifier = ClaudeModelSpecifier(raw: modelString)
         claudeCodeAgentConfigDebugLog("Using command '\(resolvedCommand)' (DEBUG build)")
-        let additionalPathHints = CLIPathHints.claudeCode
+        let additionalPathHints = CLILaunchProfiles.claudeCodeProviderSpecificPaths
         let resolvedModel = modelSpecifier.runtimeModelParam
         let connectTimeout = max(1, sdkConnectTimeoutSeconds)
         let relaunchAttempts = max(0, sdkRelaunchMaxAttempts)

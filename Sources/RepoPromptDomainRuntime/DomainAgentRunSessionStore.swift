@@ -131,15 +131,30 @@ private actor DomainAgentCancellationCompletionTracker {
     }
 }
 
+enum DomainAgentWaitTimeout {
+    /// Converts seconds to nanoseconds, saturating at `UInt64.max`.
+    ///
+    /// `Double(UInt64.max)` rounds up to exactly 2^64, so clamping the *seconds* against it and then
+    /// multiplying produces a Double equal to 2^64, and converting that to `UInt64` traps. Clamping
+    /// after the multiplication, against a value that is strictly representable, avoids the trap for
+    /// any finite input including absurdly large caller timeouts.
+    static func nanoseconds(_ timeoutSeconds: TimeInterval) -> UInt64 {
+        guard timeoutSeconds.isFinite, timeoutSeconds > 0 else { return 0 }
+        let nanoseconds = (timeoutSeconds * 1_000_000_000).rounded(.up)
+        // The multiplication itself can overflow to infinity for an absurdly large caller timeout.
+        // That means "longer than we can represent", so it must saturate rather than collapse to 0 —
+        // a 0 here would fire the timeout task immediately and silently convert a long wait into an
+        // instant timeout.
+        guard nanoseconds.isFinite else { return UInt64.max }
+        guard nanoseconds > 0 else { return 0 }
+        guard nanoseconds < Double(UInt64.max) else { return UInt64.max }
+        return UInt64(nanoseconds)
+    }
+}
+
 package actor DomainAgentRunSessionStore {
     package typealias Registration = DomainAgentSessionRegistration
     package typealias WaitCursor = DomainAgentSessionWaitCursor
-
-    private static func timeoutNanoseconds(_ timeoutSeconds: TimeInterval) -> UInt64 {
-        guard timeoutSeconds.isFinite, timeoutSeconds > 0 else { return 0 }
-        let maxSeconds = Double(UInt64.max) / 1_000_000_000
-        return UInt64((min(timeoutSeconds, maxSeconds) * 1_000_000_000).rounded(.up))
-    }
 
     package enum EpochBeginResult: Equatable, Sendable {
         case accepted(DomainAgentRunTurnEpoch)
@@ -209,6 +224,7 @@ package actor DomainAgentRunSessionStore {
         var epochStates: [UUID: EpochState] = [:]
         var waiters: [Waiter] = []
         var expiryTask: Task<Void, Never>?
+        var registrationEnded: (@Sendable (Registration) async -> Void)?
         var nextEpochOrdinal: UInt64 = 1
         var continuityGeneration: UInt64 = 0
     }
@@ -338,6 +354,7 @@ package actor DomainAgentRunSessionStore {
         }
         if let previous = records.removeValue(forKey: sessionID) {
             previous.expiryTask?.cancel()
+            notifyRegistrationEnded(previous)
             expireWaiters(previous.waiters)
             cancellationHandlers.removeValue(forKey: sessionID)
             recordRejectedOperation(
@@ -694,7 +711,11 @@ package actor DomainAgentRunSessionStore {
                 steeringOriginRunID: pending.steeringOriginRunID
             ))
         }
-        if let timeoutSeconds, timeoutSeconds <= 0 {
+        let clock = ContinuousClock()
+        let timeoutDeadline = timeoutSeconds.map {
+            clock.now.advanced(by: .nanoseconds(DomainAgentWaitTimeout.nanoseconds($0)))
+        }
+        if let timeoutDeadline, timeoutDeadline <= clock.now {
             return .timedOut
         }
 
@@ -739,12 +760,10 @@ package actor DomainAgentRunSessionStore {
                     )))
                     return
                 }
-                let timeoutTask: Task<Void, Never>? = timeoutSeconds.map { timeout in
+                let timeoutTask: Task<Void, Never>? = timeoutDeadline.map { deadline in
                     Task { [weak self] in
                         do {
-                            try await Task.sleep(
-                                nanoseconds: Self.timeoutNanoseconds(timeout)
-                            )
+                            try await clock.sleep(until: deadline, tolerance: .milliseconds(50))
                             await self?.timeoutWaiter(sessionID: cursor.registration.sessionID, waiterID: waiterID)
                         } catch {}
                     }
@@ -798,10 +817,27 @@ package actor DomainAgentRunSessionStore {
         records[sessionID] != nil
     }
 
+    /// Join the existing exact registration lifetime; this does not add a timer or renew it.
+    package func observeRegistrationEnd(
+        _ registration: Registration, observer: @escaping @Sendable (Registration) async -> Void
+    ) -> Bool {
+        guard var record = currentRecord(for: registration, operation: "observe_registration_end") else { return false }
+        record.registrationEnded = observer
+        records[registration.sessionID] = record
+        return true
+    }
+
+    private func notifyRegistrationEnded(_ record: Record) {
+        guard let observer = record.registrationEnded else { return }
+        let registration = record.registration
+        Task { await observer(registration) }
+    }
+
     package func cleanup(registration: Registration) {
         guard let record = currentRecord(for: registration, operation: "cleanup") else { return }
         records.removeValue(forKey: registration.sessionID)
         record.expiryTask?.cancel()
+        notifyRegistrationEnded(record)
         expireWaiters(record.waiters)
         cancellationHandlers.removeValue(forKey: registration.sessionID)
         updateMetadata(for: record, state: .dormant, resumable: true)
@@ -841,6 +877,7 @@ package actor DomainAgentRunSessionStore {
         #endif
         for record in activeRecords.values {
             record.expiryTask?.cancel()
+            notifyRegistrationEnded(record)
             resume(record.waiters, with: .cancelled)
         }
 
@@ -1042,6 +1079,7 @@ package actor DomainAgentRunSessionStore {
         else { return }
         records.removeValue(forKey: cursor.registration.sessionID)
         expireWaiters(record.waiters)
+        notifyRegistrationEnded(record)
         cancellationHandlers.removeValue(forKey: cursor.registration.sessionID)
         updateMetadata(for: record, state: .dormant, resumable: true)
         scheduleMetadataPersistence()

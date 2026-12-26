@@ -2,8 +2,12 @@ import Foundation
 import SwiftUI
 
 struct BashResultCard: View {
+    #if DEBUG
+        @MainActor static var outputProbe: ((UUID, String?) -> Void)?
+    #endif
+
     let item: AgentChatItem
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure("BashResultCard") private var isExpanded = false
 
     @Environment(\.agentLiveBashExecutionByItemID) private var liveBashExecutionByItemID
 
@@ -45,6 +49,9 @@ struct BashResultCard: View {
     var body: some View {
         let liveExecution = liveBashExecutionByItemID[item.id]
         let parsedResult = liveExecution?.parsedResult ?? BashToolResultParser.parse(raw: item.toolResultJSON, argsJSON: item.toolArgsJSON)
+        #if DEBUG
+            let _ = Self.outputProbe?(item.id, parsedResult.output)
+        #endif
         ToolCardContainer(
             iconName: toolIcon(for: item.toolName),
             iconColor: ToolCardAccentResolver.color(for: item.toolName),

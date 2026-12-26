@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -89,6 +90,41 @@ final class AgentSessionLanePolicyTests: XCTestCase {
             AgentModelCatalog.resolveSelectionID("codexExec:unadvertised-future-model-high", availability: availability),
             "Legacy launch resolver remains permissive"
         )
+    }
+
+    func testAntigravityCurrentModelChangePreservesExactAdmissionButRemovalFencesProducers() throws {
+        let catalog = AgentModelCatalogRuntime.shared
+        let registry = catalog.acpRegistry
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let availability = AgentModelCatalog.AvailabilityContext.none.assumingAvailable(.antigravity)
+        let low = AgentModelOption(rawValue: "fixture-gemini-low", displayName: "Low", description: nil, isDefault: false)
+        let high = AgentModelOption(rawValue: "fixture-gemini-high", displayName: "High", description: nil, isDefault: false)
+        let id = "antigravity:\(low.rawValue)"
+        XCTAssertTrue(registry.updateDiscoveredModels(.init(options: [low, high], currentModelRaw: low.rawValue), for: .antigravity))
+        let generation = catalog.productionGeneration(for: .antigravity)
+        let options = AgentModelCatalog.options(for: .antigravity, availability: availability)
+        XCTAssertEqual(try AgentSessionLanePolicy.resolveModel(id, availability: availability).modelRaw, low.rawValue)
+
+        XCTAssertTrue(registry.updateDiscoveredModels(.init(options: [low, high], currentModelRaw: high.rawValue), for: .antigravity))
+        XCTAssertEqual(registry.resolvedSnapshot(for: .antigravity)?.currentModelRaw, high.rawValue)
+        XCTAssertEqual(catalog.productionGeneration(for: .antigravity), generation)
+        XCTAssertNoThrow(try AgentSessionLanePolicy.resolveModel(id, availability: availability))
+        XCTAssertTrue(AgentModelCatalog.isValid(rawModel: low.rawValue, for: .antigravity, availability: availability))
+        XCTAssertThrowsError(try AgentSessionLanePolicy.resolveModel(id, availability: .none)) {
+            XCTAssertEqual($0 as? AgentModelCatalogRuntime.AdmissionError, .unavailable)
+        }
+
+        XCTAssertTrue(registry.updateDiscoveredModels(.init(options: [high], currentModelRaw: high.rawValue), for: .antigravity))
+        XCTAssertThrowsError(try AgentSessionLanePolicy.resolveModel(id, availability: availability)) {
+            XCTAssertEqual($0 as? AgentModelCatalogRuntime.AdmissionError, .catalogueUnavailable)
+        }
+        XCTAssertFalse(catalog.record(options, for: .antigravity, generation: generation))
+        _ = AgentModelCatalog.options(for: .antigravity, availability: availability)
+        XCTAssertNoThrow(try AgentSessionLanePolicy.resolveModel("antigravity:\(high.rawValue)", availability: availability))
+        XCTAssertThrowsError(try AgentSessionLanePolicy.resolveModel(id, availability: availability)) {
+            XCTAssertEqual($0 as? AgentModelCatalogRuntime.AdmissionError, .unadvertised)
+        }
     }
 
     func testACPResetInvalidatesProducerThatReadBeforeMemoryWasCleared() throws {
@@ -470,12 +506,12 @@ final class AgentSessionLanePolicyTests: XCTestCase {
             XCTAssertEqual(source.createdByOverseerSessionID, sourceCreatorID)
             XCTAssertEqual(source.items.count, 2)
             viewModel.setAgentModeActive(true)
-            var savedCreator: UUID?
-            var saveWasCalled = false
+            // The source may autosave during activation. Check all writes for the child,
+            // regardless of which tab saves last.
+            var saves: [AgentSession] = []
             viewModel.test_setAgentSessionSaver { session, _, _ in
-                savedCreator = session.createdByOverseerSessionID
-                saveWasCalled = true
-                return root.appendingPathComponent("handoff-session.json")
+                saves.append(session)
+                return root.appendingPathComponent("\(session.id).json")
             }
             let cutoff = try XCTUnwrap(source.items.last?.id)
             let destinationTabID = try await viewModel.prepareHandoffToNewTab(
@@ -484,9 +520,17 @@ final class AgentSessionLanePolicyTests: XCTestCase {
                 destinationModelRaw: source.selectedModelRaw,
                 destinationReasoningEffortRaw: source.selectedReasoningEffortRaw
             )
-            XCTAssertTrue(saveWasCalled)
-            XCTAssertNil(savedCreator)
-            XCTAssertNil(viewModel.sessions[destinationTabID]?.createdByOverseerSessionID)
+            let child = try XCTUnwrap(viewModel.sessions[destinationTabID])
+            let childID = try XCTUnwrap(child.activeAgentSessionID)
+            XCTAssertNotEqual(childID, sourceSessionID)
+            let childSaves = saves.filter { $0.composeTabID == destinationTabID || $0.id == childID }
+            XCTAssertFalse(childSaves.isEmpty)
+            for save in childSaves {
+                XCTAssertEqual(save.id, childID)
+                XCTAssertEqual(save.composeTabID, destinationTabID)
+                XCTAssertNil(save.createdByOverseerSessionID)
+            }
+            XCTAssertNil(child.createdByOverseerSessionID)
             XCTAssertEqual(source.createdByOverseerSessionID, sourceCreatorID)
         } catch {
             await cleanup()

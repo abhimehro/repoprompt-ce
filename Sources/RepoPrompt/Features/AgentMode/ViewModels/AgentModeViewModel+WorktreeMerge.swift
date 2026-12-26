@@ -1,81 +1,11 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
-
-struct WorktreeMergeReviewScope: Hashable {
-    let windowID: Int
-    let tabID: UUID
-}
-
-struct PendingWorktreeMergeReview: Identifiable, Equatable {
-    let id: UUID
-    let scope: WorktreeMergeReviewScope
-    let operationID: String
-    let sourceLabel: String
-    let sourceBranch: String?
-    let sourcePath: String
-    let sourceHead: String
-    let targetLabel: String
-    let targetBranch: String?
-    let targetPath: String
-    let targetHead: String
-    let mergeBase: String
-    let visualization: String
-    let summary: GitWorktreeMergeSummary?
-    let artifacts: GitWorktreeMergePreviewArtifacts?
-    let conflictPrediction: GitWorktreeMergeConflictPrediction
-    let createdAt: Date
-
-    init(
-        id: UUID = UUID(),
-        scope: WorktreeMergeReviewScope,
-        preview: GitWorktreeMergePreview,
-        createdAt: Date = Date()
-    ) {
-        let inspection = preview.inspection
-        self.id = id
-        self.scope = scope
-        operationID = preview.operationID
-        sourceLabel = inspection.source.displayName
-        sourceBranch = inspection.source.branch
-        sourcePath = inspection.source.path
-        sourceHead = inspection.sourceHead
-        targetLabel = inspection.target.displayName
-        targetBranch = inspection.target.branch
-        targetPath = inspection.target.path
-        targetHead = inspection.targetHead
-        mergeBase = inspection.mergeBase
-        visualization = inspection.visualization
-        summary = inspection.summary
-        artifacts = preview.artifacts
-        conflictPrediction = inspection.conflictPrediction
-        self.createdAt = createdAt
-    }
-}
-
-enum WorktreeMergeReviewDecision: Equatable {
-    case accept
-    case reject(reason: String)
-    case timeout
-    case cancelled(reason: String)
-
-    var cancelledReason: String? {
-        switch self {
-        case .accept:
-            nil
-        case let .reject(reason):
-            reason
-        case .timeout:
-            "Timed out while waiting for worktree merge approval."
-        case let .cancelled(reason):
-            reason
-        }
-    }
-}
 
 enum WorktreeMergeSourceBindingResolver {
     enum ResolverError: LocalizedError, Equatable {
@@ -401,11 +331,18 @@ enum AgentWorktreeMergeCoordinator {
 
 @MainActor
 extension AgentModeViewModel {
-    private func mergeAdmission(sessionID: UUID) throws -> AgentSessionWorktreeRuntime.Admission {
+    private func mergeAdmission(sessionID: UUID) async throws -> AgentSessionWorktreeRuntime.Admission {
         guard let command = try runtimeCommand(sessionID: sessionID) else {
             throw MCPError.invalidParams("The requested agent session is not currently available.")
         }
-        return try command.writer.scope.worktrees.admit(command)
+        // Canonical hosts borrow their own workspace activation; `admitForExecution` revalidates
+        // command currency and bindings after its suspension and falls back to the legacy adapter.
+        let admission = try await command.writer.scope.worktrees.admitForExecution(command)
+        guard admission.command.writer.scope === runtimeSessionStore else {
+            throw AgentSessionWorktreeRuntime.TransitionError.stale
+        }
+        try admission.requireCurrent()
+        return admission
     }
 
     func previewWorktreeMerge(
@@ -413,7 +350,7 @@ extension AgentModeViewModel {
         workspaceDirectory: URL? = nil, contextLines: Int = 3, detectRenames: Bool = false,
         publishArtifacts: Bool = true, graphLimit: Int = 24
     ) async throws -> GitWorktreeMergePreview {
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.previewMerge(
             admission: admission, repoRoot: repoRoot, target: target, workspaceDirectory: workspaceDirectory,
             contextLines: contextLines, detectRenames: detectRenames, publishArtifacts: publishArtifacts, graphLimit: graphLimit
@@ -425,7 +362,7 @@ extension AgentModeViewModel {
         timeoutSeconds: TimeInterval = MCPTimeoutPolicy.worktreeMergeApprovalTimeoutSeconds,
         commitMessage: String? = nil
     ) async throws -> GitWorktreeMergeApplyResult {
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.applyMerge(
             admission: admission, operationID: operationID, review: true,
             timeoutSeconds: timeoutSeconds, commitMessage: commitMessage
@@ -433,7 +370,7 @@ extension AgentModeViewModel {
     }
 
     func applyConfirmedWorktreeMerge(sessionID: UUID, operationID: String, commitMessage: String? = nil) async throws -> GitWorktreeMergeApplyResult {
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.applyMerge(
             admission: admission, operationID: operationID, review: false, commitMessage: commitMessage
         )
@@ -448,13 +385,13 @@ extension AgentModeViewModel {
 
     func continueWorktreeMerge(sessionID: UUID, operationID: String, confirmed: Bool = true, commitMessage: String? = nil) async throws -> GitWorktreeMergeApplyResult {
         guard confirmed else { throw MCPError.invalidParams("continue requires confirmation.") }
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.continueMerge(admission: admission, operationID: operationID, commitMessage: commitMessage)
     }
 
     func abortWorktreeMerge(sessionID: UUID, operationID: String, confirmed: Bool = true) async throws -> GitWorktreeMergeAbortResult {
         guard confirmed else { throw MCPError.invalidParams("abort requires confirmation.") }
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.abortMerge(admission: admission, operationID: operationID)
     }
 

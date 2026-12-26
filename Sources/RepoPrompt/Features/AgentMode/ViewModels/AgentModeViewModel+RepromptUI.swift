@@ -1,9 +1,10 @@
+import Combine
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
 
-/// V4 acknowledges one rewrite billing route, attachment names, and the optional recent-chat exposure.
-/// Earlier receipts did not cover attachment names and cannot authorize this disclosure.
+/// Records authorization for intercepting ordinary Send on a specific route and payload.
+/// An explicit one-draft Re-prompt action does not consult or change this receipt.
 enum AgentRepromptDisclosure {
     static let key = "agentReprompt.rewriteRecipient.v4."
     static func isAcknowledged(providerID: String?, defaults: UserDefaults) -> Bool {
@@ -15,7 +16,7 @@ enum AgentRepromptDisclosure {
         defaults.set(true, forKey: key + providerID)
     }
 
-    /// Essential informed-consent facts, kept short enough to read before enabling.
+    /// Describes the request alongside the composer controls.
     static func summary(modelName: String, routeName: String, includesRecentChat: Bool) -> [String] {
         let payload = includesRecentChat
             ? "your message, guidance, attachment names, the session title and recent chat excerpts"
@@ -25,16 +26,6 @@ enum AgentRepromptDisclosure {
             "\(routeName) billing and retention apply. Avoid secrets.",
             "Model Router or Auto Effort, if on, may judge the draft before you send."
         ]
-    }
-
-    /// Describes the current, user-configurable Re-prompt bindings (empty when cleared).
-    static func howItWorks(rewriteKey: String, sendOriginalKey: String) -> String {
-        let rewrite = rewriteKey.isEmpty ? "" : ", \(rewriteKey) rewrites again"
-        let original = sendOriginalKey.isEmpty ? "" : ", \(sendOriginalKey) sends the original immediately"
-        return "Send or Return rewrites the message in the composer; press either again to send the visible text. "
-            + "You can keep editing at any time; typing stops the rewrite. Esc restores the original for your next Send\(rewrite)\(original). "
-            + "Clarification is optional; an answer may trigger one more rewrite. Send automatically mode "
-            + "(Re-prompt menu) dispatches completed rewrites unless a question or slash-leading text needs review."
     }
 }
 
@@ -82,7 +73,7 @@ extension AgentModeViewModel {
         // The configured/runtime-facing list, not every parseable catalog ID.
         let candidates = repromptAvailability == nil ? (promptManager?.availableModels ?? []) : AIModel.allModels()
         return candidates.filter { model in
-            AgentRepromptModelPolicy.supportsSideCall(model) && model.canStream
+            AgentOperationEligibility.AIOperation.reprompt.supports(model)
                 && (repromptAvailability?(model) ?? (promptManager?.mcpOracleIsProviderConfigured(for: model) == true))
         }
     }
@@ -93,12 +84,6 @@ extension AgentModeViewModel {
 
     func resolvedRepromptModel(session: TabSession? = nil) -> AIModel? {
         repromptModelResolution(session: session).model
-    }
-
-    /// One fresh menu projection; actions still resolve availability independently.
-    func repromptMenuModels() -> (configured: [AIModel], resolved: AIModel?) {
-        let configured = configuredRepromptModels()
-        return (configured, repromptModelResolution(configured: configured).model)
     }
 
     /// Automatic defaults are pinned only once Re-prompt is enabled or a preparation begins, so
@@ -151,44 +136,62 @@ extension AgentModeViewModel {
         updateRepromptPreferences { $0.agentRepromptIncludesRecentChat = enabled ? nil : false }
     }
 
-    func repromptPillProps() -> AgentRepromptPillProps {
-        let resolution = repromptModelResolution()
-        let model = resolution.model
-        let recipient = model.map { model in
-            let route = ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: model).map { String(describing: $0.backendID) }
-                ?? String(describing: model.providerType)
-            return route + (repromptIncludesRecentChat ? ".recent-chat" : ".no-chat")
-        }
-        return .init(
-            isOn: repromptEnabled, isAvailable: model != nil, isPreparing: repromptOperation?.phase.isStreaming == true,
-            modelDisplayName: model?.displayName ?? "Choose a model", providerID: recipient,
-            requiresDisclosure: !AgentRepromptDisclosure.isAcknowledged(providerID: recipient, defaults: .standard),
-            unavailableReason: resolution.unavailableReason
+    func repromptAutomaticRecipient(for model: AIModel) -> String {
+        let route = ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: model).map { String(describing: $0.backendID) }
+            ?? String(describing: model.providerType)
+        return route + (repromptIncludesRecentChat ? ".recent-chat" : ".no-chat")
+    }
+
+    func repromptCanRewriteOnSend(model: AIModel) -> Bool {
+        repromptAvailability != nil || AgentRepromptDisclosure.isAcknowledged(
+            providerID: repromptAutomaticRecipient(for: model), defaults: .standard
         )
     }
 
-    func setRepromptEnabled(_ enabled: Bool, acknowledgingProviderID: String? = nil) {
+    func repromptPillProps() -> AgentRepromptPillProps {
+        let configured = configuredRepromptModels()
+        let resolution = repromptModelResolution(configured: configured)
+        let model = resolution.model
+        return .init(
+            enabledIntent: repromptEnabled,
+            isOn: repromptEnabled && (model.map { repromptCanRewriteOnSend(model: $0) } ?? true),
+            isAvailable: model != nil, isPreparing: repromptOperation?.phase.isStreaming == true,
+            modelDisplayName: model?.displayName ?? "Choose a model", unavailableReason: resolution.unavailableReason,
+            dataDisclosure: model.map { model in
+                AgentRepromptDisclosure.summary(
+                    modelName: model.displayName, routeName: repromptRouteName(for: model),
+                    includesRecentChat: repromptIncludesRecentChat
+                )
+            } ?? [],
+            configuredModels: configured, resolvedModel: model, modelSelectionRaw: repromptModelSelectionRaw()
+        )
+    }
+
+    /// A click authorizes the recipient and payload shown at render time, not a new default.
+    func validateRepromptPillDisclosure(_ shown: AgentRepromptPillProps) -> Bool {
+        let snapshot = makeStatusPillsSnapshot()
+        let current = snapshot.reprompt
+        guard current.resolvedModel != nil, current.resolvedModel == shown.resolvedModel,
+              current.dataDisclosure == shown.dataDisclosure
+        else {
+            ui.statusPills.update(snapshot)
+            return false
+        }
+        return true
+    }
+
+    func setRepromptEnabled(_ enabled: Bool) {
         if enabled {
-            let props = repromptPillProps()
-            guard props.isAvailable, let providerID = props.providerID else { return }
-            if let acknowledgingProviderID {
-                guard acknowledgingProviderID == providerID else { return }
-                AgentRepromptDisclosure.acknowledge(providerID: providerID, defaults: .standard)
-            }
-            guard AgentRepromptDisclosure.isAcknowledged(providerID: providerID, defaults: .standard) else { return }
+            guard let model = repromptModelResolution(pinningDefault: true).model else { return }
+            AgentRepromptDisclosure.acknowledge(providerID: repromptAutomaticRecipient(for: model), defaults: .standard)
         } else {
             // Turning Re-prompt off stops every rewrite, including those in sessions not on screen.
             for operation in Array(repromptOperations.values) where operation.phase.isBusy {
                 operation.cancel()
             }
+            if repromptOperations.isEmpty { repromptDefaultModel = nil }
         }
         repromptEnabled = enabled
-        if enabled {
-            // Freeze the consented route synchronously, with no await since recipient validation.
-            _ = repromptModelResolution(pinningDefault: true)
-        } else if repromptOperations.isEmpty {
-            repromptDefaultModel = nil
-        }
         ui.statusPills.update(makeStatusPillsSnapshot())
     }
 
@@ -228,5 +231,34 @@ extension AgentModeViewModel {
         kept.draftAtInvalidation = recovery.text
         repromptUIStore.recoveries[tabID] = kept
         return true
+    }
+}
+
+extension AgentModeViewModel {
+    /// Keep availability current even while the optional button is hidden.
+    func observeRepromptModelCatalog() {
+        availableModelChanges
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
+            .store(in: &cancellables)
+    }
+
+    private var availableModelChanges: AnyPublisher<Void, Never> {
+        guard let promptManager else { return Empty().eraseToAnyPublisher() }
+        let models = promptManager.$availableModels.map { _ in () }.eraseToAnyPublisher()
+        guard let api = promptManager.apiSettingsViewModel else { return models }
+        // Key validation can fail without publishing a new model list.
+        let readiness = Publishers.MergeMany([
+            api.$isAnthropicKeyValid, api.$isOpenAIKeyValid, api.$isGeminiKeyValid,
+            api.$isAzureKeyValid, api.$isOpenRouterKeyValid, api.$isOllamaURLValid,
+            api.$isOllamaModelValid, api.$isDeepSeekKeyValid, api.$isFireworksKeyValid,
+            api.$isCustomProviderValid, api.$isGrokKeyValid, api.$isGroqKeyValid,
+            api.$isZaiKeyValid, api.$isAntigravityCLIInstalled
+        ].map { $0.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher() })
+        return models.merge(with: api.$agentAvailability.dropFirst().map { _ in () }, readiness)
+            .eraseToAnyPublisher()
     }
 }

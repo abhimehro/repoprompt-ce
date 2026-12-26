@@ -5,6 +5,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptMCPServer
 import RepoPromptProcess
 import RepoPromptSettingsCore
 
@@ -32,10 +33,33 @@ final class AgentRuntimeProviderService {
         modelString: String? = nil,
         runType: AgentRunType = .discover,
         workspacePath: String? = nil,
-        modelParameterSelections: [ACPModelParameterSelection] = []
+        modelParameterSelections: [ACPModelParameterSelection] = [],
+        discoveryRegistration: MCPRunRoutingCleanupReceipt? = nil,
+        replacementRegistration: (@MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt)? = nil
     ) -> HeadlessAgentProvider {
+        @Sendable func callbacks(_ receipt: MCPRunRoutingCleanupReceipt?) -> HeadlessExpectedPIDCallbacks {
+            .init(
+                register: { await ServerNetworkManager.shared.registerExpectedAgentPID($0, for: $1, runID: $2, registration: receipt) },
+                clear: { await ServerNetworkManager.shared.clearExpectedAgentPID($0, for: $1, runID: $2, registration: receipt) },
+                runBindingTicket: receipt?.runBindingTicket
+            )
+        }
+        let expectedPID = callbacks(discoveryRegistration)
         if Self.enableDebugLogging {
             Self.logger.debug("Creating provider for agent: \(agent.displayName), model: \(modelString ?? "default"), runType: \(String(describing: runType))")
+        }
+        guard AgentOperationEligibility.AgentOperation.contextBuilder.supports(agent) else {
+            return UnsupportedHeadlessAgentProvider(reason: "\(agent.displayName) does not support Context Builder discovery.")
+        }
+        // The discovery operation owns final-context drain and cleanup. The provider borrows
+        // the registration only for the PID callbacks made by its exact spawned process.
+        let controller: ACPHeadlessAgentProviderBridge.ControllerFactory = { provider, request, diagnosticSink in
+            try ACPAgentSessionController(
+                provider: provider,
+                runRequest: request,
+                host: ACPAgentSessionAppHost(discoveryRegistration: discoveryRegistration),
+                diagnosticSink: diagnosticSink
+            )
         }
         switch agent {
         case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
@@ -47,6 +71,9 @@ final class AgentRuntimeProviderService {
             )
             var processConfig = CLIProcessConfiguration(
                 command: config.commandName,
+                environment: expectedPID.runBindingTicket.map {
+                    [MCPBootstrapProtocol.runBindingTicketEnvironmentKey: $0]
+                } ?? [:],
                 environmentFilter: ProviderEnvironmentFiltering.cliFilter(for: config.runtimeVariant.agentKind),
                 enableDebugLogging: Self.enableDebugLogging,
                 captureStdoutTailBytes: 128 * 1024,
@@ -58,7 +85,7 @@ final class AgentRuntimeProviderService {
             if Self.enableDebugLogging {
                 Self.logger.debug("Created ClaudeCodeAgentProvider")
             }
-            return ClaudeCodeAgentProvider(runner: runner, config: config)
+            return ClaudeCodeAgentProvider(runner: runner, config: config, expectedPID: expectedPID)
         case .codexExec:
             let config = CodexExecAgentConfig(
                 modelString: modelString,
@@ -68,7 +95,10 @@ final class AgentRuntimeProviderService {
             if Self.enableDebugLogging {
                 Self.logger.debug("Created CodexExecAgentProvider")
             }
-            return CodexExecAgentProvider(config: config)
+            return CodexExecAgentProvider(config: config, expectedPID: expectedPID, retryPID: {
+                guard let replacementRegistration else { return expectedPID }
+                return try await callbacks(replacementRegistration())
+            })
         case .openCode:
             let config = OpenCodeAgentConfig(
                 modelString: modelString,
@@ -79,7 +109,7 @@ final class AgentRuntimeProviderService {
             if Self.enableDebugLogging {
                 Self.logger.debug("Created OpenCodeACPHeadlessAgentProvider")
             }
-            return OpenCodeACPHeadlessAgentProvider(config: config, workspacePath: workspacePath)
+            return OpenCodeACPHeadlessAgentProvider(config: config, workspacePath: workspacePath, controllerFactory: controller)
         case .cursor:
             let config = CursorAgentConfig(
                 enableDebugLogging: Self.enableDebugLogging,
@@ -91,7 +121,7 @@ final class AgentRuntimeProviderService {
             if Self.enableDebugLogging {
                 Self.logger.debug("Created CursorACPHeadlessAgentProvider")
             }
-            return CursorACPHeadlessAgentProvider(config: config, workspacePath: workspacePath)
+            return CursorACPHeadlessAgentProvider(config: config, workspacePath: workspacePath, controllerFactory: controller)
         case .grokBuild:
             let config = GrokBuildAgentConfig(
                 enableDebugLogging: Self.enableDebugLogging,
@@ -103,9 +133,9 @@ final class AgentRuntimeProviderService {
             if Self.enableDebugLogging {
                 Self.logger.debug("Created GrokBuildACPHeadlessAgentProvider")
             }
-            return GrokBuildACPHeadlessAgentProvider(config: config, workspacePath: workspacePath)
+            return GrokBuildACPHeadlessAgentProvider(config: config, workspacePath: workspacePath, controllerFactory: controller)
         case .antigravity:
-            return UnsupportedHeadlessAgentProvider(reason: "Headless execution is not supported for this provider.")
+            return AntigravityACPHeadlessAgentProvider(modelString: modelString)
         case .devin:
             return DevinACPHeadlessAgentProvider(
                 config: DevinAgentConfig(
@@ -113,7 +143,7 @@ final class AgentRuntimeProviderService {
                     includeRepoPromptMCPServer: true,
                     modelString: modelString
                 ),
-                workspacePath: workspacePath
+                workspacePath: workspacePath, controllerFactory: controller
             )
         }
     }

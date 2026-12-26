@@ -18,13 +18,16 @@ public struct ClaudeSDKNDJSONTranslator {
     private var toolNameByToolUseID: [String: String] = [:]
     private var invocationIDByToolUseID: [String: UUID] = [:]
     private let enableDebugLogging: Bool
+    private let defersSizeFailuresToTerminalOwner: Bool
     private let treatsToolResultErrorsAsHostOwned: @Sendable (String) -> Bool
 
     public init(
         enableDebugLogging: Bool = false,
+        defersSizeFailuresToTerminalOwner: Bool = false,
         treatsToolResultErrorsAsHostOwned: @escaping @Sendable (String) -> Bool = { _ in false }
     ) {
         self.enableDebugLogging = enableDebugLogging
+        self.defersSizeFailuresToTerminalOwner = defersSizeFailuresToTerminalOwner
         self.treatsToolResultErrorsAsHostOwned = treatsToolResultErrorsAsHostOwned
     }
 
@@ -73,6 +76,7 @@ public struct ClaudeSDKNDJSONTranslator {
         case "system":
             return parseSystemMessage(json)
         case "assistant", "message":
+            if defersSizeFailuresToTerminalOwner, ClaudeSDKSizeFailure.isSyntheticRejection(json) { return [Self.unrepresentedActivity] }
             return parseAssistantMessage(json)
         case "user":
             return parseUserMessage(json)
@@ -149,6 +153,7 @@ public struct ClaudeSDKNDJSONTranslator {
         }
 
         if subtype == "compact_boundary" {
+            guard !isSubagentMessage(json) else { return [Self.unrepresentedActivity] }
             let metadata = (json["compact_metadata"] as? [String: Any]) ?? [:]
             let trigger = firstString(in: metadata, keys: ["trigger"])
             let preTokens = numberToInt(metadata["pre_tokens"])
@@ -192,6 +197,16 @@ public struct ClaudeSDKNDJSONTranslator {
                 return [Self.unrepresentedActivity]
             }
             return [ClaudeProviderStreamResult(type: "task_progress", text: fragments.joined(separator: " — "))]
+        }
+
+        if subtype == "informational" {
+            if let content = firstString(in: json, keys: ["content", "message"])?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !content.isEmpty
+            {
+                return [ClaudeProviderStreamResult(type: "system", text: content)]
+            }
+            return [Self.unrepresentedActivity]
         }
 
         if let message = firstString(in: json, keys: ["message"]), !message.isEmpty {
@@ -533,6 +548,7 @@ public struct ClaudeSDKNDJSONTranslator {
         }
 
         var results: [ClaudeProviderStreamResult] = []
+        let sizeFailure = defersSizeFailuresToTerminalOwner ? ClaudeSDKSizeFailure.classifyResult(json) : nil
         let resultErrors = extractResultErrorMessages(from: json)
         let shouldEmitResultError = isError
             || (resultSubtype?.contains("error") ?? false)
@@ -550,14 +566,16 @@ public struct ClaudeSDKNDJSONTranslator {
         {
             results.append(Self.unrepresentedActivity)
         }
-        if shouldEmitResultError,
+        if sizeFailure == nil, shouldEmitResultError,
            !shouldSuppressResultError,
            let errorMessage = resultErrors.first,
            !errorMessage.isEmpty
         {
             results.append(ClaudeProviderStreamResult(type: "error", text: errorMessage))
         }
-        if let finalText = json["result"] as? String, !finalText.isEmpty {
+        if sizeFailure == nil || sizeFailure?.kind == .generationContextLimit || sizeFailure?.kind == .outputLimit,
+           let finalText = json["result"] as? String, !finalText.isEmpty
+        {
             results.append(ClaudeProviderStreamResult(type: "final_content", text: finalText, contentMessageID: currentContentMessageID))
         }
         // Note: contextUsedTokens is intentionally nil here. Claude's result.usage is an aggregate

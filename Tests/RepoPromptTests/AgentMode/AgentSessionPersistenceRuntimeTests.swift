@@ -1,10 +1,35 @@
+import Combine
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
 
 @MainActor
 final class AgentSessionPersistenceRuntimeTests: XCTestCase {
+    func testExternalInputMetadataSurvivesCanonicalDiskSaveAndReload() async throws {
+        let fixture = try Fixture(canonicalOnly: true)
+        defer { fixture.cleanUp() }
+        let metadata = AgentExternalInputMetadata(origin: .externalClient, clientLabel: "Launcher", context: "reference <x>")
+        let input = AgentChatItem.user("plain body", sequenceIndex: 0, externalInputMetadata: metadata, dispatchedProviderText: "prepared provider input")
+        fixture.session.setItemsSilently([input, .assistant("done", sequenceIndex: 1)], reason: .persistedSessionHydration)
+        fixture.session.isDirty = true
+        fixture.scope.persistence.saver = { payload, workspace, count in
+            try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+        }
+        try await fixture.scope.persistence.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.placement.workspace.id).get()
+        let id = try XCTUnwrap(fixture.session.activeAgentSessionID)
+        let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: id, for: fixture.placement.workspace)
+        let transcript = try XCTUnwrap(loaded?.transcript)
+        let restored = try XCTUnwrap(AgentTranscriptIO.flattenFullTranscript(transcript).first { $0.kind == .user })
+        XCTAssertEqual(restored.id, input.id)
+        XCTAssertEqual(restored.text, input.text)
+        XCTAssertEqual(restored.externalInputMetadata, metadata)
+        XCTAssertTrue(restored.hasNonLocalProvenance)
+        XCTAssertNil(restored.userInputOrigin)
+        XCTAssertNil(restored.dispatchedProviderText, "Canonical replay must safely drop an unavailable prepared payload")
+    }
+
     func testConcurrentSourceBurstsCoalesceAndDoNotRearmIdleSessions() async throws {
         let fixtures = try (0 ..< 3).map { _ in try Fixture() }
         let gate = TestReleaseFence(name: "streaming burst debounce")
@@ -124,6 +149,49 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
                 XCTAssertFalse(f.session.isDirty, "A transition follow-up must not be lost")
             }
         }
+    }
+
+    func testDetachedSaveNotifiesTranscriptReadersAfterFoldingPendingRefresh() async throws {
+        let fixture = try Fixture(canonicalOnly: true)
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        let workspace = fixture.placement.workspace
+        let persistence = fixture.scope.persistence
+        session.hasLoadedPersistedState = true
+        session.runState = .running
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+        fixture.scope.observation.install(on: session)
+        persistence.debounce = { throw CancellationError() }
+        XCTAssertNil(persistence.presentation)
+
+        let originalText = try XCTUnwrap(session.workingTranscriptProjection.workingRows.last?.text)
+        let updatedText = originalText + " while detached"
+        var readWorkspace = false
+        var pendingRefresh: Task<Void, Never>?
+        persistence.composition?.canonicalStorage = .init(workspaceID: workspace.id) { _ in
+            readWorkspace = true
+            return workspace
+        }
+        persistence.composition?.saveAdmission = { session in
+            // Queue a source refresh after the canonical read, with no suspension before save folds it.
+            if readWorkspace, pendingRefresh == nil {
+                session.updateLastItem { $0.text = updatedText }
+                pendingRefresh = session.derivedTranscriptRefreshTask
+            }
+            return nil
+        }
+
+        var publishedText: String?
+        let observation = fixture.scope.presentation.transcriptChanges(for: session).sink {
+            publishedText = session.workingTranscriptProjection.workingRows.last?.text
+        }
+        defer { observation.cancel() }
+
+        try await persistence.flushSaveRequired(for: session.tabID, workspaceID: workspace.id).get()
+
+        XCTAssertTrue(try XCTUnwrap(pendingRefresh).isCancelled)
+        XCTAssertEqual(session.workingTranscriptProjection.workingRows.last?.text, updatedText)
+        XCTAssertEqual(publishedText, updatedText)
     }
 
     func testObservedSourceMutationPersistsAndRefreshesWithoutPresentation() async throws {
@@ -634,8 +702,32 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in }, probe: { _, current in current() }
         ))
+        let presenterID = UUID()
+        var destinationIsCurrent = true
+        var resumedVisits = 0
+        var reentrantVisits = 0
+        let first = UUID(), second = UUID()
+        for (presenter, other) in [(first, second), (second, first)] {
+            drain.deferVisit(presenterID: presenter, isDestinationCurrent: { true }) { [weak drain] in
+                reentrantVisits += 1
+                drain?.withdrawDeferredVisit(presenterID: other)
+            }
+        }
+        drain.deferVisit(presenterID: presenterID, isDestinationCurrent: { true }) {
+            XCTFail("A replaced visit must not resume")
+        }
+        drain.deferVisit(presenterID: presenterID, isDestinationCurrent: { true }) {
+            XCTAssertTrue(f.scope.hasReleasedWriterClaims)
+            XCTAssertTrue(f.store.retainedDrains.isEmpty)
+            resumedVisits += 1
+        }
+        drain.deferVisit(presenterID: UUID(), isDestinationCurrent: { destinationIsCurrent }) {
+            XCTFail("The destination was superseded during recovery")
+        }
         drain.attemptRecovery()
         guard case .retained = await drain.wait(until: .now.advanced(by: .seconds(5))) else { return XCTFail("Failed real save must retain recovery") }
+        XCTAssertEqual(resumedVisits, 0)
+        destinationIsCurrent = false
         XCTAssertEqual(writes, 2)
         let status = try XCTUnwrap(drain.sessionOutcomes[f.session.tabID])
         XCTAssertEqual(status.membership, membership)
@@ -645,18 +737,57 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         XCTAssertTrue(f.scope.sessions[f.session.tabID] === f.session)
         XCTAssertFalse(f.scope.hasReleasedWriterClaims)
         XCTAssertEqual(f.store.retainedDrains.count, 1)
+        XCTAssertFalse(f.session.runState.isActive)
+        XCTAssertTrue(AppDelegate.hasUnsettledAgentExecution(store: f.store), "A failed final save still owns process lifetime")
+        let windowManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: f.root.appendingPathComponent("windows.json"), agentRuntimeStore: f.store
+        )
+        let visitID = try XCTUnwrap(f.session.activeAgentSessionID)
+        var productionVisitCount = 0
+        var scheduledResume: (@MainActor () async -> Void)?
+        windowManager.test_scheduleCanonicalVisitResume = { scheduledResume = $0 }
+        XCTAssertTrue(windowManager.hasPreparedRuntime(visitID))
+        let older = windowManager.beginRuntimeVisitIntent(visitID)
+        let queued = windowManager.beginRuntimeVisitIntent(visitID)
+        XCTAssertTrue(windowManager.claimPreparedRuntimeVisit(visitID))
+        XCTAssertNil(windowManager.beginRuntimeVisitIntent(visitID), "A visit blocked by an active handoff must preserve its intent")
+        XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: queued))
+        windowManager.finishPreparedRuntimeVisit(visitID)
+        let released = await windowManager.releasePreparedOversightOwnerForVisit(sessionID: visitID)
+        XCTAssertFalse(released, "Visit admission must use the same runtime store as the drain lookup")
+        windowManager.queuePreparedRuntimeVisit(visitID, intent: queued) {
+            XCTAssertTrue(f.scope.hasReleasedWriterClaims)
+            productionVisitCount += 1
+        }
+        windowManager.queuePreparedRuntimeVisit(visitID, intent: older) { XCTFail("An older in-flight visit must not replace the latest visit") }
+        XCTAssertTrue(windowManager.preparedOversightPendingVisits.isEmpty, "Canonical visits must not enter legacy cleanup")
+        XCTAssertEqual(productionVisitCount, 0)
         XCTAssertNil(f.scope.sessions[cleanSibling.tabID], "A failed sibling save does not withhold this exact clean release")
         XCTAssertEqual(drain.sessionOutcomes[cleanSibling.tabID]?.outcome, .released)
         f.scope.noteSettlementChanged()
         XCTAssertEqual(writes, 2, "Observation cannot retry a failed save")
         try FileManager.default.removeItem(at: url)
-        drain.attemptRecovery()
+        let prefix = WindowStatesManager.agentHostRecoveryWarningPrefix
+        await windowManager.retryRetainedAgentHostDrain(warningID: prefix + UUID().uuidString)
+        XCTAssertEqual(writes, 2, "An unrelated warning cannot retry the retained writer")
+        await windowManager.retryRetainedAgentHostDrain(warningID: prefix + drain.recoveryID.uuidString)
         let result = await drain.wait(until: .now.advanced(by: .seconds(5)))
         XCTAssertEqual(result, .released)
         XCTAssertEqual(writes, 3)
+        XCTAssertEqual(resumedVisits, 1)
+        let oldResume = try XCTUnwrap(scheduledResume, "A released drain schedules the latest queued visit")
+        XCTAssertFalse(windowManager.hasPreparedRuntime(visitID))
+        windowManager.queuePreparedRuntimeVisit(visitID, intent: nil) { XCTFail("Passive readiness must not enqueue a visit") }
+        XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: queued))
+        let direct = windowManager.beginRuntimeVisitIntent(visitID)
+        XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: direct))
+        await oldResume()
+        XCTAssertEqual(productionVisitCount, 0, "A newer direct visit supersedes the scheduled resume")
+        XCTAssertEqual(reentrantVisits, 1, "Withdrawal must still apply to a visit queued for dispatch")
         XCTAssertFalse(f.session.isDirty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
         XCTAssertTrue(f.store.retainedDrains.isEmpty)
+        XCTAssertFalse(AppDelegate.hasUnsettledAgentExecution(store: f.store))
         XCTAssertEqual(drain.sessionOutcomes[cleanSibling.tabID]?.outcome, .released, "Recovery preserves the original exact sibling acknowledgement")
     }
 

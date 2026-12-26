@@ -1,5 +1,6 @@
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptShared
 import SwiftUI
 
@@ -7,7 +8,7 @@ struct ContextBuilderCallCard: View, ContextBuilderLiveCard {
     let item: AgentChatItem
     fileprivate let context: ContextBuilderCardContext
     @ObservedObject fileprivate var contextBuilderAgentVM: ContextBuilderAgentViewModel
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure("ContextBuilderCallCard") private var isExpanded = false
 
     init(item: AgentChatItem, context: ContextBuilderCardContext) {
         self.item = item
@@ -89,7 +90,7 @@ struct ContextBuilderResultCard: View, ContextBuilderLiveCard {
     let item: AgentChatItem
     fileprivate let context: ContextBuilderCardContext
     @ObservedObject fileprivate var contextBuilderAgentVM: ContextBuilderAgentViewModel
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure("ContextBuilderResultCard") private var isExpanded = false
 
     init(item: AgentChatItem, context: ContextBuilderCardContext) {
         self.item = item

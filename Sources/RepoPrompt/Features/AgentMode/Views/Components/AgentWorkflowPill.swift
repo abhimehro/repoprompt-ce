@@ -1,3 +1,5 @@
+import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import SwiftUI
@@ -13,6 +15,7 @@ struct AgentWorkflowPill: View {
     @ObservedObject var workflowStore: AgentWorkflowStore = .shared
     @ObservedObject var settingsStore: GlobalSettingsStore = .shared
     let windowID: Int
+    let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
     @State private var showPopover = false
     @State private var showConfigureSheet = false
@@ -92,6 +95,7 @@ struct AgentWorkflowPill: View {
                 settingsStore: settingsStore,
                 isPresented: $showPopover,
                 showConfigureSheet: $showConfigureSheet,
+                availability: availability,
                 selectWorkflow: selectWorkflow
             )
         }

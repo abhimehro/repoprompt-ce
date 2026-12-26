@@ -1,5 +1,8 @@
 import Foundation
+import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 extension AgentSelfMCPCallOrigin {
     @MainActor
@@ -19,6 +22,16 @@ extension AgentSelfMCPCallOrigin {
 
 /// Owns self-only compaction admission and its required save, not the later native completion.
 extension AgentSessionLinkExecutionRuntime {
+    func agentSelfContextSnapshot(
+        endpoint: DomainAgentSessionLinkEndpointIdentity, origin: AgentSelfMCPCallOrigin
+    ) -> AgentSelfContextSnapshot? {
+        guard let session = origin.matchingSession(
+            endpoint: endpoint, lookup: { sessions[$0] },
+            observerEndpoint: { agentSessionLinkObserverEndpoint(tabID: $0) }
+        ) else { return nil }
+        return .init(context: session.observationContextLoad, selfCompact: session.selfCompactState.status)
+    }
+
     /// Synchronous admission captures the authoritative run attempt before a future MCP await.
     func agentSelfCompactSchedule(
         command: AgentSessionRuntimeStore.Command,
@@ -53,7 +66,7 @@ extension AgentSessionLinkExecutionRuntime {
         let reservation = state.reserve(
             note: note, idempotencyKey: idempotencyKey,
             maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.maximumNoteUTF8Bytes(
-                windowTokens: AgentModeViewModel.observationContextLoad(for: session)?.windowTokens
+                windowTokens: session.observationContextLoad?.windowTokens
             ),
             owner: owner
         )
@@ -88,7 +101,7 @@ extension AgentSessionLinkExecutionRuntime {
         let reservation = candidate.reserve(
             note: note, idempotencyKey: idempotencyKey,
             maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.maximumNoteUTF8Bytes(
-                windowTokens: AgentModeViewModel.observationContextLoad(for: session)?.windowTokens
+                windowTokens: session.observationContextLoad?.windowTokens
             )
         )
         if let answer = agentSelfCompactUnscheduledAdmission(reservation, session: session, endpoint: endpoint) {
@@ -222,7 +235,7 @@ extension AgentSessionLinkExecutionRuntime {
         case let .invalidNote(.tooLong(byteCount, maximum)):
             // Reservation and this projection are synchronous; report the same window basis.
             let limit = AgentSessionSelfCompactNotePolicy.noteLimit(
-                windowTokens: AgentModeViewModel.observationContextLoad(for: session)?.windowTokens
+                windowTokens: session.observationContextLoad?.windowTokens
             )
             return .noteTooLong(byteCount: byteCount, maximum: maximum, basis: limit.basis)
         case .invalidNote, .invalidIdempotencyKey:
@@ -241,5 +254,21 @@ extension AgentSessionLinkExecutionRuntime {
         return writer.scope === scope && writer.session === session && writer.binding.tabID == endpoint.tabID
             && writer.binding.generation == endpoint.persistentBindingGeneration
             && (allowRetiringWriter || !writer.scope.isRetiring)
+    }
+
+    static var selfWakeLinkAuthority: DomainAgentSessionLinkAuthority {
+        AgentSessionLinkRuntimeBridge.sharedLinkAuthority
+    }
+
+    func agentSelfConfigureWakeMCPAdmission(
+        patch: AgentSelfMCPToolService.WakePatch,
+        origin: AgentSelfMCPCallOrigin,
+        settings: GlobalSettingsStore,
+        outbound: DomainAgentSessionLinkOutboundCommit?,
+        isRouteCurrent: @MainActor () -> Bool
+    ) async -> [String: Value]? {
+        await agentSelfConfigureWake(
+            patch: patch, origin: origin, settings: settings, outbound: outbound, isRouteCurrent: isRouteCurrent
+        )
     }
 }

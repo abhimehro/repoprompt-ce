@@ -1,6 +1,8 @@
 import Combine
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptVCS
 import SwiftUI
 
 // MARK: - Sessions Sidebar
@@ -34,7 +36,7 @@ enum AgentSidebarCreatorNavigation {
                     }
             }
         guard let route = uniqueRoute(for: creatorSessionID, candidates: candidates) else { return }
-        _ = await AppDeepLinkRouter.shared.route(agentSession: route)
+        _ = await AppDeepLinkRouter.shared.route(agentSession: route, canReadRunningTranscript: true)
     }
 }
 
@@ -52,7 +54,6 @@ struct AgentModeSessionsSidebarView: View {
     let currentTabID: UUID?
     let onManageWorkspaces: () -> Void
     let onNewSession: () -> Void
-
     /// Remembered per window; mirrored into the sidebar store, which owns filtering.
     @SceneStorage("agentModeSidebarTab") private var storedSidebarTab = AgentSidebarTab.all.rawValue
     @ObservedObject private var fontScale = FontScaleManager.shared
@@ -151,12 +152,10 @@ struct AgentModeSessionsSidebarView: View {
         }
     }
 
-    /// The sidebar column's trailing titlebar cluster: list actions, then compose.
     @ToolbarContentBuilder
     private var titlebarActions: some ToolbarContent {
         if #available(macOS 26.0, *) {
-            titlebarActionsGroup
-                .sharedBackgroundVisibility(.hidden)
+            titlebarActionsGroup.sharedBackgroundVisibility(.hidden)
         } else {
             titlebarActionsGroup
         }
@@ -1448,6 +1447,11 @@ struct ArchivedSessionsList: View {
                             guard let workspaceID,
                                   agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
                             else { return }
+                            if let workspace = agentModeVM.workspaceManager?.activeWorkspace, workspace.id == workspaceID,
+                               agentModeVM.presentRunningSessionTranscript(
+                                   tabID: stashed.tab.id, expectedSessionID: stashedSessionID, in: workspace
+                               )
+                            { return }
                             await promptManager.unstashTab(stashed.id)
                         }
                     },
@@ -1489,7 +1493,7 @@ extension AgentSidebarMetrics {
         trackHeight = preset.scaledClamped(26, min: 26, max: 34)
         trackInset = preset.scaledClamped(2, min: 2, max: 3)
         controlSpacing = preset.scaledClamped(8, max: 11)
-        titlebarToTabsGap = preset.scaledClamped(8, max: 11)
+        topInset = preset.scaledClamped(8, max: 11)
         searchToFirstHeaderGap = preset.scaledClamped(16, max: 22)
         searchIconSize = preset.scaledClamped(12, max: 16)
         searchFont = preset.swiftUIFont(sizeAtNormal: 13)

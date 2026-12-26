@@ -1,11 +1,108 @@
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptFileSystem
+import RepoPromptSettingsCore
+import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
 final class WorkspaceGitignorePolicyIdentityTests: XCTestCase {
+    #if DEBUG
+        @MainActor
+        func testGlobalIgnoreLookupUsesCanonicalRulesWithoutMigratingTestPreferences() async throws {
+            _ = try WorkspaceTestProcessSandbox.validate()
+            let defaults = UserDefaults.standard
+            let key = IgnoreSettingsDefaults.globalIgnoreDefaultsKey
+            let versionKey = IgnoreSettingsDefaults.globalIgnoreDefaultsVersionKey
+            let prior = defaults.object(forKey: key)
+            let version = defaults.object(forKey: versionKey)
+            defer {
+                defaults.set(prior, forKey: key)
+                defaults.set(version, forKey: versionKey)
+            }
+            defaults.removeObject(forKey: key)
+            defaults.removeObject(forKey: versionKey)
+            let manager = FileSystemAppIntegration.makeIgnoreRulesManager()
+            let content = await manager.resolvedGlobalIgnoreContent()
+            XCTAssertEqual(content, IgnoreSettingsDefaults.canonicalGlobalIgnoreDefaults)
+            XCTAssertNil(defaults.object(forKey: key))
+            XCTAssertNil(defaults.object(forKey: versionKey))
+        }
+    #endif
+
+    func testGitignorePreferenceControlsSharedAgentCatalogWithoutDisablingRepositoryExcludes() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: #function)
+        defer { fixture.cleanup() }
+        let url = try fixture.makeRepository(named: "ignore-preference", files: ["README.md": "fixture\n"])
+        let layout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: url))
+        try fixture.write("RootIgnored.swift\n", to: ".gitignore", at: url)
+        try fixture.write("NestedIgnored.swift\n", to: "Nested/.gitignore", at: url)
+        try fixture.write("Excluded.swift\n", to: "info/exclude", at: layout.commonDir)
+        let toggledPaths = ["RootIgnored.swift", "Nested/NestedIgnored.swift"]
+        for path in toggledPaths + ["Excluded.swift", "Kept.swift"] {
+            try fixture.write("struct Fixture {}\n", to: path, at: url)
+        }
+
+        for respectGitignore in [true, false] {
+            let manager = IgnoreRulesManager(
+                globalIgnoreProvider: { "" },
+                ignorePolicyResolver: { try IgnoreRulePolicy.resolvingLoadedRoot($0) },
+                repositoryRootValidator: { $0 == url.resolvingSymlinksInPath().standardizedFileURL },
+                repositoryExcludeURL: { _ in layout.commonDir.appendingPathComponent("info/exclude") },
+                respectGitignore: { respectGitignore }
+            )
+            let store = WorkspaceFileContextStore(
+                host: .app(ignoreRulesManager: manager),
+                codemapRuntimeProvider: { throw CancellationError() },
+                codemapGitEligibilityProbe: .production(),
+                nonGitCodeMapsEnabled: false
+            )
+            let root = try await store.loadRoot(path: url.path)
+            let tree = await store.makeCurrentSnapshotFileTreePresentation(
+                selection: StoredSelection(),
+                request: .init(mode: .full, filePathDisplay: .relative, onlyIncludeRootsWithSelectedFiles: false, includeLegend: false),
+                lookupContext: .visibleWorkspace,
+                profile: .mcpRead
+            )
+            let search = await store.searchCatalogSnapshot()
+            let requests = toggledPaths.map {
+                WorkspacePathLookupRequest(userPath: $0, profile: .mcpSelection, rootScope: .visibleWorkspace)
+            }
+            let selection = await store.lookupSelectionPaths(requests)
+            let reader = WorkspaceReadableFileService(store: store)
+            let codemapSeeds = try await MCPCodeStructureRead.resolveFiles(
+                paths: toggledPaths,
+                store: store,
+                lookupRootScope: .visibleWorkspace,
+                maximumSeedCount: 10
+            )
+            XCTAssertEqual(codemapSeeds.map(\.standardizedRelativePath), respectGitignore ? [] : toggledPaths)
+            for path in toggledPaths {
+                let name = URL(fileURLWithPath: path).lastPathComponent
+                XCTAssertEqual(tree.content.contains(name), !respectGitignore)
+                XCTAssertEqual(search.files.contains(where: { $0.name == name }), !respectGitignore)
+                XCTAssertEqual(selection[path]?.file != nil, !respectGitignore)
+                let read = try await reader.resolveReadFileRequest(path)
+                // Exact reads can materialize otherwise ignored files without making them discoverable.
+                guard case let .workspace(match) = read else {
+                    XCTFail("Expected exact read to resolve \(path)")
+                    continue
+                }
+                XCTAssertEqual(match.file.standardizedRelativePath, path)
+            }
+            let searchAfterReads = await store.searchCatalogSnapshot()
+            for path in toggledPaths {
+                let name = URL(fileURLWithPath: path).lastPathComponent
+                XCTAssertEqual(searchAfterReads.files.contains(where: { $0.name == name }), !respectGitignore)
+            }
+            XCTAssertTrue(tree.content.contains("Kept.swift"))
+            XCTAssertFalse(tree.content.contains("Excluded.swift"))
+            XCTAssertFalse(tree.content.contains(".git\u{002F}"))
+            await store.unloadRoot(id: root.id)
+        }
+    }
+
     func testCurrentIdentityUsesGitIgnoreFloorV4() {
         XCTAssertEqual(WorkspaceGitignorePolicyIdentity.current, .gitIgnoreFloorV4)
         XCTAssertEqual(

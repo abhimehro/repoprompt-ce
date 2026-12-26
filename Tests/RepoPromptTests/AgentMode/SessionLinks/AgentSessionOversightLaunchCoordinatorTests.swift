@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -12,199 +13,6 @@ import XCTest
 /// management / auto-approval delegation across a relaunch.
 @MainActor
 final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
-    // MARK: - Fake host
-
-    /// Endpoint host with a full window topology: descriptors, discovery levels, and a restore
-    /// topology reason. The focused bridge tests elsewhere rely on the protocol defaults instead.
-    private final class FakeHost: AgentSessionLinkEndpointHost {
-        var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
-        var candidates: [AgentSessionLinkEndpointCandidate] = [] {
-            didSet {
-                byEndpoint = Dictionary(candidates.map { ($0.domainEndpoint, $0) }, uniquingKeysWith: { first, _ in first })
-                bySession = Dictionary(grouping: candidates, by: \.sessionID)
-            }
-        }
-
-        private var byEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:]
-        private var bySession: [UUID: [AgentSessionLinkEndpointCandidate]] = [:]
-        private(set) var projectionCount = 0
-        var beforeUUIDCensus: (() -> Void)?
-        private(set) var boundedCandidateVisits = 0
-        private(set) var fullCandidateVisits = 0
-        private(set) var candidateCallCount = 0
-        var descriptors: [AgentSessionLinkComposeTabDescriptor] = []
-        var discovery: [AgentSessionLinkDiscoveryState] = []
-        var topology: AgentSessionOversightRestoreTopologyState = .completeAllEntriesConsumed
-        private(set) var publishedPresentations: [AgentSessionOversightPersistencePresentation] = []
-        var laneCreatorByEndpoint: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
-        private(set) var providerTaskRequests = 0
-
-        func agentSessionLinkLaneProvenance(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
-            laneCreatorByEndpoint[endpoint]
-        }
-
-        private(set) var hydrationRequests: [Set<UUID>] = []
-        var hydrationHandler: ((Set<UUID>) -> Void)?
-
-        func agentSessionLinkRequestRestorationHydration(sessionIDs: Set<UUID>) {
-            hydrationRequests.append(sessionIDs)
-            hydrationHandler?(sessionIDs)
-        }
-
-        func agentSessionLinkCandidate(
-            for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation _: Bool
-        ) -> AgentSessionLinkEndpointCandidate? {
-            let candidate = byEndpoint[endpoint]
-            boundedCandidateVisits += candidate == nil ? 0 : 1
-            return candidate
-        }
-
-        func agentSessionLinkCandidates(
-            forSessionIDs sessionIDs: Set<UUID>, includeLocation _: Bool
-        ) -> [UUID: [AgentSessionLinkEndpointCandidate]] {
-            beforeUUIDCensus?()
-            return Dictionary(uniqueKeysWithValues: sessionIDs.map { id in
-                let matches = bySession[id] ?? []
-                boundedCandidateVisits += matches.count
-                return (id, matches)
-            })
-        }
-
-        func agentSessionLinkCandidates(includeLocation _: Bool) -> [AgentSessionLinkEndpointCandidate] {
-            candidateCallCount += 1
-            fullCandidateVisits += candidates.count
-            return candidates
-        }
-
-        func agentSessionLinkComposeTabDescriptors() -> [AgentSessionLinkComposeTabDescriptor] {
-            descriptors
-        }
-
-        func agentSessionLinkDiscoveryStates() -> [AgentSessionLinkDiscoveryState] {
-            discovery
-        }
-
-        func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState {
-            topology
-        }
-
-        func agentSessionLinkPublishPersistencePresentation(
-            _ presentation: AgentSessionOversightPersistencePresentation
-        ) {
-            publishedPresentations.append(presentation)
-        }
-
-        func agentSessionLinkObservationSnapshot(
-            for candidate: AgentSessionLinkEndpointCandidate
-        ) -> DomainAgentSessionObservationSnapshot {
-            DomainAgentSessionObservationSnapshot(
-                sessionID: candidate.sessionID,
-                displayName: candidate.displayName,
-                providerDisplayName: candidate.providerDisplayName,
-                status: .idle,
-                board: .empty,
-                idleForSend: true,
-                pendingInteractionKind: nil,
-                latestVisibleAssistantPreview: nil,
-                visibleRowCount: 0,
-                lastActivityAt: Date(timeIntervalSince1970: 100)
-            )
-        }
-
-        func agentSessionLinkStatusProjection(
-            for _: AgentSessionLinkEndpointCandidate
-        ) -> AgentSessionLinkStatusProjection? {
-            AgentSessionLinkStatusProjection(status: .idle, pendingInteractionKind: nil)
-        }
-
-        func agentSessionLinkInstallObservation(
-            for _: AgentSessionLinkEndpointCandidate,
-            onChange _: @escaping @MainActor () -> Void
-        ) -> AgentSessionLinkObservationToken? {
-            AgentSessionLinkObservationToken {}
-        }
-
-        func agentSessionLinkPublishProjection(
-            _: AgentMonitorPillProps,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {
-            projectionCount += 1
-        }
-
-        func agentSessionLinkPublishPromptInventory(
-            _: AgentSessionLinkPromptInventory,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {}
-
-        func agentSessionLinkPublishPassiveStatusNotices(
-            _: AgentSessionLinkPassiveStatusNotices.Snapshot,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {}
-
-        func agentSessionLinkWithholdPromptInventory(
-            for _: DomainAgentSessionLinkEndpointIdentity
-        ) -> UInt64? {
-            nil
-        }
-
-        func agentSessionLinkReleasePromptInventoryHold(
-            _: UInt64?,
-            for _: DomainAgentSessionLinkEndpointIdentity,
-            publishing _: AgentSessionLinkPromptInventory?
-        ) {}
-
-        func agentSessionLinkTranscriptPage(
-            for _: AgentSessionLinkEndpointCandidate,
-            anchor _: AgentSessionLinkTranscriptAnchor?,
-            direction _: AgentSessionLinkReadDirectionInput,
-            maxItems _: Int,
-            maxOutputBytes _: Int,
-            readerSessionID _: UUID?
-        ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason> {
-            .failure(.endpointInvalidated)
-        }
-
-        func agentSessionLinkSendLiveness(
-            observer _: DomainAgentSessionLinkEndpointIdentity,
-            target _: DomainAgentSessionLinkEndpointIdentity
-        ) -> AgentSessionLinkSendLiveness {
-            .unavailable
-        }
-
-        func agentSessionLinkPerformSend(
-            to _: AgentSessionLinkEndpointCandidate,
-            request _: AgentSessionLinkSendRequest,
-            liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-        ) async -> AgentSessionLinkSendTransactionOutcome {
-            providerTaskRequests += 1
-            return .blocked(.shuttingDown)
-        }
-
-        func agentSessionLinkPerformCompact(
-            to _: AgentSessionLinkEndpointCandidate,
-            request _: AgentSessionLinkCompactRequest,
-            liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-        ) async -> AgentSessionLinkSendTransactionOutcome {
-            .blocked(.endpointInvalidated)
-        }
-    }
-
-    private final class WriteGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var shouldFail = false
-
-        var failsNextWrites: Bool {
-            get { lock.withLock { shouldFail } }
-            set { lock.withLock { shouldFail = newValue } }
-        }
-
-        func check() throws {
-            if failsNextWrites { throw CocoaError(.fileWriteOutOfSpace) }
-        }
-    }
-
     // MARK: - Fixture
 
     private var directory: URL!
@@ -305,9 +113,9 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
     private struct Fixture {
         let bridge: AgentSessionLinkRuntimeBridge
         let authority: DomainAgentSessionLinkAuthority
-        let host: FakeHost
+        let host: TestAgentSessionLinkEndpointHost
         let store: AgentSessionOversightIntentStore
-        let gate: WriteGate
+        let gate: TestOversightWriteGate
     }
 
     private func makeFixture(mode: AgentSessionOversightPersistenceMode = .enabled) -> Fixture {
@@ -321,14 +129,14 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             ),
             now: { Date(timeIntervalSince1970: 1000) }
         )
-        let host = FakeHost()
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
         host.discovery = [
             AgentSessionLinkDiscoveryState(
                 epoch: AgentSessionLinkDiscoveryEpoch(windowID: 1, workspaceID: UUID(), generation: 1),
                 isComplete: true
             )
         ]
-        let gate = WriteGate()
+        let gate = TestOversightWriteGate()
         let store = AgentSessionOversightIntentStore(
             fileURL: directory.appendingPathComponent(AgentSessionOversightIntentStore.filename),
             backupsDirectoryURL: directory.appendingPathComponent("Backups", isDirectory: true),
@@ -414,9 +222,6 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
     func testUnscopedLaunchIntentDoesNotConstructBackgroundRuntime() async throws {
         final class Registry: PreparedAgentSessionRuntimeRegistry {
             var preparations = 0
-            func addingPreparedRuntimeCarriers(to snapshot: AgentSessionCarrierResolver.Snapshot, sessionIDs: Set<UUID>?, windowIDs: Set<Int>) -> AgentSessionCarrierResolver.Snapshot {
-                snapshot
-            }
 
             func hasPreparedRuntime(_ sessionID: UUID) -> Bool {
                 false
@@ -455,7 +260,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         // The real pass owns this bracket: releasing immediately after hydration lets asynchronous
         // owner cleanup win before the restored link's actor transaction can commit.
         final class PreparationDelegate: AgentSessionOversightLaunchCoordinatorDelegate {
-            let launchCoordinatorHost: AgentSessionLinkEndpointHost?
+            let launchCoordinatorHost: (any AgentSessionOversightLaunchHost)?
             var launchCoordinatorIsFrozen = false
             var freezeDuringPreparation = false
             var events: [String] = []
@@ -500,7 +305,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             }
         }
         for interrupted in [false, true] {
-            let host = FakeHost()
+            let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
             let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
             let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
             host.candidates = [observer, target]
@@ -508,7 +313,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             host.discovery = [.init(epoch: .init(windowID: 1, workspaceID: observer.workspaceID, generation: 1), isComplete: true)]
             let delegate = PreparationDelegate(host: host)
             delegate.freezeDuringPreparation = interrupted
-            let coordinator = AgentSessionOversightLaunchCoordinator(delegate: delegate)
+            let coordinator = AgentSessionOversightLaunchCoordinator(delegate: delegate, deletionStatus: { _ in .live })
             let token = AgentSessionOversightIntentToken(storeProcessGeneration: UUID(), pair: pair, pairRevision: 1)
             coordinator.loadLaunchEntries(.init(source: .loaded, storeRevision: 1, tokenByPair: [pair: token]), automaticRestoreEnabled: true)
             coordinator.updateTopologyState(.completeAllEntriesConsumed)
@@ -618,7 +423,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         let duplicate = makeReadyCandidate(windowID: 3, sessionID: targetSessionID)
         fixture.host.candidates = [observer, target]
         fixture.host.descriptors = [descriptor(for: observer), descriptor(for: target)]
-        fixture.host.beforeUUIDCensus = { fixture.host.candidates = [observer, target, duplicate] }
+        fixture.host.beforeUUIDCensus = { _ in fixture.host.candidates = [observer, target, duplicate] }
         await fixture.bridge.bootstrapIntentStore(fixture.store)
         await fixture.bridge.test_settleLaunchReconciliation()
         let snapshot = await fixture.authority.snapshot()
@@ -826,6 +631,264 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             XCTAssertNil(token)
             XCTAssertFalse(fixture.bridge.currentPersistencePresentation.hasPendingCleanupRetry)
         }
+    }
+
+    // MARK: - Non-deletion workspace switch pause & restore (#1816)
+
+    func testCapturedWorkspaceSwitchPausesAndRestoresOneFreshManagedGrant() async throws {
+        let switchedSides: [Set<Int>] = [[1], [2], [1, 2]]
+        for windows in switchedSides {
+            let (fixture, observer, target) = try await makeRestoredFixture()
+            let originalReference = await liveReference(fixture)
+            let oldReference = try XCTUnwrap(originalReference)
+            let originalToken = await fixture.store.token(for: pair)
+            let switchingEndpoints = [observer, target].filter { windows.contains($0.windowID) }
+            for endpoint in switchingEndpoints {
+                fixture.bridge.noteOversightWorkspaceSwitching(
+                    windowID: endpoint.windowID,
+                    workspaceID: endpoint.workspaceID
+                )
+            }
+            replaceTopology(fixture, with: [observer, target].filter { !windows.contains($0.windowID) })
+            for endpoint in switchingEndpoints {
+                await fixture.bridge.invalidateWorkspace(
+                    endpoint.workspaceID,
+                    windowID: endpoint.windowID,
+                    reason: .workspaceSwitched
+                )
+            }
+            await fixture.bridge.test_settleLaunchReconciliation()
+
+            let parkedToken = await fixture.store.token(for: pair)
+            let retiredGrant = await fixture.authority.activeGrant(for: oldReference)
+            XCTAssertEqual(parkedToken, originalToken, "Non-deletion workspace switch must preserve durable intent")
+            XCTAssertNil(retiredGrant, "Live grant bound to the switched workspace must be paused/retired")
+            XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .terminal(.lifecycleRevoked))
+
+            let returnedObserver = windows.contains(1)
+                ? makeReadyCandidate(windowID: 1, sessionID: observerSessionID, workspaceID: observer.workspaceID)
+                : observer
+            let returnedTarget = windows.contains(2)
+                ? makeReadyCandidate(windowID: 2, sessionID: targetSessionID, workspaceID: target.workspaceID)
+                : target
+            replaceTopology(fixture, with: [returnedObserver, returnedTarget])
+            fixture.bridge.noteTopologyMayHaveChanged()
+            await fixture.bridge.test_settleLaunchReconciliation()
+
+            let replacement = await liveReference(fixture)
+            XCTAssertNotNil(replacement, "Switching back must restore a live managed grant")
+            XCTAssertNotEqual(replacement, oldReference)
+            let inventory = await fixture.authority.links(forObserverEndpoint: returnedObserver.domainEndpoint)
+            XCTAssertEqual(inventory.items.map(\.targetSessionID), [targetSessionID])
+            XCTAssertEqual(inventory.items.first?.capabilities, DomainAgentSessionLinkCapability.managed)
+            XCTAssertEqual(fixture.host.providerTaskRequests, 0)
+        }
+    }
+
+    func testWorkspaceSwitchScopingLeavesUnrelatedWindowOnSameWorkspaceLive() async throws {
+        let sharedWorkspaceID = UUID()
+        let secondObserverID = UUID()
+        let secondTargetID = UUID()
+        let secondPair = AgentSessionOversightIntent(
+            observerSessionID: secondObserverID,
+            targetSessionID: secondTargetID
+        )
+        let document = AgentSessionOversightIntentDocument(links: [pair, secondPair])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(document).write(
+            to: directory.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+            options: .atomic
+        )
+
+        let fixture = makeFixture()
+        let observer1 = makeReadyCandidate(windowID: 1, sessionID: observerSessionID, workspaceID: sharedWorkspaceID)
+        let target1 = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        let observer2 = makeReadyCandidate(windowID: 3, sessionID: secondObserverID, workspaceID: sharedWorkspaceID)
+        let target2 = makeReadyCandidate(windowID: 4, sessionID: secondTargetID)
+        replaceTopology(fixture, with: [observer1, target1, observer2, target2])
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        let maybeRef1 = await liveReference(fixture)
+        let ref1 = try XCTUnwrap(maybeRef1)
+        let inv2Before = await fixture.authority.links(forObserverEndpoint: observer2.domainEndpoint)
+        XCTAssertEqual(inv2Before.items.map(\.targetSessionID), [secondTargetID])
+
+        // Window 1 switches away from sharedWorkspaceID while Window 3 stays on it.
+        fixture.bridge.noteOversightWorkspaceSwitching(windowID: 1, workspaceID: sharedWorkspaceID)
+        replaceTopology(fixture, with: [target1, observer2, target2])
+        await fixture.bridge.invalidateWorkspace(sharedWorkspaceID, windowID: 1, reason: .workspaceSwitched)
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        let grant1AfterSwitch = await fixture.authority.activeGrant(for: ref1)
+        let token1AfterSwitch = await fixture.store.token(for: pair)
+        XCTAssertNil(grant1AfterSwitch)
+        XCTAssertNotNil(token1AfterSwitch)
+
+        let inv2AfterSwitch = await fixture.authority.links(forObserverEndpoint: observer2.domainEndpoint)
+        XCTAssertEqual(inv2AfterSwitch.items.map(\.targetSessionID), [secondTargetID])
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: secondPair), .active)
+    }
+
+    func testUnhydratedWaitingEntryPausesAcrossWorkspaceSwitchWithoutBindingDriftAndRestoresOnReturn() async throws {
+        try seedSavedPair()
+        let ws1 = UUID()
+        let ws2 = UUID()
+        let fixture = makeFixture()
+        let observerDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 1, workspaceID: ws1, tabID: UUID(), sessionID: observerSessionID
+        )
+        let targetDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 2, workspaceID: ws2, tabID: UUID(), sessionID: targetSessionID
+        )
+        // Both endpoints are initially described-only (unhydrated).
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        fixture.host.candidates = []
+
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+
+        // Window 1 switches ws1 -> ws3 before hydration completes.
+        fixture.bridge.noteOversightWorkspaceSwitching(windowID: 1, workspaceID: ws1)
+        fixture.host.descriptors = [targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        XCTAssertEqual(
+            fixture.bridge.test_launchEntryState(for: pair),
+            .waiting,
+            "Non-deletion workspace switch must pause an unhydrated waiting entry instead of retiring as bindingDrift"
+        )
+        XCTAssertTrue(
+            fixture.bridge.currentPersistencePresentation.warnings.isEmpty,
+            "Workspace switch pause must not emit a terminal restoration warning"
+        )
+
+        // Returning to ws1 restores both endpoints and establishes the link.
+        let observerReady = makeReadyCandidate(windowID: 1, sessionID: observerSessionID, workspaceID: ws1)
+        let targetReady = makeReadyCandidate(windowID: 2, sessionID: targetSessionID, workspaceID: ws2)
+        replaceTopology(fixture, with: [observerReady, targetReady])
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        let restored = await isRestored(fixture)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active)
+    }
+
+    func testWorkspaceSwitchPausesAnInFlightRestoreEvenWhileTheExecutionCandidateSurvives() async throws {
+        try seedSavedPair()
+        let fixture = makeFixture()
+        let observer = makeReadyCandidate(windowID: 101, sessionID: observerSessionID)
+        let target = makeReadyCandidate(windowID: 102, sessionID: targetSessionID)
+        let observerDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 1, workspaceID: observer.workspaceID, tabID: observer.tabID, sessionID: observerSessionID
+        )
+        let targetDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 2, workspaceID: target.workspaceID, tabID: target.tabID, sessionID: targetSessionID
+        )
+        fixture.host.candidates = [observer, target]
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        var activatedWhileOffscreen = false
+        fixture.bridge.test_afterActivationBeforeDeletionFence = { _ in activatedWhileOffscreen = true }
+        defer {
+            fixture.bridge.test_beforeSynchronousSeed = nil
+            fixture.bridge.test_afterActivationBeforeDeletionFence = nil
+        }
+        fixture.bridge.test_beforeSynchronousSeed = {
+            fixture.bridge.test_beforeSynchronousSeed = nil
+            fixture.bridge.noteOversightWorkspaceSwitching(windowID: 1, workspaceID: observer.workspaceID)
+            fixture.host.descriptors = [targetDescriptor]
+            fixture.bridge.noteTopologyMayHaveChanged()
+        }
+
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let parkedToken = await fixture.store.token(for: pair)
+        let offscreenLink = await liveReference(fixture)
+        XCTAssertNotNil(parkedToken)
+        XCTAssertNil(offscreenLink, "A retained executable candidate cannot restore while its presenter is away")
+        XCTAssertFalse(activatedWhileOffscreen, "The pending reservation must never become an offscreen grant")
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+        XCTAssertTrue(fixture.bridge.currentPersistencePresentation.warnings.isEmpty)
+
+        fixture.bridge.test_afterActivationBeforeDeletionFence = nil
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let restored = await isRestored(fixture)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active)
+    }
+
+    func testReturningFromWorkspaceSwitchClearsPauseSoSubsequentTabCloseStillDetectsBindingDrift() async throws {
+        try seedSavedPair()
+        let ws1 = UUID()
+        let ws2 = UUID()
+        let fixture = makeFixture()
+        let observerDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 1, workspaceID: ws1, tabID: UUID(), sessionID: observerSessionID
+        )
+        let targetDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 2, workspaceID: ws2, tabID: UUID(), sessionID: targetSessionID
+        )
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        fixture.host.candidates = []
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        // Switch away and return (still unhydrated).
+        fixture.bridge.noteOversightWorkspaceSwitching(windowID: 1, workspaceID: ws1)
+        fixture.host.descriptors = [targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+
+        // Closing the observer tab (without a workspace switch) must still retire as bindingDrift.
+        fixture.host.descriptors = [targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .terminal(.bindingDrift))
+    }
+
+    func testWorkspaceDeletionDoesNotParkOversightLinksAndRemovesIntent() async throws {
+        let coordinator = WorkspaceActivityCoordinator()
+        let (fixture, observer, target) = try await makeRestoredFixture()
+        let maybeOldReference = await liveReference(fixture)
+        let oldReference = try XCTUnwrap(maybeOldReference)
+
+        XCTAssertFalse(coordinator.isDeleting(workspaceID: observer.workspaceID))
+        let deletionClaim = coordinator.claimDeletion(workspaceIDs: [observer.workspaceID])
+        XCTAssertTrue(coordinator.isDeleting(workspaceID: observer.workspaceID))
+
+        // Deletion skips `noteOversightWorkspaceSwitching` and revokes directly.
+        if !coordinator.isDeleting(workspaceID: observer.workspaceID) {
+            fixture.bridge.noteOversightWorkspaceSwitching(
+                windowID: observer.windowID,
+                workspaceID: observer.workspaceID
+            )
+        }
+        replaceTopology(fixture, with: [target])
+        await fixture.bridge.invalidateWorkspace(
+            observer.workspaceID,
+            windowID: observer.windowID,
+            reason: .workspaceSwitched
+        )
+        await fixture.bridge.test_settleLaunchReconciliation()
+        coordinator.releaseDeletion(deletionClaim.lease)
+        XCTAssertFalse(coordinator.isDeleting(workspaceID: observer.workspaceID))
+
+        let retiredGrant = await fixture.authority.activeGrant(for: oldReference)
+        let remainingToken = await fixture.store.token(for: pair)
+        XCTAssertNil(retiredGrant)
+        XCTAssertNil(remainingToken, "Workspace deletion must remove durable oversight intent instead of parking it")
     }
 
     // MARK: - Barriers
@@ -1646,7 +1709,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         )
         fixture.host.descriptors = [descriptor(for: observer), descriptor(for: target)]
         fixture.host.candidates = [observer, target]
-        fixture.host.beforeUUIDCensus = {
+        fixture.host.beforeUUIDCensus = { _ in
             fixture.host.candidates = [observer, rehydrating]
         }
 
@@ -1695,7 +1758,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         fixture.host.descriptors = [descriptor(for: observer), descriptor(for: target)]
         fixture.host.candidates = [observer, target]
         // Every establishment observes drift, then the endpoint reports ready again.
-        fixture.host.beforeUUIDCensus = {
+        fixture.host.beforeUUIDCensus = { _ in
             fixture.host.candidates = [observer, rehydrating]
         }
 
@@ -1753,7 +1816,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             fixture.host.descriptors = [descriptor(for: observer), descriptor(for: target)]
             // Classification sees completed payloads; the shared path sees their supersession.
             fixture.host.candidates = [observer, target]
-            fixture.host.beforeUUIDCensus = {
+            fixture.host.beforeUUIDCensus = { _ in
                 fixture.host.candidates = [currentObserver, currentTarget]
             }
 

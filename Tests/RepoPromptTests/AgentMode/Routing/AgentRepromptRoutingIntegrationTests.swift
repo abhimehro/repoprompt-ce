@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -284,9 +285,16 @@ final class AgentRepromptRoutingIntegrationTests: XCTestCase {
                 claim.scope.replaceSessions(members.filter { $0.key != session.tabID })
                 claim.scope.replaceSessions(members)
             } else if change == "bind" {
-                try fixture.installPersistentWriter()
-                session.hasLoadedPersistedState = true
-                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                let workspaceID = UUID()
+                let creation = AgentSessionCreationClaim(workspaceID: workspaceID)
+                session.beginPersistentBindingTransition()
+                session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: creation.sessionID, workspaceID: workspaceID))
+                let handle = try XCTUnwrap(session.acceptFreshCreation(creation, workspaceID: workspaceID))
+                let command = try claim.scope.admit(session: session, expectedWorkspaceID: workspaceID, requirement: .creation(handle))
+                claim.scope.submissions.bindFirstSendInPlace(claim, writer: command.writer)
+                let configurationStamp = Data([0x01])
+                XCTAssertTrue(session.markCreationReady(handle, configurationStamp: configurationStamp))
+                XCTAssertTrue(session.acknowledgeConfiguredCreationSave(handle, configurationStamp: configurationStamp))
             }
             session.selectedClaudeEffortRaw = nil
             session.isDirty = false
@@ -422,7 +430,7 @@ final class AgentRepromptTestFixture {
     let viewModel: AgentModeViewModel
     let session: AgentModeViewModel.TabSession
 
-    init() async throws {
+    init(promptManager: PromptViewModel? = nil) async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         suite = "AgentRepromptTests.\(UUID().uuidString)"
@@ -437,6 +445,7 @@ final class AgentRepromptTestFixture {
             codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Re-prompt tests must not start Codex") },
             headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") },
             mcpServerEnabler: { await gate.wait() },
+            testPromptManager: promptManager,
             testModelRouterSettingsStore: store
         )
         viewModel.modelRouterRuntime = runtime

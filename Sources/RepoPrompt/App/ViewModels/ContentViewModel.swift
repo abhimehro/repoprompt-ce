@@ -58,8 +58,19 @@ class ContentViewModel: ObservableObject {
         state.workspaceManager
     }
 
+    let windowStatesManager: WindowStatesManager
+
+    var isMCPApprovalPresentedHere: Bool {
+        windowStatesManager.mcpApprovalHostWindowID == state.windowID
+            && !state.isClosing
+            && state.mcpServer.pendingClientID != nil
+            && state.mcpServer.pendingApprovalGeneration != nil
+            && state.mcpServer.isApprovalOverlayVisible
+    }
+
     init(state: WindowState) {
         self.state = state
+        windowStatesManager = state.windowStatesManager ?? .shared
 
         // Sync workspace changes to drive routing. The consumer deliberately rereads current
         // manager state after scheduling rather than trusting the emitted ID.
@@ -80,8 +91,13 @@ class ContentViewModel: ObservableObject {
         // presentation changes so a request can appear without unrelated root
         // navigation, without invalidating the root for every MCP dashboard update.
         state.mcpServer.$pendingClientID
-            .combineLatest(state.mcpServer.$isApprovalOverlayVisible)
-            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
+            .combineLatest(
+                state.mcpServer.$pendingApprovalGeneration,
+                state.mcpServer.$pendingApprovalExecutablePath,
+                state.mcpServer.$isApprovalOverlayVisible
+            )
+            .removeDuplicates { $0 == $1 }
+            .combineLatest(windowStatesManager.$mcpApprovalHostWindowID.map { $0 == state.windowID }.removeDuplicates())
             .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -92,19 +108,17 @@ class ContentViewModel: ObservableObject {
 
     // MARK: - Route Management
 
-    /// Whether the active workspace is the system fallback (i.e. no real workspace selected).
+    /// Whether this window has no active workspace loaded (empty/chooser state).
     var isInSystemFallback: Bool {
-        capturedSelectionRouteState().isSystemFallback
+        capturedSelectionRouteState().isEmptyWindow
     }
 
     /// Reads the active ID exactly once and resolves that same ID, so one evaluation cannot
     /// mix two different selections.
-    private func capturedSelectionRouteState() -> (activeID: UUID?, isSystemFallback: Bool) {
+    private func capturedSelectionRouteState() -> (activeID: UUID?, isEmptyWindow: Bool) {
         let activeID = state.workspaceManager.activeWorkspaceID
-        guard let workspace = state.workspaceManager.workspace(withID: activeID) else {
-            return (activeID, true)
-        }
-        return (activeID, workspace.isSystemWorkspace)
+        let hasActiveWorkspace = state.workspaceManager.workspace(withID: activeID) != nil
+        return (activeID, !hasActiveWorkspace)
     }
 
     /// Called on first appear to determine initial route and optionally show onboarding.
@@ -137,7 +151,7 @@ class ContentViewModel: ObservableObject {
             rootRoute = .main
             return selection.activeID
         }
-        if selection.isSystemFallback {
+        if selection.isEmptyWindow {
             if rootRoute != .workspaceEntry {
                 rootRoute = .workspaceEntry
                 workspaceEntryTab = .workspaces

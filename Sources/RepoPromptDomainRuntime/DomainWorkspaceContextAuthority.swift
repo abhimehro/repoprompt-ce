@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RepoPromptWorkspaceCore
 
@@ -15,6 +16,24 @@ package enum DomainExternalReloadActivity: Equatable {
     }
 #endif
 
+/// Protects one publication from canonical replacements that do not take the catalog gate.
+package final class DomainWorkspacePublicationFence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = true
+
+    fileprivate func invalidate() {
+        lock.withLock { current = false }
+    }
+
+    package func publishIfCurrent(_ publish: () -> Bool) -> Bool {
+        lock.withLock { current && publish() }
+    }
+
+    #if DEBUG
+        @TaskLocal package static var isHeldForTesting = false
+    #endif
+}
+
 package struct DomainWorkspaceStore: Sendable {
     private let authority: DomainWorkspaceContextAuthority
 
@@ -22,8 +41,55 @@ package struct DomainWorkspaceStore: Sendable {
         self.authority = authority
     }
 
+    package func legacyWorkspaceCandidates(_ ids: Set<UUID>) async -> Set<UUID> {
+        await authority.legacyWorkspaceCandidates(ids)
+    }
+
     package func snapshot() async -> DomainWorkspaceCatalogSnapshot {
         await authority.readySnapshot()
+    }
+
+    /// A stale registration with neither a workspace document nor session storage cannot
+    /// contribute a carrier or a persisted child. Probe off the authority actor and only
+    /// for explicit retirement checks. Permission errors and ambiguous locations block.
+    package func unavailableSessionStorageIsAbsent(for ids: Set<UUID>) async -> Bool {
+        guard !ids.isEmpty else { return true }
+        let documents = await authority.unavailableDocumentURLs(for: ids)
+        guard documents.count == ids.count else { return false }
+        func isAbsent(_ url: URL) -> Bool {
+            // ENOENT can also mean an ancestor is a dangling symlink. Walk to an
+            // accessible directory and reconfirm the missing component under it.
+            var child = url
+            var info = stat()
+            while lstat(child.path, &info) != 0, errno == ENOENT {
+                let parent = child.deletingLastPathComponent()
+                guard parent.path != child.path else { return false }
+                if lstat(parent.path, &info) == 0 {
+                    guard access(parent.path, R_OK | X_OK) == 0 else { return false }
+                    return lstat(child.path, &info) != 0 && errno == ENOENT
+                }
+                guard errno == ENOENT else { return false }
+                child = parent
+            }
+            return false
+        }
+        return documents.allSatisfy { document in
+            isAbsent(document) && isAbsent(document.deletingLastPathComponent().appendingPathComponent("AgentSessions"))
+        }
+    }
+
+    /// Lightweight catalog read backed by `workspace-catalog-cache.json` + `stat()` validation.
+    /// Does not block on whole-catalog full-document bootstrap when not yet bootstrapped.
+    package func fastCatalogSummarySnapshot() async -> DomainWorkspaceCatalogSummarySnapshot {
+        await authority.fastCatalogSummarySnapshot()
+    }
+
+    package func catalogSummarySnapshot() async -> DomainWorkspaceCatalogSummarySnapshot {
+        await authority.readyCatalogSummarySnapshot()
+    }
+
+    package func catalogSummarySubscription() async -> DomainWorkspaceCatalogSummarySubscription {
+        await authority.catalogSummarySubscription()
     }
 
     /// A bounded routing read. It never starts or waits for whole-catalog bootstrap.
@@ -47,12 +113,170 @@ package struct DomainWorkspaceStore: Sendable {
         await authority.execute(command)
     }
 
+    /// A folder selected by an overseer needs a live, one-use origin check
+    /// after waiting for the catalog writer. The proof never enters the journal.
+    package func createAgentWorkspace(
+        _ envelope: DomainWorkspaceCommandEnvelope, validatesOrigin: @escaping @Sendable () async -> Bool
+    ) async -> DomainCommandOutcome {
+        guard case .createWorkspace = envelope.command else { preconditionFailure("Expected a workspace creation") }
+        return await authority.executeContextMutation(envelope, validatesOrigin: validatesOrigin)
+    }
+
+    // MARK: - Headless Atomic Metadata Mutations
+
+    @discardableResult
+    package func updateWorkspaceMetadata(
+        workspaceID: UUID,
+        patch: DomainWorkspaceMetadataPatch,
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await execute(
+            DomainWorkspaceCommandEnvelope(
+                operationID: operationID,
+                origin: origin,
+                command: .updateWorkspaceMetadata(workspaceID: workspaceID, patch: patch)
+            )
+        )
+    }
+
+    @discardableResult
+    package func renameWorkspace(
+        workspaceID: UUID,
+        newName: String,
+        expectedCompatibleNames: [String]? = nil,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(
+                name: .set(newName),
+                dateModified: .set(dateModified),
+                expectedCompatibleNames: expectedCompatibleNames
+            ),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
+    @discardableResult
+    package func setWorkspaceColor(
+        workspaceID: UUID,
+        colorRawValue: String?,
+        expectedCompatibleColors: [String?]? = nil,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(
+                color: .set(colorRawValue),
+                dateModified: .set(dateModified),
+                rejectSystemWorkspace: true,
+                rejectConsolidatedRecoveryCopy: true,
+                expectedCompatibleColors: expectedCompatibleColors
+            ),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
+    @discardableResult
+    package func setWorkspaceHiddenInMenus(
+        workspaceID: UUID,
+        hidden: Bool,
+        expectedConsolidatedIntoWorkspaceID: DomainWorkspaceMetadataPatchField<UUID?> = .unchanged,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(
+                isHiddenInMenus: .set(hidden),
+                dateModified: .set(dateModified),
+                expectedConsolidatedIntoWorkspaceID: expectedConsolidatedIntoWorkspaceID
+            ),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
+    @discardableResult
+    package func setWorkspaceLibraryMembership(
+        workspaceID: UUID,
+        saved: Bool,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(
+                isSavedWorkspace: .set(saved),
+                dateModified: .set(dateModified)
+            ),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
+    @discardableResult
+    package func touchWorkspaceLastUsed(
+        workspaceID: UUID,
+        date: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(lastUsed: .set(date)),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
+    /// A host tool changes one canonical context against its original read revisions. The
+    /// nonpersistent authority check runs after the mutation gate, before entering disk IO.
+    package func replaceWorkingContext(
+        document: DomainWorkspaceDocument, workspaceRevision: UInt64, contextRevision: UInt64,
+        connectionID: UUID, validatesOrigin: @escaping @Sendable () async -> Bool
+    ) async -> DomainCommandOutcome {
+        await authority.executeContextMutation(.init(
+            operationID: UUID(), expectedWorkspaceRevision: workspaceRevision,
+            expectedContextRevision: contextRevision, conflictRecoveryPolicy: .failClosed,
+            origin: .appMCP(connectionID: connectionID), command: .replaceWorkingDocument(document)
+        ), validatesOrigin: validatesOrigin)
+    }
+
+    /// Agent carriers in the working journal are recoverable after restart. Require the
+    /// saved workspace to still be the same disk document before publishing or removing one.
+    package func replaceWorkingAgentCarrier(
+        document: DomainWorkspaceDocument, workspaceRevision: UInt64, origin: DomainCommandOrigin,
+        operationID: UUID, validatesOrigin: @escaping @Sendable () async -> Bool
+    ) async -> DomainCommandOutcome {
+        let envelope = DomainWorkspaceCommandEnvelope(
+            operationID: operationID, expectedWorkspaceRevision: workspaceRevision,
+            conflictRecoveryPolicy: .failClosed, origin: origin, command: .replaceWorkingDocument(document)
+        )
+        let first = await authority.executeContextMutation(envelope, requiresMatchingSavedDocument: true, validatesOrigin: validatesOrigin)
+        guard first.disposition == .failed, first.errorCode == .lockTimedOut, !Task.isCancelled else { return first }
+        return await authority.executeContextMutation(envelope, requiresMatchingSavedDocument: true, validatesOrigin: validatesOrigin)
+    }
+
     @discardableResult
     package func reloadExternalChanges() async -> DomainExternalReloadActivity {
         await authority.reloadExternalChanges()
     }
 
     #if DEBUG
+        package func testSetCanonicalPublicationQueued(_ handler: (@Sendable () -> Void)?) async {
+            await authority.testSetCanonicalPublicationQueued(handler)
+        }
+
         package func testSetBeforeBootstrapPersistence(_ hook: (@Sendable () async -> Void)?) async {
             await authority.testSetBeforeBootstrapPersistence(hook)
         }
@@ -111,6 +335,20 @@ package struct DomainWorkspaceStore: Sendable {
         await authority.canonicalWorkspaceSnapshot(workspaceID)
     }
 
+    /// Read a bounded set of canonical membership carriers in one actor turn.
+    package func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) async -> [UUID: DomainWorkspaceSnapshot] {
+        await authority.canonicalWorkspaceSnapshots(workspaceIDs)
+    }
+
+    /// Orders a bounded root probe and synchronous publication against canonical mutations.
+    /// Do not call back into the workspace store while the gate is held.
+    package func withCanonicalWorkspacePublication<Result: Sendable>(
+        _ workspaceID: UUID,
+        _ publish: @Sendable (DomainWorkspaceSnapshot?, DomainWorkspacePublicationFence) async -> Result
+    ) async -> Result {
+        await authority.withCanonicalWorkspacePublication(workspaceID, publish)
+    }
+
     package func agentAdmissionSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceAdmissionSnapshot {
         await authority.agentAdmissionSnapshot(workspaceID)
     }
@@ -129,6 +367,10 @@ package struct DomainContextStore {
 
     package func snapshot(_ identity: DomainContextIdentity) async -> DomainContextSnapshot? {
         await authority.contextSnapshot(identity)
+    }
+
+    package func canonicalWorkspaceSnapshot(_ id: UUID) async -> DomainWorkspaceSnapshot? {
+        await authority.canonicalWorkspaceSnapshot(id)
     }
 
     package func workspaceSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceSnapshot? {
@@ -226,6 +468,7 @@ actor DomainWorkspaceContextAuthority {
         var document: DomainWorkspaceDocument
         var savedDigest: String
         var revisions: DomainRevisionState
+        var executionRevision: UInt64 = 0
         var contextRevisions: [UUID: DomainRevisionState]
         var contextTombstones: [UUID: UInt64]
         var operations: [DomainRecordedOperation]
@@ -241,6 +484,7 @@ actor DomainWorkspaceContextAuthority {
     private let persistence: DomainPersistenceCoordinator
     private let metrics: DomainRuntimeMetricsSink
     private var records: [UUID: WorkspaceRecord] = [:]
+    private var workspaceExecutionRevisionFloor: [UUID: UInt64] = [:]
     private var workspaceIDsByReadName: [String: Set<UUID>] = [:]
     private var workspaceLocationGenerations: [UUID: UInt64] = [:]
     private var unreadableLocationIDs: Set<UUID> = []
@@ -309,10 +553,17 @@ actor DomainWorkspaceContextAuthority {
             ($0.workspaceID, $0)
         })
         records = Dictionary(uniqueKeysWithValues: loaded.workspaces.map { workspace in
+            let workspaceID = workspace.document.workspaceID
+            let executionRevision = max(
+                workspaceExecutionRevisionFloor[workspaceID, default: 0] &+ 1,
+                workspace.revisions.workingRevision
+            )
+            workspaceExecutionRevisionFloor[workspaceID] = executionRevision
             let record = WorkspaceRecord(
                 document: workspace.document,
                 savedDigest: workspace.savedDigest,
                 revisions: workspace.revisions,
+                executionRevision: executionRevision,
                 contextRevisions: workspace.contextRevisions,
                 contextTombstones: workspace.contextTombstones,
                 operations: workspace.operations,
@@ -324,7 +575,7 @@ actor DomainWorkspaceContextAuthority {
                 externalDocument: nil,
                 fileMetadata: workspace.fileMetadata
             )
-            return (workspace.document.workspaceID, record)
+            return (workspaceID, record)
         })
         for record in records.values {
             updateWorkspaceLocationIndex(previous: nil, next: record)
@@ -342,6 +593,17 @@ actor DomainWorkspaceContextAuthority {
             revisions: nil,
             diagnostic: health.acceptsMutations ? nil : "runtime_bootstrap_degraded"
         )
+    }
+
+    /// Only pre-catalog folders may supply historical sidecars. A missing
+    /// canonical snapshot also describes deleted or temporarily unavailable records.
+    func legacyWorkspaceCandidates(_ ids: Set<UUID>) async -> Set<UUID> {
+        await bootstrap()
+        guard didBootstrap, health.acceptsMutations, !catalogMutationInProgress else { return [] }
+        return ids.filter {
+            records[$0] == nil && unavailableWorkspaces[$0] == nil && readRegistrations[$0] == nil
+                && !deletedWorkspaceIDs.contains($0) && !unreadableLocationIDs.contains($0)
+        }
     }
 
     func snapshot() -> DomainWorkspaceCatalogSnapshot {
@@ -427,21 +689,122 @@ actor DomainWorkspaceContextAuthority {
 
     @discardableResult
     private func removeCanonicalRecord(_ id: UUID) -> WorkspaceRecord? {
+        invalidateCanonicalPublication(for: id)
         guard let previous = records.removeValue(forKey: id) else { return nil }
+        workspaceExecutionRevisionFloor[id] = max(
+            workspaceExecutionRevisionFloor[id, default: 0],
+            previous.executionRevision
+        ) &+ 1
         removeReadName(Self.readNameKey(previous.document.metadata.name), workspaceID: id)
         workspaceLocationGenerations.removeValue(forKey: id)
         unreadableLocationIDs.remove(id)
         return previous
     }
 
+    /// Monotonic execution-lineage revision per workspace ID. Preserved only when the authority
+    /// directly observes a contiguous (0- or 1-step) transition whose execution-relevant digest,
+    /// file URL, and health are unchanged. Any execution-relevant mutation, health change, gap in
+    /// observed revisions, or delete/recreate advances the revision permanently (preventing ABA).
+    private func resolvedExecutionRevision(
+        workspaceID: UUID,
+        previousDocument: DomainWorkspaceDocument?,
+        previousHealth: DomainAuthorityHealth?,
+        previousWorkingRevision: UInt64?,
+        previousExecutionRevision: UInt64?,
+        nextDocument: DomainWorkspaceDocument,
+        nextHealth: DomainAuthorityHealth,
+        nextWorkingRevision: UInt64,
+        preservesCanonicalLineage: Bool
+    ) -> UInt64 {
+        let floor = workspaceExecutionRevisionFloor[workspaceID, default: 0]
+        if let previousDocument,
+           let previousHealth,
+           let previousWorkingRevision,
+           let previousExecutionRevision,
+           previousDocument.executionContentDigest == nextDocument.executionContentDigest,
+           previousDocument.fileURL == nextDocument.fileURL,
+           previousHealth == nextHealth,
+           nextWorkingRevision >= previousWorkingRevision,
+           nextWorkingRevision - previousWorkingRevision <= 1
+        {
+            // Read registrations can raise the floor without changing the canonical record.
+            if preservesCanonicalLineage { return previousExecutionRevision }
+            let kept = max(previousExecutionRevision, floor)
+            workspaceExecutionRevisionFloor[workspaceID] = kept
+            return kept
+        }
+        let advanced = max(
+            max(previousExecutionRevision ?? 0, floor) &+ 1,
+            nextWorkingRevision
+        )
+        workspaceExecutionRevisionFloor[workspaceID] = advanced
+        return advanced
+    }
+
     func workspaceSnapshot(_ workspaceID: UUID) -> DomainWorkspaceSnapshot? {
-        readRegistrations[workspaceID] ?? records[workspaceID].map(makeSnapshot)
+        if let registration = readRegistrations[workspaceID] { return registration }
+        guard let canonical = canonicalWorkspaceSnapshot(workspaceID) else { return nil }
+        // Returning to a canonical fallback must not revalidate a routing receipt that
+        // predates a discarded, execution-relevant read registration.
+        let executionRevision = workspaceExecutionRevisionFloor[workspaceID, default: 0]
+        guard executionRevision > canonical.executionRevision else { return canonical }
+        return DomainWorkspaceSnapshot(
+            document: canonical.document,
+            revisions: canonical.revisions,
+            executionRevision: executionRevision,
+            health: canonical.health,
+            contexts: canonical.contexts
+        )
     }
 
     /// Command outcomes and mutation admission must report canonical record state; the read
     /// overlay is routing-only and must never leak into recovery health or revision baselines.
+    func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) -> [UUID: DomainWorkspaceSnapshot] {
+        var snapshots: [UUID: DomainWorkspaceSnapshot] = [:]
+        for id in workspaceIDs { snapshots[id] = canonicalWorkspaceSnapshot(id) }
+        return snapshots
+    }
+
     func canonicalWorkspaceSnapshot(_ workspaceID: UUID) -> DomainWorkspaceSnapshot? {
         records[workspaceID].map(makeSnapshot)
+    }
+
+    private var canonicalPublication: (UUID, DomainWorkspacePublicationFence)?
+
+    private func invalidateCanonicalPublication(for workspaceID: UUID) {
+        if let (id, fence) = canonicalPublication, id == workspaceID { fence.invalidate() }
+    }
+
+    #if DEBUG
+        private var canonicalPublicationQueued: (@Sendable () -> Void)?
+
+        func testSetCanonicalPublicationQueued(_ handler: (@Sendable () -> Void)?) {
+            canonicalPublicationQueued = handler
+        }
+    #endif
+
+    func withCanonicalWorkspacePublication<Result: Sendable>(
+        _ workspaceID: UUID,
+        _ publish: @Sendable (DomainWorkspaceSnapshot?, DomainWorkspacePublicationFence) async -> Result
+    ) async -> Result {
+        #if DEBUG
+            await acquireCatalogMutation(onQueued: canonicalPublicationQueued)
+        #else
+            await acquireCatalogMutation()
+        #endif
+        let fence = DomainWorkspacePublicationFence()
+        canonicalPublication = (workspaceID, fence)
+        defer {
+            fence.invalidate()
+            canonicalPublication = nil
+            releaseCatalogMutation()
+        }
+        let snapshot = canonicalWorkspaceSnapshot(workspaceID)
+        #if DEBUG
+            return await DomainWorkspacePublicationFence.$isHeldForTesting.withValue(true) { await publish(snapshot, fence) }
+        #else
+            return await publish(snapshot, fence)
+        #endif
     }
 
     /// Read and evidence are captured in one actor turn. Routing overlays never participate.
@@ -468,6 +831,17 @@ actor DomainWorkspaceContextAuthority {
         let workspaceID = record.document.workspaceID
         let current = records[workspaceID]
         var replacement = record
+        replacement.executionRevision = resolvedExecutionRevision(
+            workspaceID: workspaceID,
+            previousDocument: current?.document,
+            previousHealth: current?.health,
+            previousWorkingRevision: current?.revisions.workingRevision,
+            previousExecutionRevision: current?.executionRevision,
+            nextDocument: replacement.document,
+            nextHealth: replacement.health,
+            nextWorkingRevision: replacement.revisions.workingRevision,
+            preservesCanonicalLineage: true
+        )
         // A new saved baseline ends the old dirty lineage. Keep its origin only for a
         // clean transition's dirtyCleared event, or while the same dirty lineage advances.
         let continuesDirtyLineage = current?.revisions.dirtyRevision != nil
@@ -477,6 +851,7 @@ actor DomainWorkspaceContextAuthority {
             ? current?.diagnosticDirtyOrigin : nil
         replacement.diagnosticLastSave = current?.diagnosticLastSave
         updateWorkspaceLocationIndex(previous: current, next: replacement)
+        if current?.document != replacement.document { invalidateCanonicalPublication(for: workspaceID) }
         records[workspaceID] = replacement
     }
 
@@ -563,8 +938,7 @@ actor DomainWorkspaceContextAuthority {
 
     func registerReadDocument(_ document: DomainWorkspaceDocument) async -> DomainWorkspaceSnapshot {
         await bootstrap()
-        let previous = readRegistrations[document.workspaceID]
-            ?? records[document.workspaceID].map(makeSnapshot)
+        let previous = workspaceSnapshot(document.workspaceID)
         if let previous, previous.document.contentDigest == document.contentDigest {
             return previous
         }
@@ -590,9 +964,21 @@ actor DomainWorkspaceContextAuthority {
                 ($0.identity.contextID, revisions)
             })
         }
+        let executionRevision = resolvedExecutionRevision(
+            workspaceID: document.workspaceID,
+            previousDocument: previous?.document,
+            previousHealth: previous?.health,
+            previousWorkingRevision: previous?.revisions.workingRevision,
+            previousExecutionRevision: previous?.executionRevision,
+            nextDocument: document,
+            nextHealth: .writable,
+            nextWorkingRevision: nextWorking,
+            preservesCanonicalLineage: false
+        )
         let registration = DomainWorkspaceSnapshot(
             document: document,
             revisions: revisions,
+            executionRevision: executionRevision,
             health: .writable,
             contexts: document.metadata.contexts.map { metadata in
                 DomainContextSnapshot(
@@ -606,9 +992,75 @@ actor DomainWorkspaceContextAuthority {
         return registration
     }
 
+    func unavailableDocumentURLs(for ids: Set<UUID>) -> [URL] {
+        ids.compactMap { id in
+            guard let entry = unavailableWorkspaces[id], entry.reason == "workspace_document_unavailable",
+                  records[id] == nil, !deletedWorkspaceIDs.contains(id), entry.fileURL.isFileURL,
+                  entry.fileURL.lastPathComponent == "workspace.json" else { return nil }
+            return entry.fileURL
+        }
+    }
+
     func readySnapshot() async -> DomainWorkspaceCatalogSnapshot {
         await bootstrap()
         return snapshot()
+    }
+
+    func fastCatalogSummarySnapshot() async -> DomainWorkspaceCatalogSummarySnapshot {
+        if didBootstrap {
+            return catalogSummarySnapshotFromRecords()
+        }
+        let loaded = await persistence.loadFastCatalogSummary()
+        if didBootstrap {
+            return catalogSummarySnapshotFromRecords()
+        }
+        return DomainWorkspaceCatalogSummarySnapshot(
+            runtimeIdentity: identity,
+            isBootstrapped: false,
+            publicationSequence: publicationSequence,
+            catalogRevision: loaded.catalogRevision,
+            health: loaded.health,
+            entries: loaded.entries,
+            unavailableWorkspaceIDs: loaded.unavailableWorkspaceIDs
+        )
+    }
+
+    func readyCatalogSummarySnapshot() async -> DomainWorkspaceCatalogSummarySnapshot {
+        await bootstrap()
+        return catalogSummarySnapshotFromRecords()
+    }
+
+    func catalogSummarySubscription() async -> DomainWorkspaceCatalogSummarySubscription {
+        let token = UUID()
+        let stream = AsyncStream<DomainWorkspaceEvent>(bufferingPolicy: .bufferingNewest(256)) { continuation in
+            subscribers[token] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeSubscriber(token) }
+            }
+        }
+        let initialSnapshot = await fastCatalogSummarySnapshot()
+        return DomainWorkspaceCatalogSummarySubscription(snapshot: initialSnapshot, events: stream)
+    }
+
+    private func catalogSummarySnapshotFromRecords() -> DomainWorkspaceCatalogSummarySnapshot {
+        let entries = records.values
+            .map { DomainWorkspaceCatalogEntry(from: makeSnapshot($0)) }
+            .sorted {
+                let lhs = $0.name.localizedCaseInsensitiveCompare($1.name)
+                if lhs != .orderedSame { return lhs == .orderedAscending }
+                return $0.workspaceID.uuidString < $1.workspaceID.uuidString
+            }
+        return DomainWorkspaceCatalogSummarySnapshot(
+            runtimeIdentity: identity,
+            isBootstrapped: didBootstrap,
+            publicationSequence: publicationSequence,
+            catalogRevision: catalogRevision,
+            health: health,
+            entries: entries,
+            unavailableWorkspaceIDs: Set(unavailableWorkspaces.keys)
+                .subtracting(records.keys)
+                .subtracting(deletedWorkspaceIDs)
+        )
     }
 
     func exactRootSelection(canonicalRootPath: String) async throws -> DomainExactRootSelection {
@@ -678,7 +1130,17 @@ actor DomainWorkspaceContextAuthority {
         return outcome
     }
 
-    private func executeCommand(_ envelope: DomainWorkspaceCommandEnvelope, diagnosticSaveGeneration: UInt64? = nil) async -> DomainCommandOutcome {
+    func executeContextMutation(
+        _ envelope: DomainWorkspaceCommandEnvelope, requiresMatchingSavedDocument: Bool = false,
+        validatesOrigin: @escaping @Sendable () async -> Bool
+    ) async -> DomainCommandOutcome {
+        await executeCommand(envelope, requiresMatchingSavedDocument: requiresMatchingSavedDocument, validatesOrigin: validatesOrigin)
+    }
+
+    private func executeCommand(
+        _ envelope: DomainWorkspaceCommandEnvelope, diagnosticSaveGeneration: UInt64? = nil,
+        requiresMatchingSavedDocument: Bool = false, validatesOrigin: (@Sendable () async -> Bool)? = nil
+    ) async -> DomainCommandOutcome {
         await bootstrap()
         let fingerprint = envelope.fingerprint
         let workspaceID = envelope.workspaceID
@@ -749,7 +1211,7 @@ actor DomainWorkspaceContextAuthority {
 
         let outcome: DomainCommandOutcome = switch envelope.command {
         case let .createWorkspace(document):
-            await createWorkspace(document, envelope: envelope, fingerprint: fingerprint)
+            await createWorkspace(document, envelope: envelope, fingerprint: fingerprint, validatesOrigin: validatesOrigin)
         case let .resolveOrCreateWorkspaceForExactRoot(document, canonicalRootPath):
             await resolveOrCreateWorkspaceForExactRoot(
                 document,
@@ -758,7 +1220,17 @@ actor DomainWorkspaceContextAuthority {
                 fingerprint: fingerprint
             )
         case let .replaceWorkingDocument(document):
-            await replaceWorkingDocument(document, envelope: envelope, fingerprint: fingerprint)
+            await replaceWorkingDocument(
+                document, envelope: envelope, fingerprint: fingerprint,
+                requiresMatchingSavedDocument: requiresMatchingSavedDocument, validatesOrigin: validatesOrigin
+            )
+        case let .updateWorkspaceMetadata(workspaceID, patch):
+            await updateWorkspaceMetadata(
+                workspaceID,
+                patch: patch,
+                envelope: envelope,
+                fingerprint: fingerprint
+            )
         case let .saveWorkspaceDocument(workspaceID):
             await saveWorkspace(
                 workspaceID,
@@ -817,6 +1289,7 @@ actor DomainWorkspaceContextAuthority {
              let .replaceWorkingDocument(document):
             document.metadata.isEphemeral
         case let .saveWorkspaceDocument(workspaceID),
+             let .updateWorkspaceMetadata(workspaceID, _),
              let .resolveExternalConflict(workspaceID, _, _):
             records[workspaceID]?.document.metadata.isEphemeral == true
         case .deleteWorkspace:
@@ -830,7 +1303,7 @@ actor DomainWorkspaceContextAuthority {
              let .resolveOrCreateWorkspaceForExactRoot(document, _),
              let .replaceWorkingDocument(document):
             document
-        case .saveWorkspaceDocument, .deleteWorkspace, .resolveExternalConflict:
+        case .updateWorkspaceMetadata, .saveWorkspaceDocument, .deleteWorkspace, .resolveExternalConflict:
             nil
         }
     }
@@ -1566,13 +2039,15 @@ actor DomainWorkspaceContextAuthority {
     private func reconcileExternalDocument(
         workspaceID: UUID,
         externalDocument: DomainWorkspaceDocument,
-        fileMetadata: DomainFileMetadata
+        fileMetadata: DomainFileMetadata,
+        allowDirtyRebase: Bool = true
     ) async -> DirtyExternalRebaseResult {
         for attempt in 0 ..< Self.maximumCASRecoveryAttempts {
             guard var record = records[workspaceID], record.health.acceptsMutations else {
                 return .failed
             }
             if record.revisions.dirtyRevision != nil {
+                guard allowDirtyRebase else { return .recoveryPending }
                 return await rebaseDirtyWorkingDocument(
                     workspaceID: workspaceID,
                     localDocument: record.document,
@@ -1835,7 +2310,8 @@ actor DomainWorkspaceContextAuthority {
         envelope: DomainWorkspaceCommandEnvelope,
         fingerprint: String,
         acquireMutationGate: Bool = true,
-        exactRootResolution: DomainExactRootResolution? = nil
+        exactRootResolution: DomainExactRootResolution? = nil,
+        validatesOrigin: (@Sendable () async -> Bool)? = nil
     ) async -> DomainCommandOutcome {
         if acquireMutationGate {
             await acquireCatalogMutation()
@@ -1901,6 +2377,14 @@ actor DomainWorkspaceContextAuthority {
             outcome: provisional,
             resultingWorkspaceID: document.workspaceID
         )
+        if let validatesOrigin {
+            guard await validatesOrigin(), !Task.isCancelled else {
+                return recordTransientOutcome(
+                    envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
+                    errorCode: .stateConflict, diagnostic: "agent_workspace_creation_revoked"
+                )
+            }
+        }
         do {
             let persisted = try await persistence.persistCreated(
                 document: document,
@@ -2085,10 +2569,278 @@ actor DomainWorkspaceContextAuthority {
         }
     }
 
+    /// Atomically applies top-level workspace metadata edits directly onto the latest canonical
+    /// document under the mutation gate and commits both working journal and saved `workspace.json`.
+    /// Because compose tabs, stashed tabs, prompts, and selections are preserved byte-for-byte
+    /// from the latest canonical record, concurrent tab edits never conflict with metadata edits.
+    private func updateWorkspaceMetadata(
+        _ workspaceID: UUID,
+        patch: DomainWorkspaceMetadataPatch,
+        envelope: DomainWorkspaceCommandEnvelope,
+        fingerprint: String
+    ) async -> DomainCommandOutcome {
+        await acquireCatalogMutation()
+        defer { releaseCatalogMutation() }
+
+        #if DEBUG
+            await testAfterWorkspaceMutationGateAcquired?(workspaceID)
+        #endif
+        if let recorded = await recordedOutcome(for: envelope, fingerprint: fingerprint) {
+            return recorded
+        }
+
+        for attempt in 0 ..< Self.maximumCASRecoveryAttempts {
+            guard var record = records[workspaceID] else {
+                return recordTransientOutcome(
+                    envelope: envelope,
+                    fingerprint: fingerprint,
+                    disposition: .invalid,
+                    errorCode: .workspaceUnavailable,
+                    diagnostic: "workspace_not_found"
+                )
+            }
+            guard record.health.acceptsMutations else {
+                return healthRejectionOutcome(envelope, fingerprint: fingerprint, record: record)
+            }
+            let metadata = record.document.metadata
+            guard !metadata.isEphemeral else {
+                return recordTransientOutcome(
+                    envelope: envelope,
+                    fingerprint: fingerprint,
+                    disposition: .invalid,
+                    errorCode: .invalidDocument,
+                    diagnostic: "ephemeral_workspace_not_persistable"
+                )
+            }
+            if let expected = envelope.expectedWorkspaceRevision,
+               expected != record.revisions.workingRevision
+            {
+                return conflictOutcome(envelope, record: record, diagnostic: "workspace_revision_mismatch")
+            }
+            if patch.rejectSystemWorkspace, metadata.isSystemWorkspace {
+                return conflictOutcome(
+                    envelope,
+                    record: record,
+                    diagnostic: "metadata_patch_rejected_system_workspace"
+                )
+            }
+            if patch.rejectConsolidatedRecoveryCopy, metadata.consolidatedIntoWorkspaceID != nil {
+                return conflictOutcome(
+                    envelope,
+                    record: record,
+                    diagnostic: "metadata_patch_rejected_consolidated_workspace"
+                )
+            }
+            if case let .set(expectedConsolidated) = patch.expectedConsolidatedIntoWorkspaceID,
+               metadata.consolidatedIntoWorkspaceID != expectedConsolidated
+            {
+                return conflictOutcome(
+                    envelope,
+                    record: record,
+                    diagnostic: "metadata_patch_consolidation_lifecycle_mismatch"
+                )
+            }
+            if let expectedCompatibleNames = patch.expectedCompatibleNames,
+               !expectedCompatibleNames.contains(metadata.name)
+            {
+                return conflictOutcome(
+                    envelope,
+                    record: record,
+                    diagnostic: "metadata_patch_incompatible_name"
+                )
+            }
+            if let expectedCompatibleColors = patch.expectedCompatibleColors,
+               !expectedCompatibleColors.contains(metadata.color)
+            {
+                return conflictOutcome(
+                    envelope,
+                    record: record,
+                    diagnostic: "metadata_patch_incompatible_color"
+                )
+            }
+
+            let patchedDocument: DomainWorkspaceDocument
+            do {
+                patchedDocument = try record.document.patchingMetadata(patch)
+            } catch {
+                return recordTransientOutcome(
+                    envelope: envelope,
+                    fingerprint: fingerprint,
+                    disposition: .invalid,
+                    errorCode: .invalidDocument,
+                    diagnostic: "metadata_patch_encode_failed"
+                )
+            }
+
+            if record.document.metadata.name != patchedDocument.metadata.name,
+               record.document.metadata.customStoragePath == nil,
+               !DomainWorkspaceStoragePath.permitsRename(
+                   id: record.document.workspaceID, name: record.document.metadata.name,
+                   to: patchedDocument.metadata.name, document: record.document.fileURL
+               )
+            {
+                return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
+            }
+            if patchedDocument.contentDigest == record.document.contentDigest,
+               record.revisions.dirtyRevision == nil
+            {
+                return await unchangedOutcome(envelope, fingerprint: fingerprint, record: record)
+            }
+
+            let before = record.revisions
+            let nextWorking = before.workingRevision &+ 1
+            let workingRevisions = DomainRevisionState(
+                workingRevision: nextWorking,
+                savedRevision: before.savedRevision,
+                dirtyRevision: nextWorking
+            )
+            let cleanRevisions = DomainRevisionState(
+                workingRevision: nextWorking,
+                savedRevision: nextWorking,
+                dirtyRevision: nil
+            )
+            let contextUpdate = Self.updatedContextRevisions(
+                previousDocument: record.document,
+                nextDocument: patchedDocument,
+                previousRevisions: record.contextRevisions,
+                workspaceRevision: workingRevisions
+            )
+            let mergedTombstones = record.contextTombstones.merging(contextUpdate.tombstones) { _, new in new }
+            let now = Date()
+            let provisional = DomainCommandOutcome(
+                operationID: envelope.operationID,
+                disposition: .applied,
+                before: before,
+                after: cleanRevisions,
+                catalogRevision: catalogRevision,
+                resultingDigest: patchedDocument.contentDigest
+            )
+            let recorded = DomainRecordedOperation(fingerprint: fingerprint, recordedAt: now, outcome: provisional)
+            let operations = record.operations + [recorded]
+
+            do {
+                #if DEBUG
+                    await testBeforeWorkingPersistence?(workspaceID)
+                    await testBeforeSavedPersistence?(workspaceID)
+                #endif
+                let savedCommit = try await persistence.persistSaved(
+                    document: patchedDocument,
+                    expectedWorkingRevision: before.workingRevision,
+                    metadataBaseDigest: before.dirtyRevision == nil ? record.document.contentDigest : record.savedDigest,
+                    operationID: envelope.operationID,
+                    contextRevisions: contextUpdate.revisions,
+                    contextTombstones: mergedTombstones,
+                    operations: operations,
+                    now: now
+                )
+                catalogRevision = max(catalogRevision, savedCommit.catalogRevision)
+                record.document = patchedDocument
+                record.savedDigest = savedCommit.journal.savedDigest
+                record.revisions = savedCommit.journal.revisions
+                record.contextRevisions = savedCommit.journal.contextRevisions
+                record.contextTombstones = savedCommit.journal.contextTombstones
+                record.operations = savedCommit.journal.operations
+                record.operationIndex.replace(with: savedCommit.journal.operations)
+                installRecordPreservingDiagnostics(record)
+                globalOperations.insert(recorded)
+                readRegistrations.removeValue(forKey: workspaceID)
+                let applied = DomainCommandOutcome(
+                    operationID: envelope.operationID,
+                    disposition: .applied,
+                    before: before,
+                    after: record.revisions,
+                    catalogRevision: catalogRevision,
+                    resultingDigest: patchedDocument.contentDigest,
+                    workspace: makeSnapshot(record)
+                )
+                publish(
+                    kind: .savedDocumentCommitted,
+                    workspaceID: workspaceID,
+                    contextID: nil,
+                    operationID: envelope.operationID,
+                    origin: envelope.origin,
+                    revisions: record.revisions,
+                    diagnostic: nil
+                )
+                recordMetric(envelope: envelope, outcome: applied, byteCount: patchedDocument.documentBytes.count)
+                return applied
+            } catch let error as DomainPersistenceError {
+                if case .stateConflict = error {
+                    await refreshAfterCASConflict(
+                        workspaceID: workspaceID,
+                        fileURL: record.document.fileURL
+                    )
+                    if let replayed = await recordedOutcome(for: envelope, fingerprint: fingerprint) {
+                        return replayed
+                    }
+                    guard !Task.isCancelled else {
+                        return persistenceFailureOutcome(
+                            envelope,
+                            record: records[workspaceID] ?? record,
+                            error: DomainPersistenceError.cancelled
+                        )
+                    }
+                    if attempt + 1 < Self.maximumCASRecoveryAttempts {
+                        continue
+                    }
+                    return conflictOutcome(
+                        envelope,
+                        record: records[workspaceID] ?? record,
+                        diagnostic: "durable_metadata_patch_conflict"
+                    )
+                }
+                if case .externalDocumentConflict = error {
+                    // Never treat the external copy as our dirty document. Without a
+                    // common base we cannot safely combine two divergent edits. A clean
+                    // record may adopt the unmodified file and recheck all preconditions.
+                    if before.dirtyRevision == nil, attempt + 1 < Self.maximumCASRecoveryAttempts,
+                       case let .changed(externalDoc, metadata) = await persistence.externalDocument(
+                           for: makeSnapshot(record),
+                           savedDigest: record.document.contentDigest,
+                           knownMetadata: .missing
+                       ),
+                       case .applied = await reconcileExternalDocument(
+                           workspaceID: workspaceID,
+                           externalDocument: externalDoc,
+                           fileMetadata: metadata,
+                           allowDirtyRebase: false
+                       )
+                    {
+                        continue
+                    }
+                    return conflictOutcome(
+                        envelope,
+                        record: records[workspaceID] ?? record,
+                        diagnostic: "external_document_changed_during_metadata_patch"
+                    )
+                }
+                return persistenceFailureOutcome(envelope, record: records[workspaceID] ?? record, error: error)
+            } catch {
+                return persistenceFailureOutcome(envelope, record: records[workspaceID] ?? record, error: error)
+            }
+        }
+        if let record = records[workspaceID] {
+            return conflictOutcome(
+                envelope,
+                record: record,
+                diagnostic: "metadata_patch_recovery_exhausted"
+            )
+        }
+        return recordTransientOutcome(
+            envelope: envelope,
+            fingerprint: fingerprint,
+            disposition: .invalid,
+            errorCode: .workspaceUnavailable,
+            diagnostic: "workspace_not_found"
+        )
+    }
+
     private func replaceWorkingDocument(
         _ document: DomainWorkspaceDocument,
         envelope: DomainWorkspaceCommandEnvelope,
-        fingerprint: String
+        fingerprint: String,
+        requiresMatchingSavedDocument: Bool,
+        validatesOrigin: (@Sendable () async -> Bool)?
     ) async -> DomainCommandOutcome {
         await acquireCatalogMutation()
         defer { releaseCatalogMutation() }
@@ -2163,6 +2915,15 @@ actor DomainWorkspaceContextAuthority {
                     return conflictOutcome(envelope, record: record, diagnostic: "context_revision_mismatch")
                 }
             }
+            if record.document.metadata.name != document.metadata.name,
+               record.document.metadata.customStoragePath == nil,
+               !DomainWorkspaceStoragePath.permitsRename(
+                   id: record.document.workspaceID, name: record.document.metadata.name,
+                   to: document.metadata.name, document: record.document.fileURL
+               )
+            {
+                return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
+            }
             guard record.document.contentDigest != document.contentDigest else {
                 return await unchangedOutcome(envelope, fingerprint: fingerprint, record: record)
             }
@@ -2199,6 +2960,11 @@ actor DomainWorkspaceContextAuthority {
                 #if DEBUG
                     await testBeforeWorkingPersistence?(document.workspaceID)
                 #endif
+                if let validatesOrigin {
+                    guard await validatesOrigin(), !Task.isCancelled else {
+                        return conflictOutcome(envelope, record: record, diagnostic: "originating_context_revoked")
+                    }
+                }
                 persisted = try await persistence.persistWorking(
                     document: document,
                     expectedRevision: before.workingRevision,
@@ -2206,8 +2972,8 @@ actor DomainWorkspaceContextAuthority {
                     contextRevisions: contextUpdate.revisions,
                     contextTombstones: record.contextTombstones.merging(contextUpdate.tombstones) { _, new in new },
                     operations: operations,
-                    requiresMatchingConsolidationLifecycle: isDurableReplay || requiresDirtyLifecycleFence,
-                    requiresMatchingSavedDigest: isDurableReplay,
+                    requiresMatchingConsolidationLifecycle: requiresMatchingSavedDocument || isDurableReplay || requiresDirtyLifecycleFence,
+                    requiresMatchingSavedDigest: requiresMatchingSavedDocument || isDurableReplay,
                     now: recorded.recordedAt
                 )
                 catalogRevision = max(catalogRevision, persisted.catalogRevision)
@@ -2693,9 +3459,11 @@ actor DomainWorkspaceContextAuthority {
     }
 
     private func makeSnapshot(_ record: WorkspaceRecord) -> DomainWorkspaceSnapshot {
-        DomainWorkspaceSnapshot(
+        let executionRevision = records[record.document.workspaceID]?.executionRevision ?? record.executionRevision
+        return DomainWorkspaceSnapshot(
             document: record.document,
             revisions: record.revisions,
+            executionRevision: executionRevision,
             health: record.health,
             contexts: record.document.metadata.contexts.map { metadata in
                 DomainContextSnapshot(
@@ -2759,13 +3527,14 @@ actor DomainWorkspaceContextAuthority {
         subscribers.removeValue(forKey: token)
     }
 
-    private func acquireCatalogMutation() async {
+    private func acquireCatalogMutation(onQueued: (@Sendable () -> Void)? = nil) async {
         guard catalogMutationInProgress else {
             catalogMutationInProgress = true
             return
         }
         await withCheckedContinuation { continuation in
             catalogMutationWaiters.append(continuation)
+            onQueued?()
         }
     }
 
@@ -3165,6 +3934,7 @@ private extension DomainWorkspaceCommandEnvelope {
         case let .createWorkspace(document): document.workspaceID
         case let .resolveOrCreateWorkspaceForExactRoot(document, _): document.workspaceID
         case let .replaceWorkingDocument(document): document.workspaceID
+        case let .updateWorkspaceMetadata(workspaceID, _): workspaceID
         case let .saveWorkspaceDocument(workspaceID): workspaceID
         case let .deleteWorkspace(workspaceID): workspaceID
         case let .resolveExternalConflict(workspaceID, _, _): workspaceID

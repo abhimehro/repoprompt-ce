@@ -1,10 +1,11 @@
 import Darwin
 import Foundation
+import os
 import RepoPromptFoundation
 
 /// Separate diagnostic logger for deadlock debugging (independent of config.enableDebugLogging)
 enum ProcessDiagnostics {
-    static var enableLogging = false
+    static let enableLogging = false
 
     static func log(_ message: String) {
         guard enableLogging else { return }
@@ -191,7 +192,7 @@ package enum CLIProcessRunnerError: Error, LocalizedError {
     }
 }
 
-package final class CLIProcessRunner {
+package final class CLIProcessRunner: Sendable {
     package struct Result {
         package let stdout: Data
         package let stderr: Data
@@ -256,6 +257,14 @@ package final class CLIProcessRunner {
         return access(path, X_OK) == 0
     }
 
+    /// Runs the command to completion with buffered output.
+    ///
+    /// `onProcessStarted` and `onProcessExited` observe the child's lifetime. Both run
+    /// sequentially on the caller's task and should return quickly: `onProcessExited`
+    /// delays the output drain. `onProcessStarted` fires once after spawn succeeds and never
+    /// fires when launch policy, environment construction, command resolution, or spawn fails.
+    /// `onProcessExited` then fires exactly once after the waiter settles (normal exit, timeout,
+    /// wait failure, or cancellation with `cancelChildOnTaskCancellation`), before drain.
     package func run(
         args: [String],
         stdin: String?,
@@ -265,7 +274,9 @@ package final class CLIProcessRunner {
         additionalEnvironment: [String: String] = [:],
         additionalRemovedKeys: Set<String> = [],
         environmentFilter: CLIProcessConfiguration.EnvironmentFilter? = nil,
-        cancelChildOnTaskCancellation: Bool = false
+        cancelChildOnTaskCancellation: Bool = false,
+        onProcessStarted: (@Sendable (pid_t) async -> Void)? = nil,
+        onProcessExited: (@Sendable (pid_t) async -> Void)? = nil
     ) async throws -> Result {
         if config.processPurpose == .provider {
             try ProviderProcessLaunchPolicy.check(allowsLaunchInTests: config.allowsProviderProcessLaunchForTesting)
@@ -334,7 +345,7 @@ package final class CLIProcessRunner {
                     if index > 0, sensitiveFlags.contains(arguments[index - 1]) {
                         return "<redacted>"
                     }
-                    if arg.contains("<file_map>")
+                    if arg.contains("REPOPROMPT_MCP_RUN_BINDING_TICKET") || arg.contains("<file_map>")
                         || arg.contains("<user_instructions>")
                         || arg.contains("<discover_instructions>")
                         || arg.contains("<metadata>")
@@ -396,12 +407,16 @@ package final class CLIProcessRunner {
                     }
                 }
 
+                await onProcessStarted?(spawned.pid)
                 let waitAndDrain = {
-                    let (status, timedOut) = try await waitTask.value
+                    let waited = await waitTask.result
+                    // The waiter settles only after the child is terminated and reaped.
+                    await onProcessExited?(spawned.pid)
+                    let (status, timedOut) = try waited.get()
                     inputWriter?.stop()
                     if cancelChildOnTaskCancellation { try Task.checkCancellation() }
-                    let deadline = DispatchTime.now() + outputDrainTimeout
-                    beforeOutputDrain?()
+                    let deadline = DispatchTime.now() + self.outputDrainTimeout
+                    self.beforeOutputDrain?()
                     let captured: (Data, Data)? = await withCheckedContinuation { continuation in
                         DispatchQueue.global(qos: .userInitiated).async {
                             guard let stdout = stdoutCapture.drainedData(deadline: deadline),
@@ -535,7 +550,7 @@ package final class CLIProcessRunner {
                 if index > 0, sensitiveFlags.contains(arguments[index - 1]) {
                     return "<redacted>"
                 }
-                if arg.contains("<file_map>")
+                if arg.contains("REPOPROMPT_MCP_RUN_BINDING_TICKET") || arg.contains("<file_map>")
                     || arg.contains("<user_instructions>")
                     || arg.contains("<discover_instructions>")
                     || arg.contains("<metadata>")
@@ -592,8 +607,8 @@ package final class CLIProcessRunner {
             let group = DispatchGroup()
             let stdoutTailLimit = config.captureStdoutTailBytes
             let stderrTailLimit = config.captureStderrTailBytes
-            var stdoutTail = Data()
-            var stderrTail = Data()
+            let stdoutTail = OSAllocatedUnfairLock(initialState: Data())
+            let stderrTail = OSAllocatedUnfairLock(initialState: Data())
 
             let gateCoordinator = GateReleaseCoordinator()
             let descriptorCleanup = ProcessDescriptorCleanup(process: spawned)
@@ -606,7 +621,7 @@ package final class CLIProcessRunner {
                 let chunkSize = 64 * 1024
                 while true {
                     guard let chunk = try? spawned.stdout.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                    appendTail(&stdoutTail, chunk: chunk, limit: stdoutTailLimit)
+                    stdoutTail.withLock { appendTail(&$0, chunk: chunk, limit: stdoutTailLimit) }
                     if case .terminated = continuation.yield(.stdout(chunk)) {
                         break
                     }
@@ -620,7 +635,7 @@ package final class CLIProcessRunner {
                 let chunkSize = 64 * 1024
                 while true {
                     guard let chunk = try? spawned.stderr.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                    appendTail(&stderrTail, chunk: chunk, limit: stderrTailLimit)
+                    stderrTail.withLock { appendTail(&$0, chunk: chunk, limit: stderrTailLimit) }
                     if case .terminated = continuation.yield(.stderr(chunk)) {
                         break
                     }
@@ -722,11 +737,13 @@ package final class CLIProcessRunner {
                 }
                 descriptorCleanup.closeAll()
 
-                if !stdoutTail.isEmpty {
-                    collector?.appendDataSection(title: "STDOUT", data: stdoutTail)
+                let stdoutTailSnapshot = stdoutTail.withLock { $0 }
+                if !stdoutTailSnapshot.isEmpty {
+                    collector?.appendDataSection(title: "STDOUT", data: stdoutTailSnapshot)
                 }
-                if !stderrTail.isEmpty {
-                    collector?.appendDataSection(title: "STDERR", data: stderrTail)
+                let stderrTailSnapshot = stderrTail.withLock { $0 }
+                if !stderrTailSnapshot.isEmpty {
+                    collector?.appendDataSection(title: "STDERR", data: stderrTailSnapshot)
                 }
 
                 ProcessDiagnostics.log("🧹 [CLEANUP] Cleaning up pid=\(spawned.pid)")
@@ -891,9 +908,8 @@ package final class CLIProcessRunner {
         case let .spawnFileActionsFailed(operation, errnoValue):
             let message = String(cString: strerror(errnoValue))
             return .spawnFailed("Failed to configure spawn file actions (\(operation)) for \(command): \(message)")
-        case let .changeDirectoryFailed(path, errnoValue):
-            let message = String(cString: strerror(errnoValue))
-            return .spawnFailed("Unable to set working directory to \(path): \(message)")
+        case .changeDirectoryFailed:
+            return .spawnFailed(error.localizedDescription)
         case let .spawnAttributesFailed(operation, errnoValue):
             let message = String(cString: strerror(errnoValue))
             if let workingDirectory {

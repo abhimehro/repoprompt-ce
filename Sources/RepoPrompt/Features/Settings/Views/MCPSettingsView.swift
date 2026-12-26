@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -465,13 +466,15 @@ struct MCPSettingsView: View {
                             showFeedback("VS Code configured")
                         }
                         Button("Codex CLI") {
-                            let result = MCPIntegrationHelper.installInCodex()
-                            showFeedback(
-                                result.success
-                                    ? (result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
-                                    : (result.errorMessage ?? "Codex config failed"),
-                                isError: !result.success
-                            )
+                            Task { @MainActor in
+                                let result = await MCPIntegrationHelper.installInCodex()
+                                showFeedback(
+                                    result.success
+                                        ? (result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
+                                        : (result.errorMessage ?? "Codex config failed"),
+                                    isError: !result.success
+                                )
+                            }
                         }
                         Button("OpenCode") {
                             let result = MCPIntegrationHelper.installInOpenCode()

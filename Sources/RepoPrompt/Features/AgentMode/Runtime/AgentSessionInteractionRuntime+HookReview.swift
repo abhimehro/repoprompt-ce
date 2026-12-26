@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -151,6 +152,7 @@ extension AgentSessionInteractionRuntime {
         }
         session.codexConversationID = conversationID
         session.codexRolloutPath = reference.rolloutPath
+        session.codexInstructionMode = reference.instructionMode
         session.providerCleanupHandle = ProviderConversationCleanupHandle(
             provider: AgentProviderKind.codexExec.rawValue,
             conversationID: conversationID,

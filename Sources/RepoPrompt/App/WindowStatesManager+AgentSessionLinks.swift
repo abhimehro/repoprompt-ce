@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
 
@@ -35,55 +36,54 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         self
     }
 
-    func addingPreparedRuntimeCarriers(
-        to original: AgentSessionCarrierResolver.Snapshot, sessionIDs: Set<UUID>?, windowIDs: Set<Int>
-    ) -> AgentSessionCarrierResolver.Snapshot {
-        var snapshot = original
-        for (id, location) in preparedOversightLocations {
-            guard sessionIDs?.contains(id) != false, location.isCurrent,
-                  let source = location.window,
-                  windowIDs.contains(source.windowID) || preparedOversightWindows[id] != nil,
-                  !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id),
-                  !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: id) else { continue }
-            if let metadata = snapshot.metadata[id], metadata.contains(where: {
-                $0.workspaceID != location.workspace.id || $0.entry.tabID != location.entry.tabID
-            }) {
-                snapshot.ambiguousSessionIDs.insert(id)
-                continue
+    static let agentHostRecoveryWarningPrefix = "agent-host-recovery:"
+
+    func reportRetainedAgentHostDrain(_ drain: AgentSessionHostDrainRuntime) {
+        guard case .retained? = drain.outcome else { return }
+        AgentSessionLinkRuntimeBridge.shared.reportPersistenceWarning(
+            id: Self.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString,
+            message: "A background Agent session could not finish saving or releasing its resources. Its original owner is retained. Retry settlement after correcting any storage problems.",
+            canRetrySessionSettlement: true
+        )
+    }
+
+    /// Connect presentation to the original producer. This never starts or retries a drain.
+    func observeAgentHostDrainRecovery(_ drain: AgentSessionHostDrainRuntime) {
+        let warningID = Self.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
+        drain.observeRecovery { [weak self, weak drain] outcome in
+            switch outcome {
+            case .released:
+                AgentSessionLinkRuntimeBridge.shared.dismissPersistenceWarnings(ids: [warningID])
+            case .retained:
+                if let drain {
+                    self?.reportRetainedAgentHostDrain(drain)
+                    if let id = drain.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID,
+                       AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id)
+                    {
+                        self?.schedulePreparedOversightCleanup()
+                    }
+                }
+            case .cancelled, .timedOut:
+                break
             }
-            snapshot.sessionIDs.insert(id)
-            snapshot.claimedWorkspaceIDs[id, default: []].insert(location.workspace.id)
-            if snapshot.metadata[id]?.isEmpty != false {
-                snapshot.metadata[id] = [.init(window: source, workspaceID: location.workspace.id, entry: location.entry)]
-            }
-            guard !snapshot.ambiguousSessionIDs.contains(id),
-                  let owner = preparedOversightWindows[id], !owner.isClosing,
-                  let witness = preparedOversightOwnerLocations[id], witness.isCurrent,
-                  witness.agreesOnCarrierAndProvenance(with: location), !preparedOversightHandoffs.contains(id),
-                  let runtime = owner.agentModeViewModel.sessions[location.tab.id], runtime.activeAgentSessionID == id,
-                  runtime.permitsBoundOperationAndSave,
-                  let tabs = owner.workspaceManager.activeWorkspace?.composeTabs, tabs.count == 1,
-                  let tab = tabs.first else { continue }
-            if let existing = snapshot.uniqueLocations[id],
-               existing.workspaceID != location.workspace.id || existing.tab.id != location.tab.id
-            {
-                snapshot.ambiguousSessionIDs.insert(id)
-                continue
-            }
-            let row = AgentSessionCarrierResolver.Observation(
-                window: owner, workspaceID: location.workspace.id, workspaceName: location.workspace.name,
-                sessionID: id, tab: tab, stashedTabID: nil, entry: location.entry, hasCurrentMetadataOwner: true
-            )
-            snapshot.rows.removeAll { $0.sessionID == id }
-            snapshot.rows.append(row)
-            snapshot.uniqueLocations[id] = row
         }
-        return snapshot
+    }
+
+    /// The warning names an exact drain, not a reusable session ID. Reading or visiting it
+    /// never retries the save; only the explicit action below joins the retained producer.
+    func retryRetainedAgentHostDrain(warningID: String) async {
+        let prefix = Self.agentHostRecoveryWarningPrefix
+        guard !isTerminating, warningID.hasPrefix(prefix),
+              let recoveryID = UUID(uuidString: String(warningID.dropFirst(prefix.count))),
+              let drain = (agentRuntimeStore.retainedDrains + agentRuntimeStore.retainedSessionRemovalDrains).first(where: { $0.recoveryID == recoveryID }),
+              case .retained? = drain.outcome else { return }
+        observeAgentHostDrainRecovery(drain)
+        drain.attemptRecovery()
+        _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
     }
 
     func hasPreparedRuntime(_ sessionID: UUID) -> Bool {
-        preparedOversightWindows[sessionID] != nil || retiringPreparedOversightWindows[sessionID] != nil
-            || AgentSessionRuntimeStore.shared.hasRetiringWriter(sessionID: sessionID)
+        canonicalRetainedHost(sessionID) != nil || agentRuntimeStore.hasRetiringWriter(sessionID: sessionID)
     }
 
     func claimPreparedRuntimeVisit(_ sessionID: UUID) -> Bool {
@@ -97,8 +97,61 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
 
     /// Latest guarded UI intent wins. These closures schedule activation, not waiter completion;
     /// a newer explicit visit supersedes an older queued one without running both.
+    func beginRuntimeVisitIntent(_ sessionID: UUID) -> UUID? {
+        // A visit that cannot acquire the active handoff must leave that handoff's intent in place.
+        guard !isTerminating, !preparedOversightUIVisits.contains(sessionID) else { return nil }
+        let ticket = UUID()
+        canonicalDeferredVisitTickets[sessionID] = ticket
+        return ticket
+    }
+
+    func isRuntimeVisitIntentCurrent(_ sessionID: UUID, intent: UUID?) -> Bool {
+        guard let intent else { return false }
+        return !isTerminating && canonicalDeferredVisitTickets[sessionID] == intent
+    }
+
     func queuePreparedRuntimeVisit(_ sessionID: UUID, resume: @escaping @MainActor () async -> Void) {
-        preparedOversightPendingVisits[sessionID] = resume
+        queuePreparedRuntimeVisit(sessionID, intent: beginRuntimeVisitIntent(sessionID), resume: resume)
+    }
+
+    func queuePreparedRuntimeVisit(_ sessionID: UUID, intent: UUID?, resume: @escaping @MainActor () async -> Void) {
+        guard let ticket = intent, isRuntimeVisitIntentCurrent(sessionID, intent: ticket) else { return }
+        let drains = agentRuntimeStore.retainedDrains.filter {
+            !$0.scope.liveSessionTabIDs(for: sessionID).isEmpty
+        }
+        if drains.count == 1, let drain = drains.first {
+            observeAgentHostDrainRecovery(drain)
+            preparedOversightPendingVisits.removeValue(forKey: sessionID)
+            drain.deferVisit(presenterID: sessionID, isDestinationCurrent: { [weak self] in
+                self?.isRuntimeVisitIntentCurrent(sessionID, intent: ticket) == true
+            }) { [weak self] in
+                guard let self else { return }
+                let deliver: @MainActor () async -> Void = { [weak self] in
+                    guard self?.isRuntimeVisitIntentCurrent(sessionID, intent: ticket) == true else { return }
+                    // The visit itself revalidates its presenter and workspace before admission.
+                    await resume()
+                }
+                #if DEBUG
+                    if let test_scheduleCanonicalVisitResume {
+                        test_scheduleCanonicalVisitResume(deliver)
+                        return
+                    }
+                #endif
+                Task { await deliver() }
+            }
+            return
+        }
+        if !hasPreparedRuntime(sessionID) {
+            Task { [weak self] in
+                guard self?.isRuntimeVisitIntentCurrent(sessionID, intent: ticket) == true else { return }
+                await resume()
+            }
+            return
+        }
+        preparedOversightPendingVisits[sessionID] = { [weak self] in
+            guard self?.isRuntimeVisitIntentCurrent(sessionID, intent: ticket) == true else { return }
+            await resume()
+        }
         schedulePreparedOversightCleanup()
     }
 
@@ -107,28 +160,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return false
     }
 
-    /// A closing UI carrier is not withdrawal of an accepted task. Transfer its last exact
-    /// witness to the already-bound private runtime before the window can disappear. The
-    /// registry owns no extra window or provider, and consent/deletion remain independent.
-    func detachPreparedRuntimeCarriers(from source: WindowState) {
-        for (id, location) in preparedOversightOwnerLocations where location.window === source {
-            guard let owner = preparedOversightWindows[id], owner !== source else { continue }
-            let detached = SavedOversightSessionLocation(
-                window: owner,
-                workspace: location.workspace,
-                tab: location.tab,
-                stashedTabID: location.stashedTabID,
-                entry: location.entry
-            )
-            preparedOversightOwnerLocations[id] = detached
-            preparedOversightLocations[id] = detached
-            preparedOversightCarrierSubscriptions.removeValue(forKey: id)
-        }
-    }
-
-    /// Metadata replicas and saved preparation witnesses project the admitted writer's placement.
-    /// Updating the witnesses in the same synchronous region prevents our own projection from
-    /// looking like an unrelated provenance change during the subsequent durable flush.
+    /// Update agreeing presentation metadata from the exact writer, not the reverse.
     func projectDelegationPlacement(_ writer: AgentSessionRuntimeStore.Writer) {
         guard writer.isCurrent else { return }
         let id = writer.identity.sessionID
@@ -138,23 +170,11 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             copy.delegationScopeID = writer.session.delegationScopeID
             return copy
         }
-        for window in sessionRuntimeWindows where window.workspaceManager.activeWorkspaceID == writer.identity.workspaceID {
+        for window in allWindows where window.workspaceManager.activeWorkspaceID == writer.identity.workspaceID {
             let vm = window.agentModeViewModel
             if let entry = vm.ownerValidatedSessionIndex[id], entry.tabID == writer.session.tabID {
                 vm.sessionIndexStore.applyLocalUpsert(projected(entry))
             }
-        }
-        func projectedLocation(_ location: SavedOversightSessionLocation) -> SavedOversightSessionLocation {
-            SavedOversightSessionLocation(
-                window: location.window, workspace: location.workspace, tab: location.tab,
-                stashedTabID: location.stashedTabID, entry: projected(location.entry)
-            )
-        }
-        if let location = preparedOversightLocations[id], location.workspace.id == writer.identity.workspaceID {
-            preparedOversightLocations[id] = projectedLocation(location)
-        }
-        if let location = preparedOversightOwnerLocations[id], location.workspace.id == writer.identity.workspaceID {
-            preparedOversightOwnerLocations[id] = projectedLocation(location)
         }
     }
 
@@ -172,204 +192,186 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
 
     typealias SavedOversightPreparationFailure = AgentSavedSessionTargetLoader.Failure
 
-    /// Point reads of one UUID in known workspace locations. No folder enumeration, provider
-    /// reconnect, UI activation or unrelated session hydration is performed.
-    func resolveSavedOversightLocation(_ target: UUID) async -> Result<SavedOversightSessionLocation, SavedOversightPreparationFailure> {
-        let deletion = AgentSessionDeletionRegistry.shared
-        guard !deletion.isPermanentlyDeleted(sessionID: target), !deletion.isDeletionInProgress(sessionID: target) else { return .failure(.missing) }
-        let windows = allWindows.filter { !$0.isClosing }
-        let census = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: [target])
-        guard !census.ambiguousSessionIDs.contains(target) else { return .failure(.ambiguous) }
-        if let location = preparedOversightOwnerLocations[target], location.isCurrent,
-           let owner = preparedOversightWindows[target], !owner.isClosing,
-           census.uniqueLocations[target]?.window === owner
-        {
-            // The exact runtime remains authoritative after its original UI window closes.
-            // Resolve its existing binding, not a nonexistent UI carrier or a second owner.
-            preparedOversightLocations[target] = location
-            return .success(location)
-        }
-        var owners: [UUID: (WindowState, WorkspaceModel)] = [:]
-        for window in windows {
-            for workspace in window.workspaceManager.workspaces {
-                if owners[workspace.id] == nil || window.workspaceManager.activeWorkspaceID == workspace.id {
-                    owners[workspace.id] = (window, workspace)
-                }
+    /// Approval preflight is a point read only. It never composes a host or creates a claim.
+    func checkSavedOversightTarget(_ sessionID: UUID) async -> SavedOversightPreparationFailure? {
+        guard !isTerminating, !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID) else { return .missing }
+        switch agentRuntimeStore.resolveWriter(sessionID: sessionID) {
+        case let .unique(writer):
+            if (try? writer.admitCommand().get()) != nil { return nil }
+            if let interrupted = AgentSavedSessionTargetLoader.interruptedFailure(for: writer.session) {
+                return interrupted
             }
+            guard AgentSavedSessionTargetLoader.canHydrateOriginalColdWriter(writer) else { return .changed }
+        case .conflicting: return .ambiguous
+        case .unavailable(.absent): break
+        case .unavailable: return .changed
         }
-        func location(for saved: AgentSavedSessionTargetLoader.Target) -> SavedOversightSessionLocation? {
-            guard let (window, _) = owners[saved.workspace.id], !window.isClosing else { return nil }
-            return SavedOversightSessionLocation(
-                window: window, workspace: saved.workspace, tab: saved.tab,
-                stashedTabID: saved.stashedTabID, entry: saved.entry
-            )
-        }
-        let resolution = await AgentSavedSessionTargetLoader.load(
-            sessionID: target,
-            workspaces: owners.values.map(\.1).sorted { $0.id.uuidString < $1.id.uuidString },
-            readRecord: { id, workspace in
-                try await AgentSessionDataService.shared.metadataRecordForSessionID(id, for: workspace)
-            },
-            currentMetadata: { workspaceID in
-                let current = AgentSessionCarrierResolver.capture(windows: self.allWindows, sessionIDs: [target])
-                guard let entry = current.metadata[target]?.first(where: { $0.workspaceID == workspaceID })?.entry else { return nil }
-                let matches = self.agentSessionLinkCandidates(forSessionIDs: [target], includeLocation: false)[target] ?? []
-                let live = matches.count == 1 ? matches.first : nil
-                return .init(entry: entry, isAuthoritative: live?.workspaceID == workspaceID && live?.restorationReadiness.isAuthoritative == true)
-            },
-            currentWorkspace: { workspaceID in
-                guard let (window, _) = owners[workspaceID], !window.isClosing else { return nil }
-                return window.workspaceManager.workspace(withID: workspaceID)
-            },
-            isAvailable: {
-                !deletion.isPermanentlyDeleted(sessionID: target) && !deletion.isDeletionInProgress(sessionID: target)
-            },
-            isCurrent: { saved in
-                let current = AgentSessionCarrierResolver.capture(windows: self.allWindows, sessionIDs: [target])
-                return !current.ambiguousSessionIDs.contains(target) && location(for: saved)?.isCurrent == true
+        do {
+            _ = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: AppDomainRuntimeComposition.shared.runtime) { [self] in
+                !isTerminating && !Task.isCancelled
             }
-        )
-        let found: SavedOversightSessionLocation
-        switch resolution {
-        case let .failure(reason): return .failure(reason)
-        case let .success(saved):
-            guard let current = location(for: saved) else { return .failure(.changed) }
-            found = current
+            return nil
+        } catch let failure as SavedOversightPreparationFailure {
+            return failure
+        } catch {
+            return .unreadable
         }
-        // Metadata is not authority. Bound the pre-card cache; live owners remain separately held.
-        if preparedOversightLocations.count >= 128, preparedOversightLocations[target] == nil {
-            preparedOversightLocations = preparedOversightLocations.filter { preparedOversightWindows[$0.key] != nil }
-        }
-        preparedOversightLocations[target] = found
-        return .success(found)
     }
 
     func prepareSavedOversightTarget(
-        _ target: UUID, isStillAuthorized: @escaping @MainActor () -> Bool
-    ) async -> Result<WindowState, SavedOversightPreparationFailure> {
-        guard isStillAuthorized(), !Task.isCancelled, !preparedOversightUIVisits.contains(target),
-              retiringPreparedOversightWindows[target] == nil,
-              !AgentSessionRuntimeStore.shared.hasRetiringWriter(sessionID: target) else { return .failure(.changed) }
-        let resolution = await resolveSavedOversightLocation(target)
-        guard case let .success(location) = resolution else {
-            if case let .failure(reason) = resolution { return .failure(reason) }
-            return .failure(.missing)
+        _ target: UUID, providerEnvironment: AppSavedAgentSessionExecution.ProviderEnvironment? = nil,
+        workspaceID: UUID? = nil, allowsParent: @MainActor (UUID?) -> Bool = { _ in true },
+        isStillAuthorized: @escaping @MainActor () -> Bool
+    ) async -> Result<AgentSessionRuntimeStore.Writer, SavedOversightPreparationFailure> {
+        let authorized: @MainActor () -> Bool = { [self] in
+            !Task.isCancelled && !isTerminating && isStillAuthorized()
+                && !preparedOversightUIVisits.contains(target)
+                && !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: target)
         }
-        guard isStillAuthorized(), location.isCurrent, let source = location.window,
-              retiringPreparedOversightWindows[target] == nil,
-              !AgentSessionRuntimeStore.shared.hasRetiringWriter(sessionID: target) else { return .failure(.changed) }
-        if preparedOversightWindows[target] != nil,
-           preparedOversightOwnerLocations[target]?.isCurrent != true
-           || preparedOversightOwnerLocations[target]?.agreesOnCarrierAndProvenance(with: location) != true
-        {
-            guard await releasePreparedOversightOwnerForVisit(sessionID: target, preparingReplacement: true) else { return .failure(.changed) }
-        }
-        guard isStillAuthorized(), !Task.isCancelled, location.isCurrent else { return .failure(.changed) }
-        // Resolve after every preparation suspension. The window below is an adapter for the
-        // exact writer, not an election among agreeing presentation replicas.
-        let writerOwner: WindowState?
-        switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target, expectedWorkspaceID: location.workspace.id) {
+        guard authorized() else { return .failure(.changed) }
+        let originalColdWriter: AgentSessionRuntimeStore.Writer?
+        switch agentRuntimeStore.resolveWriter(sessionID: target) {
         case let .unique(writer):
-            guard let exact = sessionRuntimeWindows.first(where: {
-                !$0.isClosing && $0.agentModeViewModel.sessions[writer.session.tabID] === writer.session
-            }) else { return .failure(.changed) }
-            writerOwner = exact
-        case .unavailable(.absent): writerOwner = nil
-        case .unavailable: return .failure(.changed)
-        case .conflicting: return .failure(.ambiguous)
-        }
-        let carriers = AgentSessionCarrierResolver.capture(windows: allWindows, sessionIDs: [target])
-        guard !carriers.ambiguousSessionIDs.contains(target) else { return .failure(.ambiguous) }
-        let owner: WindowState
-        if let writerOwner {
-            owner = writerOwner
-        } else if let existing = preparedOversightWindows[target], !existing.isClosing {
-            owner = existing
-        } else if !carriers.replicatedSessionIDs.contains(target),
-                  location.stashedTabID == nil, source.workspaceManager.activeWorkspaceID == location.workspace.id,
-                  location.tab.activeAgentSessionID == nil || location.tab.activeAgentSessionID == target
-        {
-            owner = source
-        } else {
+            guard workspaceID == nil || writer.identity.workspaceID == workspaceID,
+                  let host = writer.scope.executableHost, !host.route.isClosing, writer.scope.linkExecution != nil
+            else { return .failure(.changed) }
             #if DEBUG
-                owner = test_preparedOversightOwnerFactory?(location.runtimeWorkspace, source)
-                    ?? WindowState.makePreparedSessionOwner(workspace: location.runtimeWorkspace, borrowing: source)
+                guard host.route.identity.kind != .independent || host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
             #else
-                owner = WindowState.makePreparedSessionOwner(workspace: location.runtimeWorkspace, borrowing: source)
+                guard host.route.identity.kind == .independent, host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
             #endif
-            preparedOversightWindows[target] = owner
-            preparedOversightOwnerLocations[target] = location
-            preparedOversightCarrierSubscriptions[target] = source.workspaceManager.$workspaces
-                .dropFirst()
-                .receive(on: RunLoop.main)
-                .sink { [weak self] _ in self?.schedulePreparedOversightCleanup() }
+            guard allowsParent(writer.session.parentSessionID) else { return .failure(.missing) }
+            if (try? writer.admitCommand().get()) != nil { return .success(writer) }
+            if let interrupted = AgentSavedSessionTargetLoader.interruptedFailure(for: writer.session) {
+                return .failure(interrupted)
+            }
+            guard AgentSavedSessionTargetLoader.canHydrateOriginalColdWriter(writer) else { return .failure(.changed) }
+            originalColdWriter = writer
+        case .conflicting: return .failure(.ambiguous)
+        case .unavailable(.absent): originalColdWriter = nil
+        case .unavailable: return .failure(.changed)
         }
-        guard !owner.agentModeViewModel.isAwaitingWorkspaceAdoption else { return .failure(.changed) }
-        let ready = await owner.agentModeViewModel.prepareSavedOversightSession(
-            tabID: location.tab.id, sessionID: target, workspaceID: location.workspace.id,
-            isStillAuthorized: { isStillAuthorized() && location.isCurrent }
-        )
-        guard isStillAuthorized(), location.isCurrent,
-              !owner.agentModeViewModel.isAwaitingWorkspaceAdoption else { return .failure(.changed) }
-        guard ready else { return .failure(.unreadable) }
-        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-            sessionID: target, expectedWorkspaceID: location.workspace.id
-        ), writer.session === owner.agentModeViewModel.sessions[location.tab.id],
-        (try? writer.admitCommand().get()) != nil else { return .failure(.changed) }
-        if preparedOversightWindows[target] != nil, preparedOversightRunObservations[target] == nil,
-           let candidate = owner.agentModeViewModel.agentSessionLinkCandidates(isWindowClosing: false, includeLocation: false).first(where: { $0.sessionID == target })
-        {
-            preparedOversightRunObservations[target] = owner.agentModeViewModel.agentSessionLinkInstallObservation(for: candidate) { [weak self] in
+        let domain = AppDomainRuntimeComposition.shared.runtime
+        do {
+            let lookup = try await AppSavedAgentSessionExecution.resolve(target, domain: domain, workspaceID: workspaceID, isStillAuthorized: authorized)
+            guard allowsParent(lookup.target.entry.parentSessionID) else { return .failure(.missing) }
+            if let originalColdWriter {
+                let loaded = try await AppSavedAgentSessionExecution.hydrateOriginal(originalColdWriter, lookup: lookup, isStillAuthorized: authorized)
+                guard authorized(), loaded.writer.isCurrent else { return .failure(.changed) }
+                if let interrupted = AgentSavedSessionTargetLoader.interruptedFailure(for: loaded.writer.session) {
+                    return .failure(interrupted)
+                }
+                guard (try? loaded.writer.admitCommand().get()) != nil else { return .failure(.changed) }
+                notifyAgentSessionLinkTopologyChanged()
+                return .success(loaded.writer)
+            }
+            #if DEBUG
+                let rootProbeCheckpoint = test_savedHostRootProbeCheckpoint
+                let environment = providerEnvironment ?? test_savedHostProviderEnvironments[target]
+            #else
+                let rootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint? = nil
+                let environment = providerEnvironment
+            #endif
+            let result = try await AppSavedAgentSessionExecution.compose(
+                target: lookup.target, catalog: lookup.catalog, domain: domain,
+                installRoute: { host in
+                    try await host.registerHostCatalog(service: environment?.mcpTransport ?? AppGlobalMCPServiceComposition.transport)
+                }, providerEnvironment: environment, rootProbeCheckpoint: rootProbeCheckpoint, isStillAuthorized: authorized
+            )
+            let writer = result.writer
+            if result.source == .savedPayload, let runtime = writer.scope.linkExecution,
+               let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: writer.session.tabID),
+               let candidate = runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: false)
+            {
+                preparedOversightRunObservations[target] = agentSessionLinkInstallObservation(for: candidate) { [weak self] in
+                    self?.schedulePreparedOversightCleanup()
+                }
+                notifyAgentSessionLinkTopologyChanged()
+                schedulePreparedOversightCleanup()
+            }
+            guard authorized(), (try? writer.admitCommand().get()) != nil else { return .failure(.changed) }
+            return .success(writer)
+        } catch let failure as SavedOversightPreparationFailure {
+            return .failure(failure)
+        } catch let failure as AgentSavedSessionTargetLoader.RuntimeLoadFailure {
+            if case let .lookup(reason) = failure.reason { return .failure(reason) }
+            return .failure(.changed)
+        } catch {
+            return .failure(Task.isCancelled || !authorized() ? .changed : .unreadable)
+        }
+    }
+
+    /// Observe the same saved-host lifetime after a child finishes its configured first write.
+    /// This does not take ownership of presentation or release controls before their own expiry.
+    func retainChildControl(_ command: AgentSessionRuntimeStore.Command, host: AgentSessionRuntimeHost) {
+        let session = command.writer.session
+        let id = command.identity.sessionID
+        guard command.isCurrent, command.writer.scope === host.scope, canonicalRetainedHost(id) === host,
+              let control = session.mcpControlContext, control.sessionID == id,
+              let runtime = host.scope.linkExecution, let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              let candidate = runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: false) else { return }
+        host.retainControlRegistration(control.registration) { [weak self] in
+            self?.schedulePreparedOversightCleanup()
+        }
+        if preparedOversightRunObservations[id] == nil {
+            preparedOversightRunObservations[id] = agentSessionLinkInstallObservation(for: candidate) { [weak self] in
                 self?.schedulePreparedOversightCleanup()
             }
         }
-        return .success(owner)
+        notifyAgentSessionLinkTopologyChanged()
+        schedulePreparedOversightCleanup()
+    }
+
+    private func canonicalRetainedHost(_ sessionID: UUID) -> AgentSessionRuntimeHost? {
+        guard case let .unique(writer) = agentRuntimeStore.resolveWriter(sessionID: sessionID),
+              let host = writer.scope.executableHost, let activation = host.workspaceActivation,
+              activation.retainedCarrierSessionID == sessionID else { return nil }
+        // The creation transaction owns disposal until configured persistence admits a normal
+        // command. An unconnected provisional tab is not an idle retained child.
+        guard activation.savedCarrierSessionID == sessionID || (try? writer.admitCommand().get()) != nil else { return nil }
+        return host
+    }
+
+    func startSavedHostRetirement(
+        _ host: AgentSessionRuntimeHost, sessionID: UUID, destructive: Bool, committedLaneArchive: Bool = false
+    ) -> AgentSessionHostDrainRuntime {
+        if let drain = host.scope.retainedDrain { return drain }
+        let drain = destructive || committedLaneArchive ? host.beginCancellationRetirement() : host.beginRetirement()
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        if !destructive { bridge.noteOversightWindowClosing(windowID: host.routeID) }
+        if let visit = preparedOversightPendingVisits.removeValue(forKey: sessionID), !destructive {
+            queuePreparedRuntimeVisit(sessionID, intent: canonicalDeferredVisitTickets[sessionID], resume: visit)
+        }
+        preparedOversightConsentPairs.removeValue(forKey: sessionID)
+        preparedOversightRunObservations.removeValue(forKey: sessionID)?.invalidate()
+        observeAgentHostDrainRecovery(drain)
+        Task { @MainActor in
+            await bridge.invalidateWindow(host.routeID, reason: .windowClosed)
+            drain.startIfNeeded()
+        }
+        return drain
     }
 
     /// A UI visit may take over an idle saved runtime, but never creates a second writer or
     /// cancels an accepted managed task. Active ownership is the ordinary binding-transition block.
     func releasePreparedOversightOwnerForVisit(sessionID: UUID, preparingReplacement: Bool = false) async -> Bool {
-        if let retiring = retiringPreparedOversightWindows[sessionID] {
-            // An explicit visit may retry a failed final save, but never joins a still-running
-            // drain on the UI path. That visit will be queued and resumed by the drain owner.
-            guard !preparedOversightHandoffs.contains(sessionID), !retiring.isPreparedSessionTeardownInFlight else { return false }
-            let released = await finishRetiringPreparedOversightOwner(sessionID: sessionID, owner: retiring)
-            if released { preparedOversightPendingVisits.removeValue(forKey: sessionID) }
-            return released
+        if let host = canonicalRetainedHost(sessionID) {
+            guard !preparingReplacement, preparedOversightPreparationInFlight[sessionID] == nil,
+                  let session = host.scope.sessions.values.first(where: { $0.activeAgentSessionID == sessionID }),
+                  host.scope.settlement(for: session).canJoinHostDrain else { return false }
+            let drain = startSavedHostRetirement(host, sessionID: sessionID, destructive: false)
+            return await drain.wait(until: .now.advanced(by: .seconds(2))) == .released
         }
-        guard let owner = preparedOversightWindows[sessionID] else {
-            return !AgentSessionRuntimeStore.shared.hasRetiringWriter(sessionID: sessionID)
-        }
-        guard preparedOversightPreparationInFlight[sessionID, default: 0] <= (preparingReplacement ? 1 : 0),
-              owner.agentModeViewModel.preparedOversightSessionsAreIdle,
-              await !(AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)),
-              await !owner.agentModeViewModel.preparedOversightRuntimeIsBusy(),
-              preparedOversightWindows[sessionID] === owner else { return false }
-        beginPreparedOversightPreparation(sessionID)
-        preparedOversightHandoffs.insert(sessionID)
-        defer {
-            endPreparedOversightPreparation(sessionID)
-            preparedOversightHandoffs.remove(sessionID)
-        }
-        guard await owner.agentModeViewModel.settlePreparedOversightHandoff(),
-              await !owner.agentModeViewModel.preparedOversightRuntimeIsBusy(),
-              preparedOversightWindows[sessionID] === owner else { return false }
-        // Withdraw and capture the old exact endpoint before yielding to its final save. This parks
-        // the durable link for re-establishment at the newly visited binding, rather than relinking.
-        movePreparedOwnerToRetirement(sessionID: sessionID, owner: owner)
-        owner.beginClose()
-        guard await owner.tearDownPreparedSessionOwner() else { return false }
-        guard retiringPreparedOversightWindows[sessionID] === owner else { return false }
-        retiringPreparedOversightWindows.removeValue(forKey: sessionID)
-        // This caller owns the visit/replacement. Do not execute another activation recursively.
-        preparedOversightPendingVisits.removeValue(forKey: sessionID)
-        return true
+        return !agentRuntimeStore.hasRetiringWriter(sessionID: sessionID)
     }
 
     /// Event-driven lifetime, not a polling timer or an independent link authority. The bridge's
     /// committed live links retain an owner; a saved intent alone does not keep a revoked run alive.
     func schedulePreparedOversightCleanup() {
-        guard !isTerminating, !preparedOversightWindows.isEmpty || !retiringPreparedOversightWindows.isEmpty else { return }
+        guard !isTerminating,
+              agentRuntimeStore.retainedExecutionHosts.contains(where: { $0.workspaceActivation?.retainedCarrierSessionID != nil })
+              || agentRuntimeStore.retainedDrains.contains(where: { $0.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID != nil })
+        else { return }
         preparedOversightCleanupDirty = true
         guard preparedOversightCleanupTask == nil else { return }
         preparedOversightCleanupTask = Task { @MainActor [weak self] in
@@ -378,12 +380,12 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
                 preparedOversightCleanupDirty = false
                 // A durable tombstone is a new settlement fact, not a storage retry. It can
                 // release an owner whose earlier drain met an in-progress deletion.
-                for (id, owner) in retiringPreparedOversightWindows
-                    where AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id)
-                    && !preparedOversightHandoffs.contains(id)
-                {
+                for drain in agentRuntimeStore.retainedDrains {
+                    guard let id = drain.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID,
+                          AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id) else { continue }
                     preparedOversightPendingVisits.removeValue(forKey: id)
-                    _ = await finishRetiringPreparedOversightOwner(sessionID: id, owner: owner)
+                    canonicalDeferredVisitTickets.removeValue(forKey: id)
+                    drain.settleAfterDurableDeletion(sessionID: id)
                 }
                 let bridge = AgentSessionLinkRuntimeBridge.shared
                 let inventory = await bridge.oversightInventory(includeLocation: false)
@@ -393,161 +395,109 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
                         consent.permits(scopeID: $0, observer: item.observerSessionID, target: item.targetSessionID, at: Date())
                     } ?? true
                 }.flatMap { [$0.observerSessionID, $0.targetSessionID] })
-                for id in Array(preparedOversightWindows.keys) where preparedOversightPreparationInFlight[id] == nil {
-                    guard let owner = preparedOversightWindows[id] else { continue }
-                    let deleted = AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id)
-                        || AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: id)
-                    let pairs = inventory.persisted.filter { $0.targetSessionID == id }
-                    for pair in pairs {
+                for host in agentRuntimeStore.retainedExecutionHosts {
+                    guard let id = host.workspaceActivation?.retainedCarrierSessionID,
+                          preparedOversightPreparationInFlight[id] == nil,
+                          canonicalRetainedHost(id) === host, !host.scope.isRetiring,
+                          let session = host.scope.sessions.values.first(where: { $0.activeAgentSessionID == id }) else { continue }
+                    let pairs = inventory.persisted.filter { $0.targetSessionID == id || $0.observerSessionID == id }
+                    for pair in pairs where pair.targetSessionID == id {
                         preparedOversightConsentPairs[id, default: []].update(with: pair)
                     }
-                    let knownPairs = preparedOversightConsentPairs[id] ?? []
-                    let revoked = !knownPairs.isEmpty && knownPairs.allSatisfy { pair in
+                    let known = preparedOversightConsentPairs[id] ?? []
+                    let revoked = !known.isEmpty && known.allSatisfy { pair in
                         pair.sourceScopeID.map { !consent.permits(scopeID: $0, observer: pair.observerSessionID, target: id, at: Date()) } ?? false
                     }
-                    if deleted || revoked {
-                        if deleted { preparedOversightPendingVisits.removeValue(forKey: id) }
-                        await retirePreparedOversightOwner(sessionID: id, preservingIntent: false)
-                        // The drain owner consumes the latest queued visit after acknowledged
-                        // retirement, including visits arriving while its final save is suspended.
-                        continue
-                    }
-                    // UI placement is not authority. Refresh the witness without replacing the
-                    // running owner, cancelling its provider, or dropping the durable link.
-                    if preparedOversightOwnerLocations[id]?.isCurrent != true,
-                       case let .success(location) = await resolveSavedOversightLocation(id),
-                       preparedOversightOwnerLocations[id]?.agreesOnCarrierAndProvenance(with: location) == true
-                    {
-                        preparedOversightOwnerLocations[id] = location
-                    }
-                    guard owner.agentModeViewModel.preparedOversightSessionsAreIdle,
-                          await !AgentRunSessionStore.hasActiveRegistration(sessionID: id),
-                          await !owner.agentModeViewModel.preparedOversightRuntimeIsBusy(),
-                          preparedOversightWindows[id] === owner else { continue }
-                    if let visit = preparedOversightPendingVisits.removeValue(forKey: id) {
-                        await visit()
-                    } else if !retained.contains(id), pairs.isEmpty {
-                        await retirePreparedOversightOwner(sessionID: id, preservingIntent: true)
+                    let deleted = AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id)
+                    let destructive = deleted || revoked
+                    let visitPending = preparedOversightPendingVisits[id] != nil
+                    let hasControlOwner = host.retainedControlRegistration.map {
+                        $0 == session.mcpControlContext?.registration
+                    } ?? false
+                    let naturallyUnowned = !hasControlOwner && !retained.contains(id) && pairs.isEmpty
+                    if destructive || ((visitPending || naturallyUnowned) && host.scope.settlement(for: session).canJoinHostDrain) {
+                        _ = startSavedHostRetirement(host, sessionID: id, destructive: destructive)
                     }
                 }
             }
         }
     }
 
-    private func movePreparedOwnerToRetirement(sessionID: UUID, owner: WindowState) {
-        precondition(preparedOversightWindows[sessionID] === owner)
-        owner.agentModeViewModel.beginPreparedOversightRetirement()
-        preparedOversightWindows.removeValue(forKey: sessionID)
-        preparedOversightOwnerLocations.removeValue(forKey: sessionID)
-        preparedOversightCarrierSubscriptions.removeValue(forKey: sessionID)
-        preparedOversightConsentPairs.removeValue(forKey: sessionID)
-        preparedOversightRunObservations.removeValue(forKey: sessionID)?.invalidate()
-        retiringPreparedOversightWindows[sessionID] = owner
+    func independentLinkRuntime(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSessionLinkExecutionRuntime? {
+        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint),
+              runtime.scope?.executableHost?.route.identity.kind == .independent else { return nil }
+        return runtime
     }
 
-    private func retirePreparedOversightOwner(sessionID: UUID, preservingIntent: Bool) async {
-        guard let owner = preparedOversightWindows[sessionID] else { return }
-        movePreparedOwnerToRetirement(sessionID: sessionID, owner: owner)
-        owner.beginClose(preservingOversightIntent: preservingIntent)
-        guard await finishRetiringPreparedOversightOwner(sessionID: sessionID, owner: owner) else { return }
-        // Read only after drain: a newer visit may have arrived during invalidation or IO.
-        let visit = preparedOversightPendingVisits.removeValue(forKey: sessionID)
-        let deletion = AgentSessionDeletionRegistry.shared
-        if !isTerminating, !deletion.isPermanentlyDeleted(sessionID: sessionID), !deletion.isDeletionInProgress(sessionID: sessionID) {
-            await visit?()
-        }
-    }
-
-    /// Failed durability retains the old writer and the deferred visit. Only an explicit visit
-    /// (or shutdown) retries; no cleanup loop silently drops the response or spins on storage.
-    private func finishRetiringPreparedOversightOwner(sessionID: UUID, owner: WindowState) async -> Bool {
-        guard retiringPreparedOversightWindows[sessionID] === owner,
-              preparedOversightHandoffs.insert(sessionID).inserted else { return false }
-        defer { preparedOversightHandoffs.remove(sessionID) }
-        // Own the entire drain before the first await, including link invalidation.
-        if !isTerminating {
-            await AgentSessionLinkRuntimeBridge.shared.invalidateWindow(owner.windowID, reason: .windowClosed)
-        }
-        guard await owner.tearDownPreparedSessionOwner() else {
-            let deletion = AgentSessionDeletionRegistry.shared
-            if !deletion.isPermanentlyDeleted(sessionID: sessionID), !deletion.isDeletionInProgress(sessionID: sessionID) {
-                AgentSessionLinkRuntimeBridge.shared.launchCoordinatorReportWarning(
-                    id: "prepared-runtime-unsettled",
-                    message: "A background managed session could not finish saving or draining its owned effects. Retirement was not acknowledged. Its in-memory writer is retained; check storage before relying on restart continuity."
-                )
-            }
-            return false
-        }
-        guard retiringPreparedOversightWindows[sessionID] === owner else { return false }
-        retiringPreparedOversightWindows.removeValue(forKey: sessionID)
-        return true
-    }
-
-    /// Quit joins nonvisual owners under one absolute budget, independent of filesystem/provider
-    /// cooperation. A deadline is reported as unsettled, never as a completed save or teardown.
-    func shutdownPreparedOversightOwners(timeout: TimeInterval = 2) async -> Bool {
-        preparedOversightCleanupTask?.cancel()
-        let owners = Array(preparedOversightWindows.values) + Array(retiringPreparedOversightWindows.values)
-        preparedOversightWindows.removeAll()
-        preparedOversightOwnerLocations.removeAll()
-        preparedOversightCarrierSubscriptions.removeAll()
-        preparedOversightConsentPairs.removeAll()
-        preparedOversightRunObservations.values.forEach { $0.invalidate() }
-        preparedOversightRunObservations.removeAll()
-        preparedOversightPendingVisits.removeAll()
-        preparedOversightUIVisits.removeAll()
-        for owner in owners {
-            owner.beginClose()
-        }
-        guard !owners.isEmpty else { return true }
-        var timer: Task<Void, Never>?
-        let completed = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            let gate = PreparedOversightShutdownGate(continuation)
-            timer = Task { @MainActor in
-                do { try await Task.sleep(for: .seconds(max(0, timeout))) } catch { return }
-                gate.finish(false)
-            }
-            Task { @MainActor in
-                let settled = await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
-                    for owner in owners {
-                        group.addTask { @MainActor in
-                            let saved = await owner.tearDownPreparedSessionOwner()
-                            if saved {
-                                self.retiringPreparedOversightWindows = self.retiringPreparedOversightWindows.filter { $0.value !== owner }
-                            }
-                            return saved
-                        }
-                    }
-                    var saved = true
-                    for await result in group {
-                        saved = saved && result
-                    }
-                    return saved
+    func publishCanonicalOversightMetadata(_ records: [DomainWorkspaceSnapshot]) {
+        guard !records.isEmpty, !isTerminating else { return }
+        let byWorkspace = Dictionary(records.map { ($0.document.workspaceID, $0) }, uniquingKeysWith: { first, _ in first })
+        var renamedEndpoints = Set<DomainAgentSessionLinkEndpointIdentity>()
+        var changedLocationWorkspaces = Set<UUID>()
+        for host in agentRuntimeStore.retainedExecutionHosts {
+            guard let activation = host.workspaceActivation, activation.isCurrent,
+                  let workspaceID = activation.key.owner.workspaceID, let record = byWorkspace[workspaceID],
+                  let runtime = host.scope.linkExecution else { continue }
+            let delta = activation.acceptOversightMetadata(record)
+            for tabID in delta.tabs {
+                if let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: tabID) {
+                    renamedEndpoints.insert(endpoint)
                 }
-                gate.finish(settled)
+            }
+            if delta.locationInputsChanged { changedLocationWorkspaces.insert(workspaceID) }
+        }
+        if !renamedEndpoints.isEmpty {
+            AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged(renamedEndpoints)
+        }
+        for workspaceID in changedLocationWorkspaces {
+            AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: workspaceID)
+        }
+    }
+
+    private func independentLinkCandidate(sessionID: UUID, includeLocation: Bool) -> AgentSessionLinkEndpointCandidate? {
+        guard case let .unique(writer) = agentRuntimeStore.resolveWriter(sessionID: sessionID),
+              let runtime = writer.scope.linkExecution,
+              let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: writer.session.tabID),
+              independentLinkRuntime(for: endpoint) === runtime else { return nil }
+        return runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: includeLocation)
+    }
+
+    private func independentLinkCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate] {
+        agentRuntimeStore.retainedExecutionHosts.flatMap { host -> [AgentSessionLinkEndpointCandidate] in
+            guard host.route.identity.kind == .independent, let runtime = host.scope.linkExecution else { return [] }
+            return host.scope.sessions.values.compactMap { session in
+                guard let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+                      independentLinkRuntime(for: endpoint) === runtime else { return nil }
+                return runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: includeLocation)
             }
         }
-        timer?.cancel()
-        preparedOversightCleanupTask = nil
-        if !completed {
-            AgentSessionLinkRuntimeBridge.shared.launchCoordinatorReportWarning(
-                id: "prepared-runtime-quit-unsettled",
-                message: "Background managed session saving or teardown did not settle within the quit budget. Completion was not acknowledged."
+    }
+
+    /// Lookout gets a value-only read of detached canonical runs (saved-target, child, or
+    /// switched/closed visible-workspace hosts), without promoting them to presenters.
+    func savedHostStatusSamples(excludingPresentedSessionIDs presentedSessionIDs: Set<UUID> = []) -> [AgentSessionStatusCensus.Sample] {
+        independentLinkCandidates(includeLocation: false).compactMap { candidate in
+            guard !presentedSessionIDs.contains(candidate.sessionID),
+                  let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
+                  let command = runtime.admit(candidate),
+                  let host = command.writer.scope.executableHost,
+                  let activation = host.workspaceActivation,
+                  activation.isCurrent,
+                  activation.owns(scope: command.writer.scope, route: host.route),
+                  !command.writer.scope.sessions.values.contains(where: { command.writer.scope.presentation.hasPresenter(for: $0) })
+            else { return nil }
+            let session = command.writer.session
+            var sample = AgentSessionStatusCensus.Sample(
+                candidate: candidate, status: AgentModeViewModel.statusProjection(for: session),
+                outcome: AgentModeViewModel.laneBoard(for: session, blockers: [], subagentCounts: (0, 0)).runOutcome,
+                ownerIdentity: ObjectIdentifier(host), sessionIdentity: ObjectIdentifier(session)
             )
-        }
-        return completed
-    }
-
-    private final class PreparedOversightShutdownGate {
-        private var continuation: CheckedContinuation<Bool, Never>?
-        init(_ continuation: CheckedContinuation<Bool, Never>) {
-            self.continuation = continuation
-        }
-
-        func finish(_ value: Bool) {
-            guard let continuation else { return }
-            self.continuation = nil
-            continuation.resume(returning: value)
+            let workspace = activation.catalogFileLease?.snapshot.document.metadata
+            sample.workspaceName = activation.oversightWorkspaceName ?? workspace?.name
+            sample.workspaceRoots = workspace?.repoPaths ?? []
+            return sample
         }
     }
 
@@ -559,18 +509,23 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             }
         #endif
         guard !isTerminating else { return [] }
-        var candidates: [AgentSessionLinkEndpointCandidate] = []
-        for window in sessionRuntimeWindows where !window.isClosing {
-            guard modelRoutingWindow(withID: window.windowID) === window else { continue }
-            candidates.append(
-                contentsOf: window.agentModeViewModel.agentSessionLinkCandidates(isWindowClosing: false, includeLocation: includeLocation)
-            )
-        }
-        return candidates
+        #if DEBUG
+            var candidates = independentLinkCandidates(includeLocation: includeLocation)
+            for window in allWindows where !window.isClosing {
+                guard modelRoutingWindow(withID: window.windowID) === window else { continue }
+                candidates.append(
+                    contentsOf: window.agentModeViewModel.agentSessionLinkCandidates(isWindowClosing: false, includeLocation: includeLocation)
+                        .filter { !isCanonicalPresentationAlias($0, in: window) }
+                )
+            }
+            return candidates
+        #else
+            return independentLinkCandidates(includeLocation: includeLocation)
+        #endif
     }
 
     func agentSessionLinkPublishCreatorNames(_ names: [UUID: String]) {
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkPublishCreatorNames(names)
         }
     }
@@ -582,11 +537,20 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkCandidate(
         for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate? {
-        guard let window = modelRoutingWindow(withID: endpoint.windowID) else { return nil }
         #if DEBUG
             if AgentSessionLinkCatalogReadProbe.enabled, includeLocation { AgentSessionLinkCatalogReadProbe.record(1) }
         #endif
-        return window.agentModeViewModel.agentSessionLinkCandidate(for: endpoint, includeLocation: includeLocation)
+        if let runtime = independentLinkRuntime(for: endpoint) {
+            return runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: includeLocation)
+        }
+        #if DEBUG
+            guard let window = modelRoutingWindow(withID: endpoint.windowID),
+                  let candidate = window.agentModeViewModel.agentSessionLinkCandidate(for: endpoint, includeLocation: includeLocation),
+                  !isCanonicalPresentationAlias(candidate, in: window) else { return nil }
+            return candidate
+        #else
+            return nil
+        #endif
     }
 
     func agentSessionLinkCandidates(
@@ -600,49 +564,83 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #endif
         var result = Dictionary(uniqueKeysWithValues: sessionIDs.map { ($0, [AgentSessionLinkEndpointCandidate]()) })
         guard !isTerminating else { return result }
-        for window in sessionRuntimeWindows where !window.isClosing {
-            guard modelRoutingWindow(withID: window.windowID) === window else { continue }
-            let local = window.agentModeViewModel.agentSessionLinkCandidates(
-                forSessionIDs: sessionIDs, includeLocation: includeLocation
-            )
-            for sessionID in sessionIDs {
-                result[sessionID, default: []] += local[sessionID] ?? []
+        for sessionID in sessionIDs {
+            if let candidate = independentLinkCandidate(sessionID: sessionID, includeLocation: includeLocation) {
+                result[sessionID, default: []].append(candidate)
             }
         }
+        #if DEBUG
+            for window in allWindows where !window.isClosing {
+                guard modelRoutingWindow(withID: window.windowID) === window else { continue }
+                let local = window.agentModeViewModel.agentSessionLinkCandidates(
+                    forSessionIDs: sessionIDs, includeLocation: includeLocation
+                )
+                for sessionID in sessionIDs {
+                    result[sessionID, default: []] += (local[sessionID] ?? []).filter { !isCanonicalPresentationAlias($0, in: window) }
+                }
+            }
+        #endif
         return result
     }
+
+    #if DEBUG
+        /// A presenter of an independent writer is not another endpoint. Do not deduplicate by
+        /// session UUID: genuinely distinct writer claims must still fail closed as ambiguous.
+        private func isCanonicalPresentationAlias(_ candidate: AgentSessionLinkEndpointCandidate, in window: WindowState) -> Bool {
+            let host = window.agentModeViewModel.runtimeHost
+            guard host.route.identity.kind == .independent,
+                  let session = host.scope.sessions[candidate.tabID],
+                  session.activeAgentSessionID == candidate.sessionID,
+                  session.persistentSessionBindingIdentity?.workspaceID == candidate.workspaceID else { return false }
+            return true
+        }
+    #endif
 
     func agentSessionLinkRunFacts(
         for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus
     ) -> AgentRunQuietFacts? {
-        guard !isTerminating, let window = modelRoutingWindow(withID: candidate.windowID), !window.isClosing else { return nil }
-        return window.agentModeViewModel.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+        if let runtime = independentLinkRuntime(for: candidate.domainEndpoint) {
+            return runtime.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+        }
+        #if DEBUG
+            guard !isTerminating, let window = modelRoutingWindow(withID: candidate.windowID), !window.isClosing else { return nil }
+            return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+        #else
+            return nil
+        #endif
     }
 
     func agentSessionLinkObservationSnapshot(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> DomainAgentSessionObservationSnapshot {
-        guard let window = window(withID: candidate.windowID) else {
-            return DomainAgentSessionObservationSnapshot(
-                sessionID: candidate.sessionID,
-                displayName: candidate.displayName,
-                providerDisplayName: candidate.providerDisplayName,
-                status: .idle,
-                board: DomainAgentSessionLaneBoard(
-                    runOutcome: .none,
-                    failureReason: nil,
-                    sendBlockers: [AgentModeViewModel.SendBlocker.sessionUnavailable.rawValue],
-                    subagentRunning: 0,
-                    subagentFinished: 0
-                ),
-                idleForSend: false,
-                pendingInteractionKind: nil,
-                latestVisibleAssistantPreview: nil,
-                visibleRowCount: 0,
-                lastActivityAt: Date()
-            )
+        if let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
+           let command = runtime.admit(candidate)
+        {
+            return AgentModeViewModel.observationSnapshot(for: command.writer.session, candidate: candidate, subagentCounts: nil)
         }
-        return window.agentModeViewModel.agentSessionLinkObservationSnapshot(for: candidate)
+        #if DEBUG
+            if let window = window(withID: candidate.windowID) {
+                return window.agentModeViewModel.agentSessionLinkObservationSnapshot(for: candidate)
+            }
+        #endif
+        return DomainAgentSessionObservationSnapshot(
+            sessionID: candidate.sessionID,
+            displayName: candidate.displayName,
+            providerDisplayName: candidate.providerDisplayName,
+            status: .idle,
+            board: DomainAgentSessionLaneBoard(
+                runOutcome: .none,
+                failureReason: nil,
+                sendBlockers: [AgentModeViewModel.SendBlocker.sessionUnavailable.rawValue],
+                subagentRunning: 0,
+                subagentFinished: 0
+            ),
+            idleForSend: false,
+            pendingInteractionKind: nil,
+            latestVisibleAssistantPreview: nil,
+            visibleRowCount: 0,
+            lastActivityAt: Date()
+        )
     }
 
     func agentSessionLinkRefreshSubagentCensus(
@@ -670,7 +668,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkForgetDeletedSubagent(_ sessionID: UUID) {
         guard !isTerminating else { return }
         schedulePreparedOversightCleanup()
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkForgetDeletedSubagent(sessionID)
         }
     }
@@ -678,22 +676,51 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkStatusProjection(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkStatusProjection? {
-        guard let window = window(withID: candidate.windowID) else { return nil }
-        return window.agentModeViewModel.agentSessionLinkStatusProjection(for: candidate)
+        if let runtime = independentLinkRuntime(for: candidate.domainEndpoint), let command = runtime.admit(candidate) {
+            return AgentModeViewModel.statusProjection(for: command.writer.session)
+        }
+        #if DEBUG
+            guard let window = window(withID: candidate.windowID) else { return nil }
+            return window.agentModeViewModel.agentSessionLinkStatusProjection(for: candidate)
+        #else
+            return nil
+        #endif
+    }
+
+    func agentSessionLinkStatusWakeLanes(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] {
+        agentSessionLinkCommandRuntime(for: endpoint)?.statusWakeLanes(
+            for: endpoint, queueEpoch: queueEpoch, queueRevision: queueRevision
+        ) ?? [:]
     }
 
     func agentSessionLinkAutoWakeOnUpdatesEnabled(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Bool {
-        guard let window = window(withID: candidate.windowID) else { return false }
-        return window.agentModeViewModel.agentSessionLinkAutoWakeOnUpdatesEnabled(for: candidate)
+        if let runtime = independentLinkRuntime(for: candidate.domainEndpoint), let command = runtime.admit(candidate) {
+            return command.writer.session.oversight.autoWakeOnUpdates
+        }
+        #if DEBUG
+            guard let window = window(withID: candidate.windowID) else { return false }
+            return window.agentModeViewModel.agentSessionLinkAutoWakeOnUpdatesEnabled(for: candidate)
+        #else
+            return false
+        #endif
     }
 
     func agentSessionLinkAutoWakeTargetSessionIDs(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Set<UUID> {
-        guard let window = window(withID: candidate.windowID) else { return [] }
-        return window.agentModeViewModel.agentSessionLinkAutoWakeTargetSessionIDs(for: candidate)
+        if let runtime = independentLinkRuntime(for: candidate.domainEndpoint), let command = runtime.admit(candidate) {
+            return command.writer.session.oversight.autoWakeTargetSessionIDs
+        }
+        #if DEBUG
+            guard let window = window(withID: candidate.windowID) else { return [] }
+            return window.agentModeViewModel.agentSessionLinkAutoWakeTargetSessionIDs(for: candidate)
+        #else
+            return []
+        #endif
     }
 
     @discardableResult
@@ -701,8 +728,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         _ enabled: Bool,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return false }
-        return viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(enabled, for: endpoint)
+        setAgentSessionLinkWakePolicy(.automaticUpdates(enabled), for: endpoint)
     }
 
     @discardableResult
@@ -710,8 +736,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         _ targetSessionIDs: Set<UUID>,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return false }
-        return viewModel.agentSessionLinkSetAutoWakeTargetSessionIDs(targetSessionIDs, for: endpoint)
+        setAgentSessionLinkWakePolicy(.selectedTargets(targetSessionIDs), for: endpoint)
     }
 
     @discardableResult
@@ -720,29 +745,39 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         seconds: Int,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return false }
-        return viewModel.agentSessionLinkSetRoutineWakeInterval(
-            enabled: enabled,
-            seconds: seconds,
-            for: endpoint
-        )
+        setAgentSessionLinkWakePolicy(.routineInterval(enabled: enabled, seconds: seconds), for: endpoint)
     }
 
     @discardableResult
     func agentSessionLinkSetPeriodicIdleWake(
-        enabled: Bool,
-        seconds: Int,
+        _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return false }
-        return viewModel.agentSessionLinkSetPeriodicIdleWake(
-            enabled: enabled,
-            seconds: seconds,
-            for: endpoint
-        )
+        setAgentSessionLinkWakePolicy(.periodicIdle(change), for: endpoint)
     }
 
-    /// Routes one `Wake now` request to the view model that *is* this exact incarnation.
+    private func setAgentSessionLinkWakePolicy(
+        _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        let operation: AgentSessionLinkAutoWakeDiagnostics.WakePolicyOperation = switch change {
+        case .automaticUpdates: .automaticUpdates
+        case .selectedTargets: .selectedTargets
+        case .routineInterval: .routineInterval
+        case .periodicIdle: .periodicIdle
+        }
+        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint, wakePolicyOperation: operation) else { return false }
+        #if DEBUG
+            if runtime.scope?.persistence.composition == nil,
+               let legacyPresenter = agentSessionLinkOwningViewModel(for: endpoint)
+            {
+                _ = legacyPresenter.persistenceRuntime
+            }
+        #endif
+        return runtime.setWakePolicy(change, for: endpoint)
+    }
+
+    /// Routes one `Wake now` request to the executor that owns this exact incarnation.
     ///
     /// Same addressing rule as the policy writes above: a superseded incarnation must not have a turn
     /// reserved on the live one that replaced it.
@@ -750,10 +785,10 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkRequestManualWakeNow(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentMonitorWakeNowOutcome {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else {
+        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint, wakePolicyOperation: .wakeNow) else {
             return .refused(.observerUnavailable)
         }
-        return viewModel.linkExecutionRuntime.agentSessionLinkRequestManualWakeNow(for: endpoint)
+        return runtime.agentSessionLinkRequestManualWakeNow(for: endpoint)
     }
 
     @discardableResult
@@ -761,11 +796,23 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         _ waitingOn: DomainAgentSessionWaitingOn?,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return false }
-        return viewModel.agentSessionLinkSetWaitingOn(waitingOn, for: endpoint)
+        if let runtime = independentLinkRuntime(for: endpoint), let command = runtime.admit(endpoint: endpoint) {
+            let session = command.writer.session
+            if session.oversight.waitingOn != waitingOn {
+                session.oversight.waitingOn = waitingOn
+                session.monitorObservationSignal.send(())
+            }
+            return true
+        }
+        #if DEBUG
+            guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return false }
+            return viewModel.agentSessionLinkSetWaitingOn(waitingOn, for: endpoint)
+        #else
+            return false
+        #endif
     }
 
-    /// Routes one pure Auto-wake snooze read to the view model that *is* this exact incarnation.
+    /// Reads the exact observer's policy, even while its host has no current presenter.
     ///
     /// Addressed exactly like every other endpoint-scoped call here: a session UUID is not an address,
     /// and an in-place rebind keeps that UUID while advancing the binding generations. A retired or
@@ -775,17 +822,17 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         targetSessionID: UUID,
         expectedReference: DomainAgentSessionLinkReference
     ) -> Result<AgentSessionLinkAutoWakeSnoozeProjection?, AgentSessionLinkAutoWakeSnoozeFailure> {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else {
+        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint, wakePolicyOperation: .snoozeRead) else {
             return .failure(.observerUnavailable)
         }
-        return viewModel.linkExecutionRuntime.agentSessionLinkAutoWakeSnoozeProjection(
+        return runtime.agentSessionLinkAutoWakeSnoozeProjection(
             endpoint: endpoint,
             targetSessionID: targetSessionID,
             expectedReference: expectedReference
         )
     }
 
-    /// Routes one Auto-wake snooze mutation to the view model that *is* this exact incarnation.
+    /// Routes one Auto-wake snooze mutation to the executor that owns this exact incarnation.
     ///
     /// The same-session-UUID replacement case is the one this exists to refuse: a stale monitor row or
     /// a late MCP call naming a superseded incarnation must not install or clear policy on the live
@@ -797,10 +844,10 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         command: AgentSessionLinkAutoWakeSnoozeCommand,
         origin: AgentSessionLinkAutoWakeSnoozeOrigin
     ) -> Result<AgentSessionLinkAutoWakeSnoozeMutationOutcome, AgentSessionLinkAutoWakeSnoozeFailure> {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else {
+        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint, wakePolicyOperation: .snoozeMutate) else {
             return .failure(.observerUnavailable)
         }
-        return viewModel.linkExecutionRuntime.agentSessionLinkMutateAutoWakeSnooze(
+        return runtime.agentSessionLinkMutateAutoWakeSnooze(
             endpoint: endpoint,
             targetSessionID: targetSessionID,
             expectedReference: expectedReference,
@@ -813,14 +860,63 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         for candidate: AgentSessionLinkEndpointCandidate,
         onChange: @escaping @MainActor () -> Void
     ) -> AgentSessionLinkObservationToken? {
-        guard let window = window(withID: candidate.windowID), !window.isClosing else { return nil }
-        return window.agentModeViewModel.agentSessionLinkInstallObservation(
-            for: candidate,
-            onChange: onChange
-        )
+        if let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
+           let command = runtime.admit(candidate)
+        {
+            return Self.makeSessionObservationToken(for: command.writer.session, onChange: onChange)
+        }
+        if let window = window(withID: candidate.windowID), !window.isClosing {
+            let vm = window.agentModeViewModel
+            if let endpoint = vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: candidate.tabID),
+               endpoint.sessionID == candidate.sessionID,
+               endpoint.workspaceID == candidate.workspaceID,
+               endpoint.persistentBindingGeneration == candidate.persistentBindingGeneration,
+               endpoint.bindingTransitionGeneration == candidate.bindingTransitionGeneration,
+               independentLinkRuntime(for: endpoint) != nil,
+               let session = vm.sessions[candidate.tabID],
+               session.activeAgentSessionID == candidate.sessionID
+            {
+                return Self.makeSessionObservationToken(for: session, onChange: onChange)
+            }
+            #if DEBUG
+                return vm.agentSessionLinkInstallObservation(
+                    for: candidate,
+                    onChange: onChange
+                )
+            #endif
+        }
+        return nil
     }
 
-    /// Routes an Oversee projection to the one window/tab that *is* this endpoint incarnation.
+    private static func makeSessionObservationToken(
+        for session: AgentTabSession,
+        onChange: @escaping @MainActor () -> Void
+    ) -> AgentSessionLinkObservationToken {
+        let publishers = [
+            session.$runState.map { _ in () }.eraseToAnyPublisher(),
+            session.$items.map { _ in () }.eraseToAnyPublisher(),
+            session.monitorObservationSignal.eraseToAnyPublisher()
+        ] + session.interactionStatePublishers(includeHookGate: false)
+        let cancellable = Publishers.MergeMany(publishers).receive(on: DispatchQueue.main).sink { _ in
+            MainActor.assumeIsolated { onChange() }
+        }
+        return AgentSessionLinkObservationToken { cancellable.cancel() }
+    }
+
+    private func resolvedLinkRuntime(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSessionLinkExecutionRuntime? {
+        if let runtime = independentLinkRuntime(for: endpoint) {
+            return runtime
+        }
+        #if DEBUG
+            return agentSessionLinkOwningViewModel(for: endpoint)?.linkExecutionRuntime
+        #else
+            return nil
+        #endif
+    }
+
+    /// Routes an Oversee projection to the exact host that owns this endpoint incarnation.
     ///
     /// Previously this fanned out to every non-closing window holding a session with the same UUID.
     /// Duplicate live incarnations are explicitly modelled (the resolver refuses them as
@@ -830,8 +926,16 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         _ props: AgentMonitorPillProps,
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return }
-        viewModel.agentSessionLinkPublishProjection(props, to: endpoint)
+        if let runtime = independentLinkRuntime(for: endpoint) {
+            runtime.publishMonitorProjection(props, to: endpoint)
+        } else {
+            #if DEBUG
+                guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return }
+                viewModel.agentSessionLinkPublishProjection(props, to: endpoint)
+            #else
+                return
+            #endif
+        }
         if props.inbound.isEmpty, props.outbound.isEmpty { schedulePreparedOversightCleanup() }
     }
 
@@ -839,17 +943,14 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         _ inventory: AgentSessionLinkPromptInventory,
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return }
-        viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
+        resolvedLinkRuntime(for: endpoint)?.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
     }
 
     func agentSessionLinkPublishRunCatalogProjection(
         _ projection: AgentSessionLinkRunCatalogProjection
     ) {
-        guard let endpoint = projection.routeToken?.observerEndpoint,
-              let viewModel = agentSessionLinkOwningViewModel(for: endpoint)
-        else { return }
-        viewModel.linkExecutionRuntime.agentSessionLinkPublishRunCatalogProjection(projection, to: endpoint)
+        guard let endpoint = projection.routeToken?.observerEndpoint else { return }
+        resolvedLinkRuntime(for: endpoint)?.agentSessionLinkPublishRunCatalogProjection(projection, to: endpoint)
     }
 
     /// Routes one passive status-notice queue to the exact incarnation it was reduced for.
@@ -860,20 +961,17 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return }
-        viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+        resolvedLinkRuntime(for: endpoint)?.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
     }
 
     func agentSessionLinkWillActivate(_ endpoint: DomainAgentSessionLinkEndpointIdentity) async {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return }
-        await viewModel.agentSessionLinkWillActivate(endpoint)
+        await agentSessionLinkCommandRuntime(for: endpoint)?.prepareForLinkActivation(endpoint)
     }
 
     func agentSessionLinkWithholdPromptInventory(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> UInt64? {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return nil }
-        return viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        resolvedLinkRuntime(for: endpoint)?.agentSessionLinkWithholdPromptInventory(for: endpoint)
     }
 
     func agentSessionLinkReleasePromptInventoryHold(
@@ -881,32 +979,33 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
         publishing inventory: AgentSessionLinkPromptInventory?
     ) {
-        guard let viewModel = agentSessionLinkOwningViewModel(for: endpoint) else { return }
-        viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(
+        resolvedLinkRuntime(for: endpoint)?.agentSessionLinkReleasePromptInventoryHold(
             token,
             for: endpoint,
             publishing: inventory
         )
     }
 
-    /// The view model that currently owns this exact endpoint incarnation, or `nil`.
-    private func agentSessionLinkOwningViewModel(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentModeViewModel? {
-        guard !isTerminating,
-              let window = window(withID: endpoint.windowID),
-              !window.isClosing
-        else {
-            return nil
+    #if DEBUG
+        /// Legacy test-only fallback: resolves the presenting view model for a `.legacyWindow` host.
+        private func agentSessionLinkOwningViewModel(
+            for endpoint: DomainAgentSessionLinkEndpointIdentity
+        ) -> AgentModeViewModel? {
+            guard !isTerminating,
+                  let window = window(withID: endpoint.windowID),
+                  !window.isClosing
+            else {
+                return nil
+            }
+            let viewModel = window.agentModeViewModel
+            // Full incarnation match, not `(tabID, sessionID)`: an in-place rebind keeps both while
+            // advancing the binding generations.
+            guard viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint else {
+                return nil
+            }
+            return viewModel
         }
-        let viewModel = window.agentModeViewModel
-        // Full incarnation match, not `(tabID, sessionID)`: an in-place rebind keeps both while
-        // advancing the binding generations.
-        guard viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint else {
-            return nil
-        }
-        return viewModel
-    }
+    #endif
 
     func agentSessionLinkTranscriptPage(
         for candidate: AgentSessionLinkEndpointCandidate,
@@ -916,52 +1015,151 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         maxOutputBytes: Int,
         readerSessionID: UUID?
     ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason> {
-        guard let window = window(withID: candidate.windowID), !window.isClosing else {
-            return .failure(.endpointInvalidated)
+        guard !isTerminating,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                  sessionID: candidate.sessionID, expectedWorkspaceID: candidate.workspaceID
+              ), let runtime = writer.scope.linkExecution
+        else { return .failure(.endpointInvalidated) }
+        let sourceIsAvailable: @MainActor () -> Bool
+        if writer.scope.executableHost?.workspaceActivation?.isCurrent == true {
+            sourceIsAvailable = { [weak self] in self?.isTerminating == false }
+        } else {
+            #if DEBUG
+                guard let window = window(withID: candidate.windowID),
+                      window.agentModeViewModel.linkExecutionRuntime === runtime
+                else { return .failure(.endpointInvalidated) }
+                sourceIsAvailable = { [weak self, weak window] in
+                    guard let self, let window else { return false }
+                    return !isTerminating && !window.isClosing && self.window(withID: candidate.windowID) === window
+                }
+            #else
+                return .failure(.endpointInvalidated)
+            #endif
         }
-        return await window.agentModeViewModel.agentSessionLinkTranscriptPage(
+        return await runtime.agentSessionLinkTranscriptPage(
             for: candidate,
             anchor: anchor,
             direction: direction,
             maxItems: maxItems,
             maxOutputBytes: maxOutputBytes,
-            readerSessionID: readerSessionID
+            readerSessionID: readerSessionID,
+            sourceIsAvailable: sourceIsAvailable
         )
     }
 
     /// Cross-window liveness for one send, answered in a single synchronous MainActor pass.
     ///
-    /// The transaction itself runs on the target's runtime scope, which does not own the
-    /// observer's presentation or the target presentation's teardown flag. Both facts are read here, from the same
-    /// candidate snapshot, so the two fences the transaction crosses compare like with like. Nothing
-    /// here focuses, activates, or switches a window.
+    /// Read both exact endpoint incarnations and the destination's teardown state without leaving
+    /// the actor. The send transaction uses this same check at its admission and dispatch fences.
     func agentSessionLinkSendLiveness(
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkSendLiveness {
         guard !isTerminating else { return .unavailable }
-        // Resolved independently of the candidate sweep: a window with no eligible candidates is not
-        // the same thing as a window that is tearing down.
-        let targetWindow = window(withID: target.windowID)
-        let targetWindowIsClosing = targetWindow.map(\.isClosing) ?? true
-        let live = agentSessionLinkCandidates()
+        #if DEBUG
+            let targetWindow = window(withID: target.windowID)
+            let targetWindowIsClosing = independentLinkRuntime(for: target) == nil && (targetWindow.map(\.isClosing) ?? true)
+        #else
+            let targetWindowIsClosing = independentLinkRuntime(for: target) == nil
+        #endif
         return AgentSessionLinkSendLiveness(
-            observerEndpointIsLive: live.contains { $0.domainEndpoint == observer },
-            targetEndpointIsLive: live.contains { $0.domainEndpoint == target },
+            observerEndpointIsLive: agentSessionLinkCandidate(for: observer, includeLocation: false)?.domainEndpoint == observer,
+            targetEndpointIsLive: agentSessionLinkCandidate(for: target, includeLocation: false)?.domainEndpoint == target,
             targetWindowIsClosing: targetWindowIsClosing
         )
     }
 
-    /// Resolves the command runtime through the process writer authority. The endpoint's route ID
-    /// is an incarnation fence, not a window-selection instruction. Existing liveness probes retain
-    /// presentation-close refusal until the separate presentation-lifetime cutover.
+    /// Commands use the exact process writer and its route, whether or not a window presents it.
     private func agentSessionLinkCommandRuntime(for candidate: AgentSessionLinkEndpointCandidate) -> AgentSessionLinkExecutionRuntime? {
-        guard !isTerminating,
-              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                  sessionID: candidate.sessionID, expectedWorkspaceID: candidate.workspaceID
-              ), let runtime = writer.scope.linkExecution,
-              runtime.admit(candidate) != nil else { return nil }
+        agentSessionLinkCommandRuntime(for: candidate.domainEndpoint)
+    }
+
+    private func agentSessionLinkCommandRuntime(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        wakePolicyOperation: AgentSessionLinkAutoWakeDiagnostics.WakePolicyOperation? = nil
+    ) -> AgentSessionLinkExecutionRuntime? {
+        func logFailure(
+            _ reason: AgentSessionLinkAutoWakeDiagnostics.WakePolicyFailureReason,
+            isIndependentHost: Bool? = nil
+        ) {
+            if let wakePolicyOperation {
+                AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(
+                    operation: wakePolicyOperation,
+                    reason: reason,
+                    isIndependentHost: isIndependentHost
+                )
+            }
+        }
+        guard !isTerminating else {
+            logFailure(.managerTerminating)
+            return nil
+        }
+        let writer: AgentSessionRuntimeStore.Writer
+        switch agentRuntimeStore.resolveWriter(
+            sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
+        ) {
+        case let .unique(resolved):
+            writer = resolved
+        case .unavailable(.absent):
+            logFailure(.writerAbsent)
+            return nil
+        case .unavailable(.unscopedBinding):
+            logFailure(.writerUnscopedBinding)
+            return nil
+        case .unavailable(.bindingTransition):
+            logFailure(.writerBindingTransition)
+            return nil
+        case .conflicting:
+            logFailure(.writerConflicting)
+            return nil
+        }
+        let isIndependentHost = writer.scope.executableHost?.route.identity.kind == .independent
+        guard let runtime = writer.scope.linkExecution else {
+            logFailure(.missingLinkExecution, isIndependentHost: isIndependentHost)
+            return nil
+        }
+        if let host = writer.scope.executableHost, host.route.identity.kind == .independent {
+            guard host.routeID == endpoint.windowID else {
+                logFailure(.independentRouteIDMismatch, isIndependentHost: true)
+                return nil
+            }
+            guard host.workspaceActivation?.isCurrent == true else {
+                logFailure(.independentActivationNotCurrent, isIndependentHost: true)
+                return nil
+            }
+        } else {
+            #if !DEBUG
+                logFailure(.independentActivationNotCurrent, isIndependentHost: false)
+                return nil
+            #endif
+        }
+        guard runtime.admit(endpoint: endpoint) != nil else {
+            let reason: AgentSessionLinkAutoWakeDiagnostics.WakePolicyFailureReason = if runtime.scope == nil {
+                .runtimeScopeMissing
+            } else if writer.session.tabID != endpoint.tabID
+                || runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) != endpoint
+            {
+                .runtimeEndpointMismatch
+            } else if case let .failure(rejection) = writer.admitCommand() {
+                switch rejection {
+                case .staleWriter: .runtimeCommandStaleWriter
+                case .retiring: .runtimeCommandRetiring
+                case .deleted: .runtimeCommandDeleted
+                case .restorationUnavailable: .runtimeCommandRestorationUnavailable
+                }
+            } else {
+                .runtimeEndpointMismatch
+            }
+            logFailure(reason, isIndependentHost: isIndependentHost)
+            return nil
+        }
         return runtime
+    }
+
+    func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for candidate: AgentSessionLinkEndpointCandidate) -> Bool {
+        guard let runtime = agentSessionLinkCommandRuntime(for: candidate),
+              let command = runtime.admit(candidate) else { return false }
+        return runtime.admitsWorkflow(workflow, for: command.writer.session)
     }
 
     func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
@@ -994,13 +1192,43 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #if DEBUG
             if AgentSessionLinkCatalogReadProbe.enabled { AgentSessionLinkCatalogReadProbe.record(2) }
         #endif
-        guard let window = modelRoutingWindow(withID: windowID) else { return .none }
+        let independent = agentRuntimeStore.retainedExecutionHosts.filter { $0.routeID == windowID && $0.route.identity.kind == .independent }
+        if independent.count == 1, let host = independent.first {
+            return host.workspaceActivation?.modelAvailability ?? .none
+        }
+        guard independent.isEmpty, let window = modelRoutingWindow(withID: windowID) else { return .none }
         return window.apiSettingsViewModel.agentAvailability
     }
 
     func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot? {
-        guard !isTerminating, let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
-        return window.agentModeViewModel.agentSessionLinkLocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
+        if let runtime = independentLinkRuntime(for: endpoint) {
+            return runtime.agentSessionLinkLocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
+        }
+        #if DEBUG
+            guard !isTerminating, let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
+            return window.agentModeViewModel.agentSessionLinkLocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
+        #else
+            return nil
+        #endif
+    }
+
+    func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard !isTerminating else { return true }
+        if let runtime = independentLinkRuntime(for: endpoint),
+           runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+           let session = runtime.sessions[endpoint.tabID]
+        {
+            return session.isExcludedFromOverseerMessages
+        }
+        #if DEBUG
+            if let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing,
+               window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+               let session = window.agentModeViewModel.sessions[endpoint.tabID]
+            {
+                return session.isExcludedFromOverseerMessages
+            }
+        #endif
+        return true
     }
 
     func agentSessionLinkModelCandidate(
@@ -1013,26 +1241,66 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return runtime.agentSessionLinkModelCandidate(for: endpoint)
     }
 
+    /// Read-only exact session lookup for catalog advertisement. Covers both independent hosts
+    /// and (in DEBUG fixtures) visible windows; never falls back to discovery.
+    func agentSessionLinkCatalogSession(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentTabSession? {
+        guard !isTerminating else { return nil }
+        if let runtime = independentLinkRuntime(for: endpoint) {
+            return runtime.sessions[endpoint.tabID]
+        }
+        #if DEBUG
+            guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
+            return window.agentModeViewModel.sessions[endpoint.tabID]
+        #else
+            return nil
+        #endif
+    }
+
     func agentSessionLinkBootstrapState(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionOverseerBootstrapState? {
-        guard !isTerminating, let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
-        return window.agentModeViewModel.agentSessionLinkBootstrapState(for: endpoint)
+        guard !isTerminating else { return nil }
+        if let runtime = independentLinkRuntime(for: endpoint) { return runtime.agentSessionLinkBootstrapState(for: endpoint) }
+        #if DEBUG
+            guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
+            return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint)
+        #else
+            return nil
+        #endif
     }
 
     func agentSessionLinkBootstrapRefusal(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionOverseerBootstrapRefusal? {
         guard !isTerminating else { return .terminating }
-        guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return .notLoaded }
-        return window.agentModeViewModel.agentSessionLinkBootstrapRefusal(for: endpoint)
+        if let runtime = independentLinkRuntime(for: endpoint) { return runtime.agentSessionLinkBootstrapRefusal(for: endpoint) }
+        #if DEBUG
+            guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return .notLoaded }
+            return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapRefusal(for: endpoint)
+        #else
+            return .notLoaded
+        #endif
     }
 
     func agentSessionLinkActivateOverseer(
         for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
     ) -> Bool {
-        guard !isTerminating, let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return false }
-        return window.agentModeViewModel.agentSessionLinkActivateOverseer(for: endpoint, expected: expected)
+        guard !isTerminating else { return false }
+        if let runtime = independentLinkRuntime(for: endpoint) {
+            guard runtime.agentSessionLinkActivateOverseer(for: endpoint, expected: expected) else { return false }
+            if let session = runtime.sessions[endpoint.tabID] {
+                runtime.scope?.presentation.oversightBindingChanged(session)
+            }
+            return true
+        }
+        #if DEBUG
+            guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return false }
+            return window.agentModeViewModel.agentSessionLinkActivateOverseer(for: endpoint, expected: expected)
+        #else
+            return false
+        #endif
     }
 
     func agentSessionLinkPerformSetModel(
@@ -1051,8 +1319,8 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         )
     }
 
-    /// Routes one managed steer to the exact owning window, refusing during teardown before any
-    /// target state is touched. Nothing here focuses or activates the window.
+    /// Routes managed steering through the exact session writer. The liveness probe still
+    /// supplies the host's current presentation-close admission policy.
     func agentSessionLinkPerformSteer(
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkSendRequest,
@@ -1060,10 +1328,10 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome {
         guard !isTerminating else { return .blocked(.shuttingDown) }
-        guard let window = window(withID: candidate.windowID), !window.isClosing else {
+        guard let runtime = agentSessionLinkCommandRuntime(for: candidate) else {
             return .blocked(.endpointHost)
         }
-        return await window.agentModeViewModel.agentSessionLinkPerformSteer(
+        return await runtime.agentSessionLinkPerformSteer(
             to: candidate,
             request: request,
             liveness: liveness,
@@ -1094,11 +1362,25 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         )
     }
 
+    private func agentSessionLinkPendingInteractionEndpointIsOpen(
+        _ candidate: AgentSessionLinkEndpointCandidate
+    ) -> Bool {
+        if independentLinkRuntime(for: candidate.domainEndpoint) != nil {
+            return true
+        }
+        #if DEBUG
+            return window(withID: candidate.windowID)?.isClosing == false
+        #else
+            return false
+        #endif
+    }
+
     /// Inspects the canonical writer's interaction runtime without activating presentation.
     func agentSessionLinkPendingInteraction(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkPendingInteractionInspection {
-        guard !isTerminating, window(withID: candidate.windowID)?.isClosing == false,
+        guard !isTerminating,
+              agentSessionLinkPendingInteractionEndpointIsOpen(candidate),
               let runtime = agentSessionLinkCommandRuntime(for: candidate)
         else { return .none }
         return runtime.agentSessionLinkPendingInteraction(for: candidate)
@@ -1110,7 +1392,8 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         request: AgentSessionLinkInteractionResponseRequest,
         authorize: @escaping @MainActor @Sendable () async -> Bool
     ) async -> AgentSessionLinkInteractionResponseOutcome {
-        guard !isTerminating, window(withID: candidate.windowID)?.isClosing == false,
+        guard !isTerminating,
+              agentSessionLinkPendingInteractionEndpointIsOpen(candidate),
               let runtime = agentSessionLinkCommandRuntime(for: candidate)
         else { return .unavailable }
         return await runtime.agentSessionLinkRespondToPendingInteraction(
@@ -1150,21 +1433,30 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkComposeTabDescriptors() -> [AgentSessionLinkComposeTabDescriptor] {
         guard !isTerminating else { return [] }
         var descriptors: [AgentSessionLinkComposeTabDescriptor] = []
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             descriptors.append(contentsOf: window.agentModeViewModel.agentSessionLinkComposeTabDescriptors())
         }
         return descriptors
     }
 
-    /// Current discovery level of every registered, non-closing window.
+    /// Current discovery levels for windows that can contribute bindings.
     ///
     /// An empty result is meaningful: it means no window has described its bindings yet, and the
     /// coordinator must wait rather than conclude a saved session is absent.
     func agentSessionLinkDiscoveryStates() -> [AgentSessionLinkDiscoveryState] {
         guard !isTerminating else { return [] }
-        return allWindows
-            .filter { !$0.isClosing }
-            .map(\.agentModeViewModel.agentSessionLinkDiscoveryState)
+        return allWindows.compactMap { window in
+            guard !window.isClosing else { return nil }
+            let state = window.agentModeViewModel.agentSessionLinkDiscoveryState
+            // A failed assignment can leave a window without an activation to finish discovery.
+            // Keep pending restores and every started epoch in the barrier.
+            if state.epoch.generation == 0, window.workspaceManager.activeWorkspaceID == nil,
+               !window.hasUnfinishedRestoreExecution
+            {
+                return nil
+            }
+            return state
+        }
     }
 
     func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState {
@@ -1176,7 +1468,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     /// background; nothing is selected, focused, or activated.
     func agentSessionLinkRequestRestorationHydration(sessionIDs: Set<UUID>) {
         guard !isTerminating, !sessionIDs.isEmpty else { return }
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkRequestRestorationHydration(sessionIDs: sessionIDs)
         }
     }
@@ -1190,7 +1482,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         _ presentation: AgentSessionOversightPersistencePresentation
     ) {
         guard !isTerminating else { return }
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkApplyPersistencePresentation(presentation)
         }
     }
@@ -1200,7 +1492,6 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     /// Attaches the process-wide bridge to this manager. Idempotent; safe to call on every window
     /// registration.
     func attachAgentSessionLinkBridge() {
-        AgentSessionCarrierResolver.preparedSessionRuntimes = preparedSessionRuntimes
         AgentSessionLinkRuntimeBridge.shared.attach(host: self)
     }
 
@@ -1224,9 +1515,16 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     }
 
     /// Workspace switch on one window. Only links bound to the window's previous workspace are
-    /// revoked; links held by other windows on that workspace survive.
+    /// revoked; links held by other windows on that workspace survive. Non-deletion switches park
+    /// exact saved ownership before revocation so returning to that workspace can restore them.
     func invalidateAgentSessionLinks(forWindowID windowID: Int, leavingWorkspaceID workspaceID: UUID) {
         guard !isTerminating else { return }
+        if !workspaceActivityCoordinator.isDeleting(workspaceID: workspaceID) {
+            AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
+                windowID: windowID,
+                workspaceID: workspaceID
+            )
+        }
         Task { @MainActor in
             await AgentSessionLinkRuntimeBridge.shared.invalidateWorkspace(
                 workspaceID,

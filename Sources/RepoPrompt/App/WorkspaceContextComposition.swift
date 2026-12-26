@@ -45,15 +45,11 @@ extension CodeMapArtifactRuntime {
 }
 
 /// App defaults preserve the existing actors, filesystem hooks, and shared helper identities.
-extension GitService {
-    nonisolated func isGitProcessError(_ error: Error) -> Bool {
-        error is GitService.GitError
-    }
-}
-
 extension WorkspaceFileContextHost {
-    static func app() -> Self {
-        Self(
+    static func app(ignoreRulesManager: IgnoreRulesManager = .shared) -> Self {
+        FileSystemAppIntegration.installHooks()
+        VCSAppIntegration.installHooks()
+        return Self(
             rootReusableSnapshotCoordinator: .shared,
             rootMaterializationHintEvaluator: .shared,
             rootSeedPlanner: .shared,
@@ -65,7 +61,8 @@ extension WorkspaceFileContextHost {
                     respectRepoIgnore: repo,
                     respectCursorignore: cursor,
                     skipSymlinks: symlinks,
-                    enableHierarchicalIgnores: hierarchical
+                    enableHierarchicalIgnores: hierarchical,
+                    ignoreRulesManager: ignoreRulesManager
                 )
             }
         )
@@ -211,6 +208,8 @@ extension WorkspaceFileContextStore {
             codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy = .production,
             nonGitCodeMapsEnabled: Bool = true,
             codeMapsGloballyDisabled: Bool = false,
+            nonGitSettingRevision: UInt64 = 0,
+            codeMapsGlobalSettingRevision: UInt64 = 0,
             codemapRootPausePolicy: WorkspaceCodemapRootPausePolicy = WorkspaceCodemapRootPausePolicy(),
             codemapGraphIndexBuildLaunchPolicyForTesting: CodemapGraphIndexBuildLaunchPolicyForTesting = .enabled,
             selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory = .production,
@@ -244,6 +243,8 @@ extension WorkspaceFileContextStore {
                 codemapGraphIndexBuildRetryPolicy: codemapGraphIndexBuildRetryPolicy,
                 nonGitCodeMapsEnabled: nonGitCodeMapsEnabled,
                 codeMapsGloballyDisabled: codeMapsGloballyDisabled,
+                nonGitSettingRevision: nonGitSettingRevision,
+                codeMapsGlobalSettingRevision: codeMapsGlobalSettingRevision,
                 codemapRootPausePolicy: codemapRootPausePolicy,
                 codemapGraphIndexBuildLaunchPolicyForTesting: codemapGraphIndexBuildLaunchPolicyForTesting,
                 selectionGraphFactory: selectionGraphFactory,
@@ -272,6 +273,8 @@ extension WorkspaceFileContextStore {
             codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy = .production,
             nonGitCodeMapsEnabled: Bool = false,
             codeMapsGloballyDisabled: Bool = false,
+            nonGitSettingRevision: UInt64 = 0,
+            codeMapsGlobalSettingRevision: UInt64 = 0,
             codemapRootPausePolicy: WorkspaceCodemapRootPausePolicy = WorkspaceCodemapRootPausePolicy(),
             selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory = .production,
             selectionGraphQueryBudgetPolicy: WorkspaceCodemapAutomaticSelectionBudgetPolicy = .initial,
@@ -301,6 +304,8 @@ extension WorkspaceFileContextStore {
                 codemapGraphIndexBuildRetryPolicy: codemapGraphIndexBuildRetryPolicy,
                 nonGitCodeMapsEnabled: nonGitCodeMapsEnabled,
                 codeMapsGloballyDisabled: codeMapsGloballyDisabled,
+                nonGitSettingRevision: nonGitSettingRevision,
+                codeMapsGlobalSettingRevision: codeMapsGlobalSettingRevision,
                 codemapRootPausePolicy: codemapRootPausePolicy,
                 selectionGraphFactory: selectionGraphFactory,
                 selectionGraphQueryBudgetPolicy: selectionGraphQueryBudgetPolicy,

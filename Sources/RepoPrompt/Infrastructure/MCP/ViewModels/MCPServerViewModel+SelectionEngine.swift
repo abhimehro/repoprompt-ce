@@ -124,13 +124,13 @@ extension MCPServerViewModel {
         WorkspaceSelectionMutationService(
             store: promptVM.workspaceFileContextStore,
             codemapsGloballyDisabled: codeMapsGloballyDisabledForMCP,
-            codemapsGloballyDisabledMessage: Self.codeMapsGloballyDisabledMCPMessage
+            codemapsGloballyDisabledMessage: MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage
         )
     }
 
     @MainActor
     func buildStoredSelection(
-        from inputs: ManageSelectionInputs,
+        from inputs: MCPSelectionArguments.Inputs,
         mode: String,
         existing: StoredSelection,
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
@@ -142,30 +142,6 @@ extension MCPServerViewModel {
             sliceErrors: inputs.sliceErrors,
             mode: mode,
             existing: existing,
-            rootScope: lookupRootScope
-        )
-        return BuildStoredSelectionResult(
-            selection: result.selection,
-            invalidPaths: result.invalidPaths,
-            codemapUnavailable: result.codemapUnavailable
-        )
-    }
-
-    @MainActor
-    func buildManageSelectionSetSelection(
-        from inputs: ManageSelectionInputs,
-        mode: String,
-        existing: StoredSelection,
-        hasFullFileArtifactInputs: Bool = false,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> BuildStoredSelectionResult {
-        let result = await mcpSelectionMutationService().buildManageSelectionSet(
-            paths: inputs.paths,
-            slices: inputs.sliceInputs.map(\.self),
-            sliceErrors: inputs.sliceErrors,
-            mode: mode,
-            existing: existing,
-            hasFullFileArtifactInputs: hasFullFileArtifactInputs,
             rootScope: lookupRootScope
         )
         return BuildStoredSelectionResult(
@@ -227,11 +203,11 @@ extension MCPServerViewModel {
         let selection: StoredSelection
 
         if mode == "codemap_only", codeMapsGloballyDisabledForMCP {
-            invalidPaths.append(Self.codeMapsGloballyDisabledMCPMessage)
+            invalidPaths.append(MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage)
             selection = StoredSelection()
         } else if mode == "codemap_only" {
             let buildResult = await buildStoredSelection(
-                from: ManageSelectionInputs(
+                from: MCPSelectionArguments.Inputs(
                     paths: paths,
                     sliceInputs: [],
                     sliceErrors: [],
@@ -246,7 +222,7 @@ extension MCPServerViewModel {
             invalidPaths.append(contentsOf: buildResult.codemapUnavailable)
             selection = buildResult.selection
         } else {
-            let inputs = ManageSelectionInputs(
+            let inputs = MCPSelectionArguments.Inputs(
                 paths: paths,
                 sliceInputs: sliceInputs,
                 sliceErrors: [],
@@ -365,78 +341,6 @@ extension MCPServerViewModel {
             resolvedMap: result.resolvedMap,
             mutated: result.mutated,
             codemapUnavailable: result.codemapUnavailable
-        )
-    }
-
-    @MainActor
-    func removeStoredSelectionPaths(
-        existing: StoredSelection,
-        paths: [String],
-        rawPaths: [String],
-        mode: String = "full",
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> (StoredSelection, [String], [String: String], Bool) {
-        let result = await mcpSelectionMutationService().removePaths(
-            existing: existing,
-            paths: paths,
-            rawPaths: rawPaths,
-            mode: mode,
-            rootScope: lookupRootScope
-        )
-        return (result.selection, result.invalidPaths, result.resolvedMap, result.mutated)
-    }
-
-    @MainActor
-    func promoteStoredSelectionPaths(
-        existing: StoredSelection,
-        paths: [String],
-        rawPaths: [String],
-        strict _: Bool,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> (selection: StoredSelection, invalidPaths: [String], mutated: Bool, validCandidateCount: Int) {
-        let result = await mcpSelectionMutationService().promotePaths(
-            existing: existing,
-            paths: paths,
-            rawPaths: rawPaths,
-            rootScope: lookupRootScope
-        )
-        return (
-            result.selection,
-            result.invalidPaths,
-            result.mutated,
-            result.validCandidateCount
-        )
-    }
-
-    /// Result of demoting paths to codemap mode
-    struct DemoteStoredSelectionResult {
-        let selection: StoredSelection
-        let invalidPaths: [String]
-        let codemapUnavailable: [String]
-        let mutated: Bool
-        let validCandidateCount: Int
-    }
-
-    @MainActor
-    func demoteStoredSelectionPaths(
-        existing: StoredSelection,
-        paths: [String],
-        rawPaths: [String],
-        strict _: Bool,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> DemoteStoredSelectionResult {
-        let result = await mcpSelectionMutationService().demotePaths(
-            existing: existing,
-            paths: paths,
-            rawPaths: rawPaths,
-            rootScope: lookupRootScope
-        )
-        return DemoteStoredSelectionResult(
-            selection: result.selection,
-            invalidPaths: result.invalidPaths,
-            codemapUnavailable: result.codemapUnavailable,
-            mutated: result.mutated,
-            validCandidateCount: result.validCandidateCount
         )
     }
 }

@@ -238,6 +238,21 @@ package enum ACPModelParameterSelectionError: LocalizedError, Equatable {
     }
 }
 
+/// A `session/prompt` error after which the provider still holds the session open: the turn failed,
+/// but the next user message can run in the same live session. This never authorizes resending the
+/// failed turn, which may already have run tools.
+package struct ACPSessionPreservingPromptFailure: LocalizedError, Equatable {
+    package let userMessage: String
+
+    package init(userMessage: String) {
+        self.userMessage = userMessage
+    }
+
+    package var errorDescription: String? {
+        userMessage
+    }
+}
+
 /// A provider-owned direct model-selection RPC (e.g. Grok's `session/set_model`).
 /// The controller stays unaware of provider method names and parameter keys.
 package struct ACPDirectModelSelectionRequest {
@@ -253,6 +268,26 @@ package struct ACPDirectModelSelectionRequest {
         self.params = params
         self.expectedConfirmationModelRaw = expectedConfirmationModelRaw
     }
+}
+
+/// The provider's reading of a direct model-selection RPC outcome. Only `.confirmed` may
+/// move local model authority; `.ambiguous` means the server may or may not have applied
+/// the request, so the controller must invalidate current model/effort authority.
+package enum ACPDirectModelSelectionAcknowledgement: Equatable {
+    /// The acknowledgement echoed the requested base model. `effortConfirmed` is true only
+    /// when it also echoed the exact effort wire value the request carried.
+    case confirmed(effortConfirmed: Bool)
+    /// The provider explicitly refused the selection; the session's model is unchanged.
+    case rejected(reason: String)
+    /// Missing, malformed, mixed, or mismatched acknowledgement.
+    case ambiguous(description: String)
+}
+
+/// A provider-verified refusal. Keep it distinct from a generic transport failure
+/// so a diagnostic that quotes the refusal cannot preserve stale model state.
+package struct ACPDirectModelSelectionRejection: Error {
+    package let reason: String
+    package let code: Int
 }
 
 /// A report applies to the advertised base named in the same update. A nil effort means
@@ -294,6 +329,23 @@ package protocol ACPDirectSessionModelProvider: Sendable {
         baseModelRaw: String,
         reasoningEffortRaw: String?
     ) -> ACPDirectModelSelectionRequest
+
+    /// Interprets the success `result` of `request`. Wire shapes are provider-owned and
+    /// change across CLI releases, so the controller never reads them directly.
+    func parseDirectModelSelectionAcknowledgement(
+        _ result: [String: Any],
+        for request: ACPDirectModelSelectionRequest
+    ) -> ACPDirectModelSelectionAcknowledgement
+
+    /// Inspect the original JSON-RPC error before formatting loses the distinction
+    /// between a provider refusal and unrelated diagnostic text.
+    func directModelSelectionRejection(forResponseError error: [String: Any]) -> ACPDirectModelSelectionRejection?
+}
+
+package enum ACPStderrLineDisposition {
+    case transcript
+    case diagnosticsOnly
+    case discard
 }
 
 package protocol ACPAgentProvider: Sendable {
@@ -323,6 +375,12 @@ package protocol ACPAgentProvider: Sendable {
     /// This must be a protocol requirement so calls through an existential reach overrides.
     func recognizesUnmatchedResponseID(_ id: String) -> Bool
 
+    /// Classifies the JSON-RPC error object (`code`, `message`, `data`) of a failed `session/prompt`
+    /// the provider documents as leaving its session usable. `nil` keeps the ordinary failure, which
+    /// retires the session. Keep this synchronous and side-effect-free; it is a protocol requirement
+    /// so calls through an existential reach overrides.
+    func sessionPreservingPromptFailure(forResponseError error: [String: Any]) -> ACPSessionPreservingPromptFailure?
+
     /// Opts a provider into ACP's parameterized model picker capability and classifies
     /// provider-owned select options without changing their exact wire identity.
     var supportsParameterizedModelPicker: Bool { get }
@@ -332,11 +390,18 @@ package protocol ACPAgentProvider: Sendable {
     /// event. Must be declared here (not only in the extension) so the controller's call
     /// through the existential dispatches to provider overrides.
     func shouldEmitStderrLine(_ line: String) -> Bool
+
+    /// Classifies stderr before any user-facing output or diagnostic buffer retains it.
+    func stderrLineDisposition(_ line: String) -> ACPStderrLineDisposition
 }
 
 package extension ACPAgentProvider {
     func recognizesUnmatchedResponseID(_: String) -> Bool {
         false
+    }
+
+    func sessionPreservingPromptFailure(forResponseError _: [String: Any]) -> ACPSessionPreservingPromptFailure? {
+        nil
     }
 
     var supportsParameterizedModelPicker: Bool {
@@ -354,9 +419,12 @@ package extension ACPAgentProvider {
     func cleanupLaunchArtifacts(for _: ACPLaunchConfiguration) async {}
 
     /// Whether a provider's stderr line should be surfaced into the transcript as a system
-    /// event. Default surfaces everything; providers with known-noisy background logging
-    /// can suppress specific patterns (diagnostics still record every line).
+    /// event. Providers can keep noisy background logs in diagnostics only.
     func shouldEmitStderrLine(_: String) -> Bool {
         true
+    }
+
+    func stderrLineDisposition(_ line: String) -> ACPStderrLineDisposition {
+        shouldEmitStderrLine(line) ? .transcript : .diagnosticsOnly
     }
 }

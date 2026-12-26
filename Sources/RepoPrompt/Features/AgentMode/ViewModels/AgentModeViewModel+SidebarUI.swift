@@ -1,4 +1,7 @@
+import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 @MainActor
@@ -159,6 +162,20 @@ extension AgentModeViewModel {
             && !selectionState.showsSelectionPresentation
     }
 
+    /// A context menu can outlive the conversation displayed in its row.
+    @discardableResult
+    func setSidebarSessionColor(
+        _ color: WorkspaceColor?, workspaceID: UUID, tabID: UUID, expectedSessionID: UUID?
+    ) -> Bool {
+        guard canPerformDirectSidebarCommand(workspaceID: workspaceID),
+              let workspaceManager, let promptManager, promptManager.workspaceManager === workspaceManager,
+              let tab = workspaceManager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
+              tab.activeAgentSessionID == nil || tab.activeAgentSessionID == expectedSessionID,
+              boundSessionID(for: tabID) == expectedSessionID
+        else { return false }
+        return promptManager.setComposeTabColor(color, for: tabID)
+    }
+
     func performSidebarBulkAction(
         _ action: AgentSidebarBulkActionKind,
         origin: AgentSidebarBulkActionOrigin,
@@ -204,12 +221,124 @@ extension AgentModeViewModel {
                 }
             #endif
             let report = await AgentSessionDeletionOrigin.currentTaskLocal.withValue(.userUI) {
-                await promptManager.deleteComposeAndStashedTabs(
-                    composeTabIDs: targets.activeDeleteTabIDs,
-                    archivedTargets: targets.archivedDeleteTargets,
-                    isMutationContextCurrent: contextIsCurrent,
-                    onProjectionRemovalCommitted: onProjectionRemovalCommitted
+                var report = PromptViewModel.ComposeTabMutationReport()
+                guard let workspace = workspaceManager?.activeWorkspace else { return report }
+                let foregroundID = promptManager.activeComposeTabID
+                let foregroundIsCurrent: @MainActor () -> Bool = {
+                    contextIsCurrent() && promptManager.activeComposeTabID == foregroundID
+                }
+                func rejectChangedContext() {
+                    guard !report.rejections.contains(where: { $0.reason == .mutationContextChanged && $0.tabID == nil }) else { return }
+                    report.rejections.append(.init(kind: .close, reason: .mutationContextChanged, tabID: nil, message: "The workspace or selection changed before removal."))
+                }
+                var ordinaryIDs = targets.activeDeleteTabIDs
+                var missingSessions: [TabSession] = []
+                var protectedIDs = Set<UUID>()
+                let originalCarriers = Dictionary(
+                    workspace.composeTabs.filter { targets.activeDeleteTabIDs.contains($0.id) }.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
                 )
+                // Classify first so an active ghost never selects another admitted deletion target.
+                for tabID in targets.activeDeleteTabIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+                    guard foregroundIsCurrent() else {
+                        rejectChangedContext()
+                        return report
+                    }
+                    guard let carrier = originalCarriers[tabID], let sessionID = carrier.activeAgentSessionID else { continue }
+                    let admission = await prepareSidebarDeleteSession(tabID: tabID, sessionID: sessionID, workspace: workspace)
+                    guard foregroundIsCurrent() else {
+                        rejectChangedContext()
+                        return report
+                    }
+                    switch admission {
+                    case .ordinary:
+                        break
+                    case let .missing(session):
+                        ordinaryIDs.remove(tabID)
+                        protectedIDs.insert(tabID)
+                        missingSessions.append(session)
+                    case let .refused(message):
+                        ordinaryIDs.remove(tabID)
+                        protectedIDs.insert(tabID)
+                        report.rejections.append(.init(kind: .close, reason: .requiredSessionPreflight, tabID: tabID, message: message))
+                    }
+                }
+
+                // One read-only Chat catalog proof per batch, refreshed only if storage changes.
+                var chatProof: ChatDataService.SavedChatAbsenceProof?
+                var attemptedChatScan = false
+                @MainActor
+                func removeMissing(_ session: TabSession) async {
+                    let tabID = session.tabID
+                    guard foregroundIsCurrent() else {
+                        rejectChangedContext()
+                        return
+                    }
+                    guard let target = captureUnavailableTabRemoval(for: session),
+                          target.carrier.activeAgentSessionID == originalCarriers[tabID]?.activeAgentSessionID
+                    else {
+                        report.rejections.append(.init(kind: .close, reason: .requiredSessionPreflight, tabID: tabID, message: "The tab changed or has work that would be lost. Review it before removing it."))
+                        return
+                    }
+                    if !attemptedChatScan || chatProof.map({ !ChatDataService.isSavedChatAbsenceProofCurrent($0, workspace: workspace) }) == true {
+                        attemptedChatScan = true
+                        chatProof = await ChatDataService.savedChatAbsenceProof(workspace: workspace)
+                    }
+                    guard foregroundIsCurrent() else {
+                        rejectChangedContext()
+                        return
+                    }
+                    guard let chatProof else {
+                        report.rejections.append(.init(kind: .close, reason: .requiredSessionPreflight, tabID: tabID, message: "The tab changed or has work that would be lost. Review it before removing it."))
+                        return
+                    }
+                    let outcome = await removeUnavailableTab(target, savedChatProof: chatProof, isMutationContextCurrent: foregroundIsCurrent, onProjectionRemovalCommitted: onProjectionRemovalCommitted)
+                    switch outcome {
+                    case .refused:
+                        if !foregroundIsCurrent() {
+                            rejectChangedContext()
+                        } else {
+                            report.rejections.append(.init(kind: .close, reason: .requiredSessionPreflight, tabID: tabID, message: "The tab changed or has work that would be lost. Review it before removing it."))
+                        }
+                    case .removed:
+                        protectedIDs.remove(tabID)
+                        report.removedComposeTabIDs.insert(tabID)
+                    case .workspaceSaveUnconfirmed:
+                        report.removedComposeTabIDs.insert(tabID)
+                        report.cleanupIssues.append(.init(tabID: tabID, reason: .close, message: "Workspace persistence could not be confirmed."))
+                    }
+                }
+                for session in missingSessions where session.tabID != foregroundID {
+                    guard foregroundIsCurrent() else {
+                        rejectChangedContext()
+                        return report
+                    }
+                    await removeMissing(session)
+                }
+                guard foregroundIsCurrent() else {
+                    rejectChangedContext()
+                    return report
+                }
+                if !ordinaryIDs.isEmpty || !targets.archivedDeleteTargets.isEmpty {
+                    let ordinaryTargets = ordinaryIDs
+                    await report.merge(promptManager.deleteComposeAndStashedTabs(
+                        composeTabIDs: ordinaryTargets,
+                        archivedTargets: targets.archivedDeleteTargets,
+                        protectedComposeTabIDs: protectedIDs,
+                        isMutationContextCurrent: {
+                            contextIsCurrent() && ordinaryTargets.allSatisfy { tabID in
+                                guard let current = self.workspaceManager?.composeTab(with: tabID) else { return true }
+                                guard let original = originalCarriers[tabID] else { return false }
+                                return current.activeAgentSessionID == original.activeAgentSessionID
+                            }
+                        },
+                        onProjectionRemovalCommitted: onProjectionRemovalCommitted
+                    ))
+                }
+                if let foregroundGhost = missingSessions.first(where: { $0.tabID == foregroundID }) {
+                    await removeMissing(foregroundGhost)
+                }
+                return report
             }
             notice = sidebarBulkActionNotice(for: report, action: action, origin: origin)
         // Pin/unpin/stash share one mutation path with `session_admin` (design §3.4); delete stays
@@ -513,6 +642,7 @@ extension AgentModeViewModel {
             pinnedOrder: tab.pinnedOrder,
             sidebarGroup: tab.sidebarGroup,
             sidebarGroupOrder: tab.sidebarGroupOrder,
+            color: tab.color,
             lastModified: tab.lastModified
         )
     }
@@ -551,7 +681,8 @@ extension AgentModeViewModel {
                     worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
                     worktreeMergeAttention: AgentWorktreeMergeBlockerSelector.sidebarAttention(
                         in: session.worktreeMergeOperations
-                    )
+                    ),
+                    isUnsentForegroundDraft: session.localConversationOrigin == .foregroundDraft
                 )
             }
         return AgentSessionSidebarContentFingerprint(
@@ -697,6 +828,10 @@ extension AgentModeViewModel {
                     categories.insert("tabMetadata.sidebarGroup")
                     changed = true
                 }
+                if previousTab.color != currentTab.color {
+                    categories.insert("tabMetadata.color")
+                    changed = true
+                }
                 if previousTab.lastModified != currentTab.lastModified {
                     categories.insert("tabMetadata.lastModified")
                     changes.changedLastModifiedCount += 1
@@ -723,6 +858,10 @@ extension AgentModeViewModel {
                 }
                 var changed = false
                 if previousSession.activeAgentSessionID != currentSession.activeAgentSessionID { categories.insert("session.activeAgentSessionID")
+                    changed = true
+                }
+                if previousSession.isUnsentForegroundDraft != currentSession.isUnsentForegroundDraft {
+                    categories.insert("session.isUnsentForegroundDraft")
                     changed = true
                 }
                 if previousSession.parentSessionID != currentSession.parentSessionID { categories.insert("session.parentSessionID")

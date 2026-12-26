@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -41,7 +42,12 @@ extension AgentSessionLinkExecutionRuntime {
         let computerUseArmed = session.isCodexComputerUseArmed
         let catalogWindow = providerSwitchCatalogWindow(agent: agent, model: model)
         let historyAllowed = providerSwitchHistoryToolAllowed(session)
-        let instructions = providerSwitchInstructionStrings(session, includeSupplement: !inputAlreadyIncludesSupplement)
+        let requiredMessageOccurrence = requiredOverseerMessageOccurrence(for: session, autoWakeID: autoWakeID)
+        let instructions = providerSwitchInstructionStrings(
+            session,
+            includeSupplement: !inputAlreadyIncludesSupplement,
+            requiredOverseerMessageOccurrence: requiredMessageOccurrence
+        )
         let composerAttemptID = session.activeComposerSubmitAttempt?.id
         let stopFence = AgentRunStartStopFence(session: session)
         var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
@@ -91,7 +97,11 @@ extension AgentSessionLinkExecutionRuntime {
         else { return .failure(.providerHandoverNeedsReview) }
         guard providerSwitchCatalogWindow(agent: agent, model: model) == catalogWindow,
               providerSwitchHistoryToolAllowed(session) == historyAllowed,
-              providerSwitchInstructionStrings(session, includeSupplement: !inputAlreadyIncludesSupplement) == instructions
+              providerSwitchInstructionStrings(
+                  session,
+                  includeSupplement: !inputAlreadyIncludesSupplement,
+                  requiredOverseerMessageOccurrence: requiredMessageOccurrence
+              ) == instructions
         else { return .failure(.providerHandoverNeedsReview) }
         guard let payload = handoff.payload, !payload.isEmpty else { return .failure(.providerHandoverNeedsReview) }
         let bytes = payload.utf8.count
@@ -102,12 +112,27 @@ extension AgentSessionLinkExecutionRuntime {
         var budgetInstructions = instructions
         if let supplementalInput, let current = budgetInstructions.last,
            supplementalInput.utf8.count > current.utf8.count { budgetInstructions[budgetInstructions.count - 1] = supplementalInput }
+        let pendingMessageBytes = pendingOverseerMessageRenderedBytes(
+            for: session,
+            requiredOccurrence: requiredMessageOccurrence
+        )
         let budget = AgentProviderHandover.Budget(
             catalogWindow: catalogWindow,
-            instructions: budgetInstructions, composedInput: "\n\n" + initial, isPreview: false
+            instructions: budgetInstructions, composedInput: "\n\n" + initial, isPreview: false,
+            codexCarrierScalars: agent == .codexExec
+                ? AgentProviderHandover.codexCarrierAllowance(
+                    composedInput: initial,
+                    parkedNote: session.selfCompactState.parkedNote?.frame,
+                    pendingOverseerMessageScalars: pendingMessageBytes
+                ) : nil,
+            antigravityCarrierBytes: agent == .antigravity
+                ? AgentProviderHandover.antigravityCarrierAllowance(
+                    composedInput: initial,
+                    instructions: budgetInstructions,
+                    pendingOverseerMessageBytes: pendingMessageBytes
+                ) : nil
         )
-        guard descriptor.mode != "summary" || bytes <= AgentProviderHandover.maximumSummaryBytes,
-              AgentProviderHandover.estimate(payload) <= budget.remainingCarrierTokens
+        guard let mode = AgentProviderHandover.Mode(rawValue: descriptor.mode), budget.fits(payload: payload, mode: mode)
         else { return .failure(.providerHandoverDoesNotFit) }
         return .success(ProviderSwitchSendPreparation(
             command: command, binding: binding, handoff: handoff, agent: agent, model: model, rawInput: input,
@@ -115,7 +140,8 @@ extension AgentSessionLinkExecutionRuntime {
             inputAlreadyIncludesSupplement: inputAlreadyIncludesSupplement,
             historyToolAllowed: historyAllowed, computerUseArmed: computerUseArmed,
             catalogWindow: catalogWindow, composerAttemptID: composerAttemptID, autoWakeID: autoWakeID, stopFence: stopFence,
-            taggedFileFailures: taggedFileFailures, inputSources: inputSources
+            taggedFileFailures: taggedFileFailures, inputSources: inputSources,
+            pendingOverseerMessageBytes: pendingMessageBytes
         ))
     }
 
@@ -127,7 +153,13 @@ extension AgentSessionLinkExecutionRuntime {
         return AgentModel.resolvedModel(forRaw: model, agentKind: agent)?.contextWindowTokens
     }
 
-    func providerSwitchInstructionStrings(_ session: TabSession, includeSupplement: Bool = true, destination: AgentProviderKind? = nil, includeOwedContent: Bool = true) -> [String] {
+    func providerSwitchInstructionStrings(
+        _ session: TabSession,
+        includeSupplement: Bool = true,
+        destination: AgentProviderKind? = nil,
+        includeOwedContent: Bool = true,
+        requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
+    ) -> [String] {
         let agent = destination ?? session.selectedAgent
         let prompt = SystemPromptService.agentModePrompt(
             agentKind: agent, taskLabelKind: session.mcpControlContext?.taskLabelKind,
@@ -139,10 +171,32 @@ extension AgentSessionLinkExecutionRuntime {
         if includeOwedContent, let note = session.selfCompactState.parkedNote { strings.append(note.frame) }
         var supplement = ""
         if includeSupplement, let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsSupplement {
+            let offeredPassive: AgentSessionLinkPassiveStatusNotices.Snapshot? = if includeOwedContent, let passive = context.passiveNotices {
+                session.isExcludedFromOverseerMessages
+                    ? AgentSessionLinkPassiveStatusNotices.Snapshot(
+                        observerEndpoint: passive.observerEndpoint,
+                        queueEpoch: passive.queueEpoch,
+                        queueRevision: passive.queueRevision,
+                        linkSetRevision: passive.linkSetRevision,
+                        isEnabled: passive.isEnabled,
+                        isDeliverable: passive.isDeliverable,
+                        entries: passive.entries,
+                        attentionRequests: passive.attentionRequests,
+                        overseerMessages: [],
+                        unacknowledgedOverflowCount: passive.unacknowledgedOverflowCount,
+                        overflowProduced: passive.overflowProduced,
+                        autoWakeLanes: passive.autoWakeLanes
+                    )
+                    : passive
+            } else {
+                nil
+            }
             let baseline = AgentSessionLinkPrompts.rendered(.init(
                 membershipKind: context.inventory.isEmpty ? nil : .inventory,
-                inventory: context.inventory, passiveNotices: includeOwedContent ? context.passiveNotices : nil,
-                toolReference: context.epoch.toolReference
+                inventory: context.inventory,
+                passiveNotices: offeredPassive,
+                toolReference: context.epoch.toolReference,
+                requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence
             ))
             supplement = includeOwedContent ? (AgentSessionLinkRuntimeBridge.shared.localInputDecoration(
                 observer: context.epoch.endpoint, inventory: context.inventory, baseline: baseline
@@ -165,22 +219,42 @@ extension AgentSessionLinkExecutionRuntime {
               let payload = preparation.handoff.payload
         else { return nil }
         let writer = preparation.command.writer
+        let wasDirty = session.isDirty
+        let beforeItemsRevision = session.sourceItemsRevision
         session.pendingHandoff.providerSwitchDelivery = .sending
         session.pendingHandoff.isStagedForSend = true
         session.pendingHandoff.providerSwitchDispatch = preparation.physicalDispatch
         let sending = session.pendingHandoff
         session.isDirty = true
-        var sendingSaverReturned = false
+        let stagedMutationGeneration = session.persistenceMutationGeneration
+        var sendingSavePhase: AgentSessionRequiredSavePhase = .beforeWrite
         let sendingSave = await flushSaveRequired(writer: writer, observingSavePhase: {
-            if case .writeReturned = $0 { sendingSaverReturned = true }
+            sendingSavePhase = $0
         })
         guard case .success = sendingSave else {
-            if sendingSaverReturned, writer.isCurrent, sessions[session.tabID] === session,
+            if writer.isCurrent, sessions[session.tabID] === session,
                session.currentRestorationBindingToken == preparation.binding, session.pendingHandoff == sending
             {
-                // This runtime has not released input to a runner. A known returned write may re-save
-                // ready, but never authorizes dispatch or replay of the accepted input.
-                await providerSwitchRestoreReadyBeforeDispatch(writer: writer, sending: sending)
+                switch sendingSavePhase {
+                case .beforeWrite:
+                    // Storage was never written, so disk still holds `.ready`. Revert only the
+                    // in-memory staging mutation without inventing a fresh disk write.
+                    session.pendingHandoff.providerSwitchDelivery = .ready
+                    session.pendingHandoff.isStagedForSend = false
+                    session.pendingHandoff.providerSwitchDispatch = nil
+                    if !wasDirty,
+                       session.persistenceMutationGeneration == stagedMutationGeneration,
+                       session.sourceItemsRevision == beforeItemsRevision
+                    {
+                        session.isDirty = false
+                    }
+                case .writeReturned, .durablySaved:
+                    // This runtime has not released input to a runner. A known returned write may re-save
+                    // ready, but never authorizes dispatch or replay of the accepted input.
+                    await providerSwitchRestoreReadyBeforeDispatch(writer: writer, sending: sending)
+                case .writeMayHaveCommitted:
+                    break
+                }
             }
             // Unknown writes or loss of writer currency remain inert sending. Equality includes
             // the originating writer incarnation, so this only releases our transient proof.
@@ -211,7 +285,15 @@ extension AgentSessionLinkExecutionRuntime {
               session.isCodexComputerUseArmed == preparation.computerUseArmed,
               providerSwitchCatalogWindow(agent: preparation.agent, model: preparation.model) == preparation.catalogWindow,
               providerSwitchHistoryToolAllowed(session) == preparation.historyToolAllowed,
-              providerSwitchInstructionStrings(session, includeSupplement: !preparation.inputAlreadyIncludesSupplement) == preparation.instructions
+              providerSwitchInstructionStrings(
+                  session,
+                  includeSupplement: !preparation.inputAlreadyIncludesSupplement,
+                  requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
+              ) == preparation.instructions,
+              pendingOverseerMessageRenderedBytes(
+                  for: session,
+                  requiredOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
+              ) == preparation.pendingOverseerMessageBytes
         else {
             // Only this runtime path proves the runner has not been invoked. An unacknowledged ready
             // re-save restores sending; controller-specific failures never enter this path.
@@ -233,7 +315,15 @@ extension AgentSessionLinkExecutionRuntime {
             && providerSwitchHistoryToolAllowed(session) == preparation.historyToolAllowed
             && session.isCodexComputerUseArmed == preparation.computerUseArmed
             && !Self.providerSwitchNeedsReview(session, excluding: preparation.acceptedInputID)
-            && providerSwitchInstructionStrings(session, includeSupplement: !preparation.inputAlreadyIncludesSupplement) == preparation.instructions
+            && providerSwitchInstructionStrings(
+                session,
+                includeSupplement: !preparation.inputAlreadyIncludesSupplement,
+                requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
+            ) == preparation.instructions
+            && pendingOverseerMessageRenderedBytes(
+                for: session,
+                requiredOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
+            ) == preparation.pendingOverseerMessageBytes
     }
 
     private func providerSwitchRestoreReadyBeforeDispatch(
@@ -245,6 +335,56 @@ extension AgentSessionLinkExecutionRuntime {
               let proof = sending.providerSwitchDispatch, proof.binding == session.currentRestorationBindingToken,
               proof.runOwnership == nil, proof.runID == nil, proof.dispatchID == nil,
               !session.runState.isActive, session.activeRunOwnership == nil else { return }
+        await providerSwitchPersistReady(writer: writer, sending: sending)
+    }
+
+    /// Only called with the controller's typed refusal before writing the ACP request.
+    func providerSwitchRecoverUnwrittenDispatch(
+        session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID, inputID: UUID? = nil,
+        restoreComposer: () -> Void = {}
+    ) async {
+        let sending = session.pendingHandoff
+        guard session.selectedAgent == .antigravity,
+              sending.providerSwitchDelivery == .sending,
+              sending.isStagedForSend, let proof = sending.providerSwitchDispatch,
+              let effectiveID = proof.dispatchID,
+              effectiveID == agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID),
+              inputID == nil || proof.acceptedInputID == inputID,
+              proof.binding == session.currentRestorationBindingToken,
+              proof.stopFence.permitsStart(of: session),
+              let ownership = proof.runOwnership, let runID = proof.runID,
+              session.isCurrentRunAttempt(ownership, expectedRunID: runID),
+              let writer = providerSwitchWriter(for: session, proof: proof)
+        else { return }
+        agentSessionLinkMarkAcquiredWakeUnwritten(session: session, effectiveID: effectiveID)
+        // If composer state has changed, its rollback leaves the original row and new draft
+        // alone. The retained input makes the ready carrier stale and requires review.
+        restoreComposer()
+        guard writer.isCurrent, proof.stopFence.permitsStart(of: session), session.pendingHandoff == sending else { return }
+        await providerSwitchPersistReady(writer: writer, sending: sending)
+    }
+
+    func providerSwitchRecoverRejectedCodexStart(
+        session: TabSession, ownership: AgentRunOwnership, inputID: UUID, restoreComposer: () -> Void
+    ) async {
+        let sending = session.pendingHandoff
+        guard session.selectedAgent == .codexExec, sending.providerSwitchDelivery == .sending,
+              sending.isStagedForSend, let proof = sending.providerSwitchDispatch,
+              proof.dispatchID == nil, proof.runID == nil, proof.acceptedInputID == inputID,
+              proof.binding == session.currentRestorationBindingToken, proof.runOwnership == ownership,
+              proof.stopFence.permitsStart(of: session), let runID = session.runID,
+              session.isCurrentRunAttempt(ownership, expectedRunID: runID),
+              let writer = providerSwitchWriter(for: session, proof: proof) else { return }
+        // A newer draft can prevent rollback. The retained input then requires review before retry.
+        let revision = session.pendingHandoffRevision
+        restoreComposer()
+        guard writer.isCurrent, proof.stopFence.permitsStart(of: session),
+              session.isCurrentRunAttempt(ownership, expectedRunID: runID), session.pendingHandoffRevision == revision else { return }
+        await providerSwitchPersistReady(writer: writer, sending: sending)
+    }
+
+    private func providerSwitchPersistReady(writer: AgentSessionRuntimeStore.Writer, sending: PendingHandoffState) async {
+        let session = writer.session
         let binding = session.currentRestorationBindingToken
         session.pendingHandoff.providerSwitchDelivery = .ready
         session.pendingHandoff.isStagedForSend = false
@@ -255,8 +395,14 @@ extension AgentSessionLinkExecutionRuntime {
         let readySave = await flushSaveRequired(writer: writer, observingSavePhase: {
             if case .writeReturned = $0 { readySaverReturned = true }
         })
+        let hasOriginalAttempt = if let proof = sending.providerSwitchDispatch, let ownership = proof.runOwnership, let runID = proof.runID {
+            session.isCurrentRunAttempt(ownership, expectedRunID: runID)
+        } else {
+            false
+        }
+        let isIdle = !session.runState.isActive && session.activeRunOwnership == nil
         if case .failure = readySave, writer.isCurrent,
-           !(readySaverReturned && !session.runState.isActive && session.activeRunOwnership == nil),
+           !(readySaverReturned && (isIdle || hasOriginalAttempt)),
            sessions[session.tabID] === session, session.currentRestorationBindingToken == binding,
            session.pendingHandoff == ready
         {
@@ -286,6 +432,10 @@ extension AgentSessionLinkExecutionRuntime {
         guard session.pendingHandoff.providerSwitchDelivery == .sending,
               session.pendingHandoff.isStagedForSend else { return false }
         let effectiveID = agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID)
+        let requiredMessageOccurrence = requiredOverseerMessageOccurrence(
+            for: session,
+            autoWakeID: effectiveID.autoWakeID
+        )
         guard let staged = session.pendingHandoff.providerSwitchDispatch,
               let writer = providerSwitchWriter(for: session, proof: staged),
               case .success = writer.admitCommand(),
@@ -298,7 +448,13 @@ extension AgentSessionLinkExecutionRuntime {
               staged.admission.catalogWindow == providerSwitchCatalogWindow(agent: session.selectedAgent, model: session.selectedModelRaw),
               staged.admission.computerUseArmed == session.isCodexComputerUseArmed,
               staged.admission.historyToolAllowed == providerSwitchHistoryToolAllowed(session),
-              staged.admission.instructionsDigest == ProviderSwitchAdmissionEvidence.digest(providerSwitchInstructionStrings(session, includeSupplement: !staged.admission.inputAlreadyIncludesSupplement))
+              staged.admission.instructionsDigest == ProviderSwitchAdmissionEvidence.digest(
+                  providerSwitchInstructionStrings(
+                      session,
+                      includeSupplement: !staged.admission.inputAlreadyIncludesSupplement,
+                      requiredOverseerMessageOccurrence: requiredMessageOccurrence
+                  )
+              )
         else { return false }
         if let boundID = staged.dispatchID { return boundID == effectiveID && staged.runID == runID }
         guard staged.runID == nil else { return false }
@@ -325,16 +481,14 @@ extension AgentSessionLinkExecutionRuntime {
               let writer = providerSwitchWriter(for: session, proof: staged) else { return }
         // Physical acceptance acknowledges an already-dispatched effect. Retirement blocks a new
         // dispatch, not this originating acknowledgement or its final durable clear.
-        let sending = session.pendingHandoff
-        let binding = session.currentRestorationBindingToken
         session.pendingHandoff.clearAfterSend()
-        let cleared = session.pendingHandoff
         let model = commands.modelDisplayName(session)
         let text = "Handover sent to \(session.selectedAgent.displayName) / \(model)."
         session.appendItem(.system(text, sequenceIndex: session.nextSequenceIndex, recoveryDiagnostic: .init(
             reason: "providerSwitch", outcome: "sent", text: text
         )))
         session.isDirty = true
+        updateBindingsFromSession(session)
         let effectID = UUID()
         let task = Task { @MainActor [self, session, writer] in
             defer {
@@ -344,21 +498,11 @@ extension AgentSessionLinkExecutionRuntime {
             // Admission and the scheduled write are separate actor turns. Do not let a replaced
             // claim persist this acknowledgement through the successor's tab slot.
             guard writer.isCurrent else { return }
-            // A returned frozen clear must survive later save-token drift. The ordinary fresh-save
-            // owner carries it forward; only an unacknowledged write restores uncertainty.
-            var saverReturned = false
-            let result = await flushSaveRequired(writer: writer, observingSavePhase: {
-                if case .writeReturned = $0 { saverReturned = true }
-            })
-            if case .failure = result, !saverReturned, writer.isCurrent,
-               sessions[session.tabID] === session, session.currentRestorationBindingToken == binding,
-               session.pendingHandoff == cleared
-            {
-                session.pendingHandoff = sending
-                session.pendingHandoff.isStagedForSend = false
-                session.pendingHandoff.providerSwitchDispatch = nil
-                session.isDirty = true
-                scheduleSave(for: session.tabID)
+            // The provider acknowledgement is final. The cleared handover and notice are already
+            // part of this writer's dirty payload. A failed write transfers only persistence to
+            // the existing owner; neither a prewrite rejection nor a possible write licenses replay.
+            if case .failure = await flushSaveRequired(writer: writer), writer.isCurrent, session.isDirty {
+                writer.scope.persistence.scheduleSave(for: session)
             }
         }
         pendingSendEffects[effectID] = PendingSendEffect(sessionIdentity: ObjectIdentifier(session), task: task)
@@ -414,6 +558,8 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(.invalidated(admissionLiveness))
         }
 
+        if !admitsWorkflow(request.workflow, for: session) { return .blocked(.workflowUnavailable) }
+
         // 2. Pure readiness admission.
         if let failure = AgentSessionLinkDeliveryReadiness.failure(
             snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
@@ -434,7 +580,7 @@ extension AgentSessionLinkExecutionRuntime {
         )
         let providerMessage = AgentSessionLinkMessageEnvelope.providerPayload(
             envelope: envelope, workflow: request.workflow,
-            includeBuiltInSessionCleanupGuidance: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
+            housekeeping: (owner.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted).workflowHousekeeping(enabled: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance())
         )
         let computerUseArmedAtAdmission = session.isCodexComputerUseArmed
         let dispatchedMessage = computerUseArmedAtAdmission
@@ -518,8 +664,11 @@ extension AgentSessionLinkExecutionRuntime {
             providerMessage: providerMessage,
             workflow: request.workflow,
             attribution: request.attribution,
+            managedCandidate: candidate,
+            managedLiveness: liveness,
             stopFence: stopFence,
-            providerSwitchPreparation: switchPreparation
+            providerSwitchPreparation: switchPreparation,
+            linkReference: .init(linkID: request.linkID, generation: request.linkGeneration)
         ) {
             let dispatchLiveness = liveness()
             guard self.agentSessionLinkLiveSession(matching: candidate) === liveSession,
@@ -540,6 +689,10 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    func admitsWorkflow(_ workflow: AgentWorkflowDefinition?, for session: TabSession) -> Bool {
+        AgentWorkflowAvailability.current(workflow, routeToolSupport: scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .none, sessionPolicy: session.workflowSessionPolicy) == .available
+    }
+
     func persistAndStartNoncomposerTurn(
         session liveSession: TabSession,
         tabID: UUID,
@@ -549,8 +702,20 @@ extension AgentSessionLinkExecutionRuntime {
         providerMessage: String,
         workflow: AgentWorkflowDefinition?,
         attribution: AgentCrossSessionAttribution?,
+        managedCandidate: AgentSessionLinkEndpointCandidate? = nil,
+        managedLiveness: AgentSessionLinkSendLivenessProbe? = nil,
+        externalInputMetadata: AgentExternalInputMetadata? = nil,
+        delegationDecisionBatch: AgentDelegationDecisionBatch? = nil,
         stopFence: AgentRunStartStopFence,
+        attachments: [AgentFileAttachment] = [],
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
+        linkReference: DomainAgentSessionLinkReference? = nil,
+        directStartOptions: AgentDirectRunStartOptions? = nil,
+        audit: (@MainActor (AgentChatItem) -> AgentAutomationTurnAudit)? = nil,
+        revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
+        prePersistIsCurrent: (@MainActor () -> Bool)? = nil,
+        noteAppended: (@MainActor (UUID) -> Void)? = nil,
+        startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         guard let owner = scope, !owner.hasReleasedWriterClaims, !owner.isRetiring else {
@@ -571,17 +736,37 @@ extension AgentSessionLinkExecutionRuntime {
             let reason = AgentSessionLinkDeliveryReadiness.restorationBlockReason(liveSession.qualifiedRestorationReadiness)
             return .blocked(AgentSessionLinkSendFailure(reason ?? .targetLoading))
         }
+        guard !liveSession.subscriptionAccountBinding.blocksProviderOperations else {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(.targetSubscriptionReadOnly)
+        }
         guard let command = try? owner.admit(session: liveSession, expectedWorkspaceID: workspaceID) else {
             releaseComposerSubmitClaim(claim)
             return .blocked(.endpointSession)
         }
         defer { withExtendedLifetime(command) {} }
         let writer = command.writer
+        // Committed input remains the target's durable row. On a visible canonical host the
+        // link generation owns only its pending provider start and the attempt it actually makes.
+        let managedStart: LinkStartedAttempt?
+        if let linkReference, owner.executableHost?.route.identity.kind == .independent,
+           let activation = owner.executableHost?.workspaceActivation, activation.savedCarrierSessionID == nil
+        {
+            managedStart = LinkStartedAttempt(reference: linkReference, writer: command.identity)
+            liveSession.linkStartedAttempt = managedStart
+        } else {
+            managedStart = nil
+        }
+        defer {
+            if let managedStart, managedStart.ownership == nil, liveSession.linkStartedAttempt === managedStart {
+                liveSession.linkStartedAttempt = nil
+            }
+        }
         var switchPreparation = providerSwitchPreparation
         if liveSession.pendingHandoff.providerSwitchDelivery != nil, switchPreparation == nil {
             let input = liveSession.isCodexComputerUseArmed
                 ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: providerMessage) : providerMessage
-            switch await providerSwitchSendAdmission(session: liveSession, input: input, isCurrent: {
+            switch await providerSwitchSendAdmission(session: liveSession, input: input, attachments: attachments, isCurrent: {
                 stopFence.permitsStart(of: liveSession) && self.composerSubmitClaimIsCurrent(claim) && dispatchIsCurrent()
             }) {
             case let .failure(failure):
@@ -594,25 +779,38 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.providerHandoverNeedsReview)
         }
-        guard command.isCurrent else {
+        guard command.isCurrent, prePersistIsCurrent?() != false else {
             releaseComposerSubmitClaim(claim)
             return .blocked(.endpointPostSession)
         }
+        guard !liveSession.subscriptionAccountBinding.blocksProviderOperations else {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(.targetSubscriptionReadOnly)
+        }
+        guard admitsWorkflow(workflow, for: liveSession) else {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(.workflowUnavailable)
+        }
         liveSession.noteAcceptedTaskInput()
         // 6. Durable acceptance. The bubble keeps raw words; the exact provider payload is metadata.
-        let userItem = AgentChatItem.user(
+        var userItem = AgentChatItem.user(
             displayText,
+            attachments: attachments,
             sequenceIndex: liveSession.nextSequenceIndex,
             // Badges the one-shot workflow the sender attached to *this* message through the row's
             // existing metadata, so the standard pill renders beside the attribution badge with no
             // new UI. It records what this turn ran under; it is not, and never becomes, the
             // target's composer selection.
             workflow: workflow,
-            crossSessionAttribution: attribution
+            crossSessionAttribution: attribution,
+            externalInputMetadata: externalInputMetadata
         )
+        userItem.delegationDecisionBatch = delegationDecisionBatch
         let anchorRollback = owner.turnTiming.recordAgentTurnUserAnchor(for: liveSession, userItem: userItem)
         switchPreparation = switchPreparation?.accepting(userItem.id, session: liveSession)
         liveSession.appendItem(userItem)
+        noteAppended?(userItem.id)
+        if let audit { liveSession.appendAutomationAudit(audit(userItem)) }
         updateBindingsFromSession(liveSession)
         requestUIRefresh(tabID: tabID, urgent: true)
 
@@ -642,10 +840,31 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(.persistenceFailed)
         }
 
+        let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]? = if let managedCandidate, let attribution {
+            [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
+                sourceID: userItem.id,
+                providerText: providerMessage,
+                managed: .init(
+                    sink: AgentSessionLinkManagedSteerSink(),
+                    attributedItemID: userItem.id,
+                    endpoint: managedCandidate.domainEndpoint,
+                    attribution: attribution,
+                    liveness: managedLiveness
+                )
+            )]
+        } else {
+            nil
+        }
+
         return await startPersistedNoncomposerTurn(
             session: liveSession, tabID: tabID, claim: claim, savedItemID: userItem.id,
-            acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence,
-            providerSwitchPreparation: switchPreparation,
+            acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence, workflow: workflow,
+            attachments: attachments, providerSwitchPreparation: switchPreparation,
+            managedStart: managedStart, directStartOptions: directStartOptions,
+            revalidateBeforeDispatch: revalidateBeforeDispatch,
+            externalInputFence: prePersistIsCurrent.map { AgentProviderLaunchInput.DispatchFence($0) },
+            acpInitialProvenance: initialProvenance,
+            startupIsCurrent: startupIsCurrent,
             dispatchIsCurrent: dispatchIsCurrent
         )
     }
@@ -654,7 +873,15 @@ extension AgentSessionLinkExecutionRuntime {
         session liveSession: TabSession, tabID: UUID, claim: AgentComposerSubmitClaim,
         savedItemID: UUID, acceptedAt: Date, providerMessage: String,
         stopFence: AgentRunStartStopFence,
+        workflow: AgentWorkflowDefinition? = nil,
+        attachments: [AgentFileAttachment] = [],
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
+        managedStart: LinkStartedAttempt? = nil,
+        directStartOptions: AgentDirectRunStartOptions? = nil,
+        revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
+        externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
+        acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]? = nil,
+        startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         let persistedOnly = AgentSessionLinkSendDelivery(
@@ -675,26 +902,36 @@ extension AgentSessionLinkExecutionRuntime {
             return .delivered(persistedOnly)
         }
 
+        // A canonical external session start must re-read its originating carrier after the
+        // write, not merely keep its live writer. Refusal here preserves the accepted input.
+        do {
+            try await revalidateBeforeDispatch?()
+            try Task.checkCancellation()
+        } catch {
+            releaseComposerSubmitClaim(claim)
+            return .delivered(persistedOnly)
+        }
+
         // The flush awaited, so every admission fact must be re-proven before a provider is started.
         // A window teardown, an observer rebind/close, an in-place rebind that keeps the same session
         // UUID, a workspace switch, a lost composer claim, or a locally started run during that await
         // would otherwise let a tab-resolved start dispatch this turn against whatever now occupies
         // the tab — possibly a replacement binding the grant never covered.
         //
-        // The probe is deliberately endpoint/window liveness only and never link liveness: manual
-        // revocation is *intended* to lose once the commit fence has been won.
+        // Endpoint liveness and provider-start authority are separate. An explicit revocation
+        // on this canonical host can withdraw a pending start without rolling back the row.
         //
         // Drift retains the durable delivery and withholds only the provider start: the row is
         // already the target's, so rolling it back here would contradict the linearization point and
         // make the same key deliverable twice.
         guard let command = claim.command,
               command.writer.session === liveSession,
-              command.isCurrent,
+              command.isCurrent, admitsWorkflow(workflow, for: liveSession),
               composerSubmitClaimIsCurrent(claim),
               liveSession.permitsBoundOperationAndSave,
               providerSwitchPreparation.map({ providerSwitchPreparationIsCurrent($0, session: liveSession) })
               ?? (liveSession.pendingHandoff.providerSwitchDelivery == nil),
-              dispatchIsCurrent()
+              managedStart?.isRevoked != true, dispatchIsCurrent()
         else {
             releaseComposerSubmitClaim(claim)
             return .delivered(persistedOnly)
@@ -728,13 +965,22 @@ extension AgentSessionLinkExecutionRuntime {
         }
         // The run service's `nil` return is "not a Codex native send", not "started", so the
         // recorder is what distinguishes a Claude/ACP/headless pre-start failure from success.
-        let startRecorder = AgentRunStartOutcomeRecorder()
-        _ = await startAgentRun(
+        let startRecorder = AgentRunStartOutcomeRecorder(
+            allowsStartup: { managedStart?.isRevoked != true && startupIsCurrent() },
+            attemptStarted: { managedStart?.ownership = $0 }
+        )
+        let dispatchObservation = externalInputFence.map { _ in AgentRunDispatchObservation() }
+        startRecorder.dispatchObservation = dispatchObservation
+        var options = directStartOptions ?? AgentDirectRunStartOptions(ignoresPendingHandoff: true)
+        options.stopFence = stopFence
+        if let externalInputFence { options.externalInputFence = externalInputFence }
+        if directStartOptions != nil || !attachments.isEmpty { options.initialUserItemID = savedItemID }
+        startRecorder.acpInitialProvenance = acpInitialProvenance
+        let nativeOutcome = await startAgentRun(
             command: command,
             initialMessage: dispatchedProviderMessage,
-            directStartOptions: AgentDirectRunStartOptions(
-                ignoresPendingHandoff: true, stopFence: stopFence
-            ),
+            attachments: attachments,
+            directStartOptions: options,
             startOutcome: startRecorder,
             providerSwitchPreparation: providerSwitchPreparation
         )
@@ -748,13 +994,54 @@ extension AgentSessionLinkExecutionRuntime {
             scheduleSave(for: tabID)
         }
 
+        if managedStart?.isRevoked == true, managedStart?.ownership == nil { return .delivered(persistedOnly) }
+        let physicalDispatch: AgentRunDispatchObservation.Outcome?
+        if externalInputFence == nil {
+            physicalDispatch = nil
+        } else if let nativeOutcome {
+            switch nativeOutcome {
+            case .sent: physicalDispatch = .dispatched
+            case .queuedFallback: physicalDispatch = .queued
+            case .preDispatchRejected, .failed, .stale, .cancelled:
+                // Native preparation can fail before the physical input seam. Do not report
+                // uncertain acceptance merely because a provider pipeline was entered.
+                dispatchObservation?.finish()
+                physicalDispatch = await dispatchObservation?.outcome() ?? .unconfirmed
+            }
+        } else if startRecorder.outcome.didStart, let dispatchObservation {
+            physicalDispatch = await dispatchObservation.outcome()
+        } else {
+            physicalDispatch = .notAttempted
+        }
         let resultingRunState = sessions[tabID]?.runState ?? liveSession.runState
         return .delivered(AgentSessionLinkSendDelivery(
             targetItemID: savedItemID,
             acceptedAt: acceptedAt,
             deliveryState: startRecorder.outcome.didStart ? .runStarted : .runStartFailed,
-            resultingRunState: resultingRunState.rawValue
+            resultingRunState: resultingRunState.rawValue,
+            physicalDispatch: physicalDispatch
         ))
+    }
+
+    typealias LinkStartedAttempt = AgentSessionLinkStartedAttempt
+
+    /// The authority has already withdrawn this link generation. Cancel only a turn that it
+    /// started, not a local run it observed or steered. The cleanup effect outlives the caller.
+    static func cancelRunStartedByRevokedLink(_ notice: DomainAgentSessionLinkRevocationNotice) {
+        guard notice.reason == .userRequested, let endpoint = notice.targetEndpoint,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID),
+              let executor = writer.scope.linkExecution, executor.routeID == endpoint.windowID,
+              let execution = writer.scope.execution,
+              let receipt = writer.session.linkStartedAttempt, receipt.writer == writer.identity,
+              receipt.reference == .init(linkID: notice.linkID, generation: notice.generation) else { return }
+        let session = writer.session
+        receipt.isRevoked = true
+        session.linkStartedAttempt = nil
+        guard let ownership = receipt.ownership, session.activeRunOwnership == ownership else { return }
+        writer.scope.retainMessageEffect(for: session) {
+            guard writer.ownsPersistentClaim, session.activeRunOwnership == ownership else { return }
+            await execution.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        }
     }
 
     func agentSessionLinkLiveSession(

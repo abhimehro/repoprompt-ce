@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 #if DEBUG
     import Foundation
     import MCP
@@ -25,7 +26,7 @@
             session.selectedModelRaw = defaultModelRaw(for: .codexExec)
             session.selectedReasoningEffortRaw = nil
             session.pendingAskUser = nil
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
             session.pendingPermissionsRequest = nil
             session.pendingMCPElicitationRequest = nil
             session.queuedMCPElicitationRequests.removeAll()
@@ -47,7 +48,7 @@
             session.setItemsSilently([], reason: .stressHarnessReset)
             session.clearDerivedTranscriptCaches()
             session.pendingAskUser = nil
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
             session.pendingPermissionsRequest = nil
             session.pendingMCPElicitationRequest = nil
             session.queuedMCPElicitationRequests.removeAll()
@@ -201,7 +202,7 @@
             session.runState = .completed
             session.runningStatusText = nil
             session.pendingAskUser = nil
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
             session.pendingPermissionsRequest = nil
             session.pendingMCPElicitationRequest = nil
             session.queuedMCPElicitationRequests.removeAll()
@@ -405,6 +406,9 @@
                         agentModel: session.agentModel,
                         agentReasoningEffort: session.agentReasoningEffort,
                         lastRunState: session.lastRunState,
+                        originWorkflowID: session.originWorkflowID,
+                        originWorkflowDisplayName: session.originWorkflowDisplayName,
+                        lastRunStartedAt: session.lastRunStartedAt,
                         providerSessionID: session.providerSessionID,
                         autoEditEnabled: session.autoEditEnabled,
                         providerTokenUsageByTurn: session.providerTokenUsageByTurn,

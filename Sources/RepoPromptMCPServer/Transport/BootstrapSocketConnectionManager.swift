@@ -117,7 +117,7 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         )
     }
 
-    package func start(approvalHandler: @escaping (MCP.Client.Info) async -> Bool) async throws {
+    package func start(approvalHandler: @escaping @Sendable (MCP.Client.Info) async -> Bool) async throws {
         startupFailureTransportSnapshot = nil
 
         // Start close-watch task to clean up when socket closes
@@ -351,6 +351,10 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
 
     package func connectionState() -> ConnectionStateSnapshot {
         state
+    }
+
+    package func hasApprovedInitialization() -> Bool {
+        handshakeComplete && !isClosing && state == .ready
     }
 
     package func isViableForRetention() -> Bool {

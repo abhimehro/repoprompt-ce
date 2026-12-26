@@ -1,15 +1,18 @@
 import Combine
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptWorkspaceCore
 
 /// Library membership is a persisted choice, never inferred from a display name.
 protocol WorkspaceMenuItem {
     var id: UUID { get }
     var name: String { get }
+    var repoPaths: [String] { get }
     var lastUsed: Date { get }
     var isSystemWorkspace: Bool { get }
     var isHiddenInMenus: Bool { get }
     var isTemporaryWorkspace: Bool { get }
+    var consolidatedIntoWorkspaceID: UUID? { get }
 }
 
 extension WorkspaceModel: WorkspaceMenuItem {}
@@ -23,18 +26,23 @@ extension DomainWorkspaceMetadata: WorkspaceMenuItem {
     }
 }
 
+extension DomainWorkspaceCatalogEntry: WorkspaceMenuItem {
+    var workspaceColor: WorkspaceColor? {
+        color.flatMap(WorkspaceColor.init(rawValue:))
+    }
+
+    var isTemporaryWorkspace: Bool {
+        WorkspaceLibraryClassification.isTemporary(isEphemeral: isEphemeral, isSavedWorkspace: isSavedWorkspace, repoPaths: repoPaths)
+    }
+}
+
 enum WorkspaceLibraryClassification {
     static func isTemporary(isEphemeral: Bool, isSavedWorkspace: Bool?, repoPaths: [String]) -> Bool {
-        if isEphemeral { return true }
-        if let isSavedWorkspace { return !isSavedWorkspace }
-        return !repoPaths.isEmpty && repoPaths.allSatisfy { rawPath in
-            let path = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
-            let components = URL(fileURLWithPath: path).pathComponents
-            return path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
-                || path.hasPrefix(FileManager.default.temporaryDirectory.standardizedFileURL.path + "/")
-                || components.contains(".repoprompt-worktrees")
-                || zip(components, components.dropFirst()).contains { $0 == ".codex" && $1 == "worktrees" }
-        }
+        WorkspaceLifecycleKind.classify(
+            isEphemeral: isEphemeral,
+            isSavedWorkspace: isSavedWorkspace,
+            repoPaths: repoPaths
+        ) == .scratch
     }
 }
 
@@ -72,21 +80,31 @@ enum WorkspaceChooserQuery: Equatable {
         rawSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func applying(to presentation: WorkspaceChooserPresentation) -> WorkspaceChooserPresentation {
-        guard case let .ready(catalog, refresh) = presentation else { return presentation }
-        let rows: [WorkspaceModel]
+    func candidates<Item: WorkspaceMenuItem>(in items: [Item]) -> [Item] {
         switch self {
-        case let .compact(maxRecent):
-            rows = Array(WorkspaceMenuPolicy.items(in: catalog.workspaces).prefix(maxRecent))
+        case .compact:
+            return WorkspaceMenuPolicy.items(in: items)
         case let .expanded(collection, _):
             let search = trimmedSearchText
-            rows = WorkspaceMenuPolicy.items(in: catalog.workspaces, query: .init(includeTemporary: true)).filter {
+            return WorkspaceMenuPolicy.items(in: items, query: .init(includeTemporary: true)).filter {
                 $0.isTemporaryWorkspace == (collection == .temporary)
                     && (
                         search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
                             || $0.repoPaths.contains { $0.localizedCaseInsensitiveContains(search) }
                     )
             }
+        }
+    }
+
+    func applying(to presentation: WorkspaceChooserPresentation) -> WorkspaceChooserPresentation {
+        guard case let .ready(catalog, refresh) = presentation else { return presentation }
+        let candidates = candidates(in: catalog.workspaces)
+        var rows = candidates.filter { catalog.openingAvailability(for: $0) == .available }
+        if case let .compact(maxRecent) = self { rows = Array(rows.prefix(maxRecent)) }
+        if rows.isEmpty, refresh == .current,
+           candidates.contains(where: { catalog.openingAvailability(for: $0) == nil })
+        {
+            return .loading
         }
         return .ready(.init(workspaces: rows, source: catalog.source), refresh: refresh)
     }
@@ -219,7 +237,11 @@ private extension WorkspaceChooserPresentation {
               case let .authority(rhsStamp) = rhs.source,
               lhsStamp.isComplete, rhsStamp.isComplete
         else { return false }
-        return lhs.workspaces == rhs.workspaces && lhsStamp != rhsStamp
+        return lhs.workspaces == rhs.workspaces
+            && lhs.openingTargets == rhs.openingTargets
+            && lhs.openingEvidence == rhs.openingEvidence
+            && lhs.unavailableDocuments == rhs.unavailableDocuments
+            && lhsStamp != rhsStamp
     }
 
     func hasEquivalentUI(to other: Self) -> Bool {
@@ -249,6 +271,20 @@ struct WorkspaceChooserCatalog: Equatable {
 
     var workspaces: [WorkspaceModel]
     let source: Source
+
+    var unavailableDocuments: Set<UUID> = []
+    var openingTargets: [UUID: WorkspaceOpeningAvailability.Target] = [:]
+    var openingEvidence: [WorkspaceOpeningAvailability.Target: WorkspaceOpeningAvailability] = [:]
+
+    func openingAvailability(for workspace: WorkspaceModel) -> WorkspaceOpeningAvailability? {
+        if unavailableDocuments.contains(workspace.id) { return .documentUnavailable }
+        guard let target = openingTargets[workspace.id] else { return .available }
+        return openingEvidence[target]
+    }
+
+    var selectableWorkspaces: [WorkspaceModel] {
+        workspaces.filter { openingAvailability(for: $0) == .available }
+    }
 
     /// Applies one admitted local mutation (`old` → `new`) to retained rows: touched IDs update or
     /// leave, locally added IDs join, and untouched rows (even if absent from both) are kept, so a

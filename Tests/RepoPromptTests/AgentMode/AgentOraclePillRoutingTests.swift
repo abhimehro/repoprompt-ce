@@ -3,16 +3,214 @@ import Combine
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
+import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
 
 @MainActor
 final class AgentOraclePillRoutingTests: XCTestCase {
+    func testRenamedWorkspaceRoutesChatAndAttachmentsToRegisteredDocument() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = WorkspaceModel(name: "Renamed", repoPaths: [])
+        let directory = root.appendingPathComponent("Workspace-Original-\(workspace.id)")
+        let document = directory.appendingPathComponent("workspace.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let bytes = try JSONEncoder().encode(workspace)
+        try bytes.write(to: document)
+        let registered = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(documentBytes: bytes, fileURL: document)
+        let chat = ChatSession(workspaceID: workspace.id, composeTabID: UUID(), name: "History", messages: [])
+        let service = ChatDataService(workspaceStorageDirectory: root)
+        let file = try await service.saveChatSession(chat, for: registered)
+        XCTAssertEqual(file.deletingLastPathComponent().deletingLastPathComponent().path, directory.standardizedFileURL.path)
+        let read = try await service.oracleSession(id: chat.id, workspace: registered)
+        XCTAssertEqual(read?.id, chat.id)
+        let retained = try XCTUnwrap(AgentSessionStorageInputs.retainedAttachmentsRoot(workspace: registered, isSuppressed: false))
+        XCTAssertEqual(retained.deletingLastPathComponent().deletingLastPathComponent().path, directory.standardizedFileURL.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("Workspace-Renamed-\(workspace.id)").path))
+        let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: JSONEncoder().encode(registered))
+        XCTAssertNil(decoded.registeredDocumentURL)
+    }
+
+    func testCachedChatURLAndRankedPruneCannotBypassLateSibling() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let document = root.appendingPathComponent("Workspace-Original-\(id)/workspace.json")
+        let workspace = WorkspaceModel(id: id, name: "Renamed", repoPaths: []).registered(at: document)
+        try FileManager.default.createDirectory(at: document.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(workspace).write(to: document)
+        let service = ChatDataService(workspaceStorageDirectory: root)
+        let chat = ChatSession(workspaceID: id, composeTabID: UUID(), name: "History", messages: [])
+        let file = try await service.saveChatSession(chat, for: workspace)
+        let files = try await service.chatSessionFiles(for: workspace)
+        let ranked = try XCTUnwrap(files.first)
+        let original = try Data(contentsOf: file)
+        let sibling = root.appendingPathComponent("Workspace-Renamed-\(id)/Chats/\(file.lastPathComponent)")
+        try FileManager.default.createDirectory(at: sibling.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([2]).write(to: sibling)
+        let location = WorkspaceSessionLocation(workspace, root: root)
+        XCTAssertFalse(ChatDataService.pruneInactiveSingle(at: ranked, id: chat.id, location: location))
+        do {
+            _ = try await service.chatSessionFiles(for: workspace, requiringCompleteHistory: true)
+            XCTFail("A split history must block a bulk clear before group deletion")
+        } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+        do {
+            try await service.deleteChatSessionFile(file, id: chat.id, for: workspace)
+            XCTFail("Cached file bypassed the conflict")
+        } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        try FileManager.default.removeItem(at: sibling)
+        let foreign = root.appendingPathComponent(file.lastPathComponent)
+        try original.write(to: foreign)
+        do {
+            try await service.deleteChatSessionFile(foreign, id: chat.id, for: workspace)
+            XCTFail("A cached path outside this workspace was deleted")
+        } catch WorkspaceSessionLocation.Failure.unavailable {}
+        XCTAssertEqual(try Data(contentsOf: foreign), original)
+        try await service.deleteChatSessionFile(file, id: chat.id, for: workspace)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testForeignChatCannotBeLoadedOverwrittenOrRemovedByCachedFileName() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let document = root.appendingPathComponent("Workspace-Original-\(id)/workspace.json")
+        let workspace = WorkspaceModel(id: id, name: "Renamed", repoPaths: []).registered(at: document)
+        try FileManager.default.createDirectory(at: document.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(workspace).write(to: document)
+        let service = ChatDataService(workspaceStorageDirectory: root)
+        let chat = ChatSession(workspaceID: id, composeTabID: UUID(), name: "History", messages: [])
+        let file = try await service.saveChatSession(chat, for: workspace)
+        for wrongWorkspace in [true, false] {
+            var other = ChatSession(workspaceID: id, composeTabID: chat.composeTabID, name: "Foreign", messages: [])
+            if wrongWorkspace {
+                other = chat
+                other.workspaceID = UUID()
+            }
+            let original = try JSONEncoder().encode(other)
+            try original.write(to: file, options: .atomic)
+            let files = try await service.chatSessionFiles(for: workspace)
+            let batch = try await service.listedChatSessionStubs(from: files, for: workspace, maxConcurrent: 2)
+            XCTAssertTrue(batch.sessions.isEmpty)
+            XCTAssertEqual(batch.failedCount, 1)
+            let listed = try await service.listChatSessions(for: workspace)
+            XCTAssertTrue(listed.isEmpty)
+            let recent = try await service.mostRecentSession(for: workspace)
+            XCTAssertNil(recent)
+            let found = try await service.findSession(for: workspace, id: other.id.uuidString)
+            XCTAssertNil(found)
+            do {
+                _ = try await service.oracleSession(id: chat.id, workspace: workspace)
+                XCTFail("Read accepted a foreign chat")
+            } catch let error as ChatToolError { XCTAssertEqual(error.code, .invalidParams) }
+            do {
+                _ = try await service.saveChatSession(chat, for: workspace)
+                XCTFail("Save overwrote a foreign chat")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            do {
+                _ = try await service.chatSessionFiles(for: workspace, requiringCompleteHistory: true)
+                XCTFail("Bulk clear accepted a foreign chat")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            do {
+                try await service.deleteChatSessionFile(file, id: chat.id, for: workspace)
+                XCTFail("Delete accepted a foreign chat")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            XCTAssertEqual(try Data(contentsOf: file), original)
+        }
+    }
+
+    func testSingleOracleModelNameTracksRequestNotPreviousAnswer() {
+        let previous = AIChatMessage(content: "old", isUser: false, modelName: "Previous")
+        var reply = AIChatMessage(content: "", isUser: false, modelName: "Recorded Model")
+        XCTAssertEqual(AgentOraclePillLogic.singleOracleModelName(messages: [previous, reply], activeQueryID: reply.id, isStreaming: true), "Recorded Model")
+        reply.setIsFinalized(true)
+        XCTAssertEqual(AgentOraclePillLogic.singleOracleModelName(messages: [previous, reply], activeQueryID: nil, isStreaming: false), "Recorded Model")
+        let missing = AIChatMessage(content: "error", isUser: false)
+        XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous, missing], activeQueryID: missing.id, isStreaming: true))
+        XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous, missing], activeQueryID: nil, isStreaming: false))
+        XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous], activeQueryID: UUID(), isStreaming: true))
+        XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous, AIChatMessage(content: "next", isUser: true)], activeQueryID: nil, isStreaming: false))
+    }
+
+    func testSingleOracleModelLabelSurvivesReloadAndSelectionChange() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        var session = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Recorded Oracle", messages: [StoredMessage(isUser: false, rawText: "answer", modelName: "Recorded Model")])
+        session.fileURL = try await fixture.oracleViewModel.chatData.saveChatSession(session, for: fixture.workspace)
+        fixture.oracleViewModel.sessions = [session.listStub()]
+        let loaded = await fixture.oracleViewModel.ensureSessionMessagesLoaded(session.id)
+        XCTAssertTrue(loaded)
+        let pill = AgentOraclePill(oracleViewModel: fixture.oracleViewModel, windowID: -1, currentTabID: fixture.tabID, activeAgentSessionID: nil, activeRunID: nil)
+        XCTAssertEqual(pill.popoverModelName(for: session), "Recorded Model")
+        let previousSelection = fixture.composition.promptManager.preferredModel
+        defer { fixture.composition.promptManager.preferredModel = previousSelection }
+        session.preferredAIModel = "Different Model"
+        fixture.composition.promptManager.preferredModel = "Different Model"
+        XCTAssertEqual(pill.popoverModelName(for: session), "Recorded Model")
+    }
+
+    func testOracleTranscriptPublishesBackgroundChangesOnlyToTheirLane() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        var selected = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Selected", messages: [StoredMessage(isUser: false, rawText: "Retained answer")])
+        var sibling = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Sibling", messages: [StoredMessage(isUser: false, rawText: "Another answer")])
+        selected.fileURL = try await vm.chatData.saveChatSession(selected, for: fixture.workspace)
+        sibling.fileURL = try await vm.chatData.saveChatSession(sibling, for: fixture.workspace)
+        vm.sessions = [selected.listStub(), sibling.listStub()]
+        XCTAssertNotEqual(vm.currentSessionID, selected.id)
+        XCTAssertNotEqual(vm.currentSessionID, sibling.id)
+
+        var selectedPublications = 0
+        var siblingPublications = 0
+        var wholeModelPublications = 0
+        let observers = [
+            vm.transcriptChanges(for: selected.id).sink { _ in selectedPublications += 1 },
+            vm.transcriptChanges(for: sibling.id).sink { _ in siblingPublications += 1 },
+            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+        ]
+        defer { observers.forEach { $0.cancel() } }
+
+        let loadedSelected = await vm.ensureSessionMessagesLoaded(selected.id)
+        XCTAssertTrue(loadedSelected)
+        let retainedAnswer = try XCTUnwrap(vm.messagesSnapshot(for: selected.id).last)
+        XCTAssertTrue(retainedAnswer.isFinalized)
+        XCTAssertEqual(selectedPublications, 1)
+        XCTAssertEqual(siblingPublications, 0)
+        let loadedSibling = await vm.ensureSessionMessagesLoaded(sibling.id)
+        XCTAssertTrue(loadedSibling)
+        let siblingAnswer = try XCTUnwrap(vm.messagesSnapshot(for: sibling.id).last)
+        XCTAssertEqual(selectedPublications, 1)
+        XCTAssertEqual(siblingPublications, 1)
+
+        wholeModelPublications = 0
+        vm.updateMessage(withId: siblingAnswer.id) { $0.updateContent("Sibling delta") }
+        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertEqual(siblingPublications, 2)
+        XCTAssertEqual(selectedPublications, 1)
+        XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.content, "Retained answer")
+
+        vm.updateMessage(withId: retainedAnswer.id) { $0.updateReasoningContent("Selected reasoning delta") }
+        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertEqual(siblingPublications, 2)
+        XCTAssertEqual(selectedPublications, 2)
+        XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.reasoningRevisionCount, 1)
+        XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.reasoningContent, "Selected reasoning delta")
+
+        vm.purgeSessionStorage(selected.id)
+        XCTAssertEqual(selectedPublications, 3)
+        XCTAssertEqual(siblingPublications, 2)
+        XCTAssertTrue(vm.messagesSnapshot(for: selected.id).isEmpty)
+    }
+
     func testExplicitRequestStateRejectsBlankStaleTabAndMismatchedSession() throws {
         let tabID = UUID()
         let otherTabID = UUID()
@@ -575,7 +773,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertFalse(AgentOraclePillLogic.canCopyAll(latestSingle))
         XCTAssertTrue(AgentOraclePillLogic.canCopyAll(latestProjected))
         XCTAssertEqual(
-            (0 ... 4).map(OracleViewModel.oracleLabel(laneIndex:)),
+            (0 ... 4).map(OracleConversationExecution.oracleLabel(laneIndex:)),
             ["Oracle", "Oracle 2", "Oracle 3", "Oracle 4", "Oracle 5"]
         )
     }
@@ -1501,7 +1699,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         }
 
         let restored = try XCTUnwrap(fixture.oracleViewModel.sessions.first)
-        XCTAssertEqual(restored.name, OracleViewModel.oracleProjectionName(base: canonical.group.name, laneIndex: 0))
+        XCTAssertEqual(restored.name, OracleConversationExecution.oracleProjectionName(base: canonical.group.name, laneIndex: 0))
         XCTAssertEqual(ProjectionIdentitySnapshot(restored), beforeIdentity)
     }
 
@@ -1607,7 +1805,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             agentModeRunID: nil
         ))
         XCTAssertEqual(candidate.id, session.id)
-        XCTAssertFalse(OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+        XCTAssertFalse(OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
             session,
             agentModeSessionID: agentSessionID,
             agentModeRunID: nil
@@ -1753,7 +1951,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let descriptor = try OracleGroupDescriptor(size: models.count)
         let memberIDs = models.map { _ in UUID() }
         let members = try models.enumerated().map { index, model in
-            let name = OracleViewModel.oracleProjectionName(base: "Canonical Group", laneIndex: index)
+            let name = OracleConversationExecution.oracleProjectionName(base: "Canonical Group", laneIndex: index)
             return try OracleGroupMember(
                 laneID: OracleLaneID(index: index),
                 memberID: OracleMemberID(rawValue: memberIDs[index]),
@@ -1794,7 +1992,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             oracleLaneIndex: member.laneID.index,
             oracleGroupSize: group.group.size,
             oracleModelRaw: member.model.modelID,
-            name: OracleViewModel.oracleProjectionName(base: group.name, laneIndex: member.laneID.index),
+            name: OracleConversationExecution.oracleProjectionName(base: group.name, laneIndex: member.laneID.index),
             shortID: member.publicChatID
         )
     }
@@ -1810,11 +2008,11 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         }
     }
 
-    private func oracleTabContext(_ fixture: Fixture) -> OracleViewModel.OracleSendTabContext {
-        OracleViewModel.OracleSendTabContext(
+    private func oracleTabContext(_ fixture: Fixture) -> OracleSendTabContext {
+        OracleSendTabContext(
             tabID: fixture.tabID,
             workspaceID: fixture.workspace.id,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            packaging: OracleSendPackagingContext(
                 sourceTabID: fixture.tabID,
                 sourceWorkspaceID: fixture.workspace.id,
                 sourceSelectionRevision: 0,
@@ -1876,8 +2074,9 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
         let composition = WindowStateCompositionFactory.make(
             windowID: Self.allocateFixtureWindowID(),
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
 
@@ -1885,15 +2084,12 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             .appendingPathComponent("AgentOraclePillRoutingTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Pill Test", repoPaths: [], customStoragePath: storageRoot)
         let tabID = UUID()
         let otherTabID = UUID()
-        workspace.customStoragePath = storageRoot
         workspace.composeTabs = [ComposeTabState(id: tabID), ComposeTabState(id: otherTabID)]
         workspace.activeComposeTabID = tabID
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         await composition.oracleViewModel.loadSessionsFromWorkspace()
@@ -1906,6 +2102,259 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             otherTabID: otherTabID,
             storageRoot: storageRoot
         )
+    }
+
+    func testCurrentSessionStreamingDeltasDoNotBroadcastObjectWillChangeToSiblingOracleLanes() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let groupID = UUID()
+        var lane0 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 0,
+            name: "Oracle Lane 0",
+            messages: [StoredMessage(isUser: false, rawText: "Initial lane 0")]
+        )
+        var lane1 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 1,
+            name: "Oracle Lane 1",
+            messages: [StoredMessage(isUser: false, rawText: "Retained lane 1 answer")]
+        )
+        lane0.fileURL = try await vm.chatData.saveChatSession(lane0, for: fixture.workspace)
+        lane1.fileURL = try await vm.chatData.saveChatSession(lane1, for: fixture.workspace)
+        vm.sessions = [lane0.listStub(), lane1.listStub()]
+
+        let loadedLane0 = await vm.ensureSessionMessagesLoaded(lane0.id)
+        let loadedLane1 = await vm.ensureSessionMessagesLoaded(lane1.id)
+        XCTAssertTrue(loadedLane0)
+        XCTAssertTrue(loadedLane1)
+        XCTAssertFalse(vm.sessionNeedsMessageLoad(for: lane0.id))
+        XCTAssertFalse(vm.sessionNeedsMessageLoad(for: lane1.id))
+
+        // Foreground multi-Oracle groups select Lane 0 as currentSessionID while streaming.
+        vm.currentSessionID = lane0.id
+        vm.setDisplayedSession(lane0.id)
+        let lane0MessageID = try XCTUnwrap(vm.messagesSnapshot(for: lane0.id).last?.id)
+        vm.setSessionStreaming(lane0.id, queryId: lane0MessageID, streamId: nil)
+        defer { vm.clearSessionStreaming(lane0.id) }
+
+        var lane0Publications = 0
+        var lane1Publications = 0
+        var wholeModelPublications = 0
+        let observers = [
+            vm.transcriptChanges(for: lane0.id).sink { _ in lane0Publications += 1 },
+            vm.transcriptChanges(for: lane1.id).sink { _ in lane1Publications += 1 },
+            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+        ]
+        defer { observers.forEach { $0.cancel() } }
+
+        for step in 1 ... 30 {
+            vm.updateMessage(withId: lane0MessageID) { msg in
+                msg.updateContent("Lane 0 streaming token \(step)")
+                msg.updateReasoningContent("Reasoning \(step)")
+            }
+        }
+
+        XCTAssertEqual(wholeModelPublications, 0, "In-place streaming deltas on currentSessionID must not broadcast objectWillChange to unrelated Oracle popover lanes")
+        XCTAssertEqual(lane1Publications, 0)
+        XCTAssertEqual(lane0Publications, 30)
+        XCTAssertEqual(vm.messages.last?.content, "Lane 0 streaming token 30")
+        XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).last?.content, "Retained lane 1 answer")
+
+        // Structural changes (appending a new message) must still notify objectWillChange.
+        vm.withSessionMessages(lane0.id) { messages in
+            messages.append(AIChatMessage(content: "Follow-up", isUser: true))
+        }
+        XCTAssertEqual(wholeModelPublications, 1)
+    }
+
+    func testChatTranscriptNearBottomZoneHysteresisPreventsScrollFlicker() {
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 500, visibleMaxY: 500), .near)
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 1000, visibleMaxY: 976), .near)
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 1000, visibleMaxY: 975), .hysteresis)
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 1000, visibleMaxY: 940), .hysteresis)
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 1000, visibleMaxY: 939), .away)
+
+        // Inside the hysteresis deadband, neither state flips.
+        XCTAssertTrue(ChatTranscriptNearBottomZone.hysteresis.updatedNearBottom(current: true))
+        XCTAssertFalse(ChatTranscriptNearBottomZone.hysteresis.updatedNearBottom(current: false))
+        XCTAssertTrue(ChatTranscriptNearBottomZone.near.updatedNearBottom(current: false))
+        XCTAssertFalse(ChatTranscriptNearBottomZone.away.updatedNearBottom(current: true))
+    }
+
+    func testOraclePopoverChatMessagesViewScrollsAndStreamsWithoutRunawayLayout() async throws {
+        final class CountingHostingView<Content: View>: NSHostingView<Content> {
+            var layoutCallCount = 0
+
+            override func layout() {
+                layoutCallCount += 1
+                super.layout()
+            }
+        }
+
+        func firstScrollView(in view: NSView) -> NSScrollView? {
+            if let scrollView = view as? NSScrollView {
+                return scrollView
+            }
+            for subview in view.subviews {
+                if let found = firstScrollView(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let longMarkdown = (1 ... 18).map { index in
+            """
+            ### Section \(index)
+
+            Retained Oracle explanation paragraph \(index) with **formatting** and `inlineCode` for layout measurement verification.
+
+            ```swift
+            struct LaneItem\(index) {
+                let value: Int = \(index)
+            }
+            ```
+            """
+        }.joined(separator: "\n\n")
+
+        let groupID = UUID()
+        var lane0 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 0,
+            name: "Streaming Lane 0",
+            messages: [StoredMessage(isUser: false, rawText: "Initial stream")]
+        )
+        let lane1Question = "Review the architecture"
+        var lane1 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 1,
+            name: "Settled Lane 1",
+            messages: [
+                // Legacy histories can decode multiple messages with the same sequence index.
+                StoredMessage(isUser: true, rawText: lane1Question, sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: longMarkdown, sequenceIndex: 0)
+            ]
+        )
+        lane0.fileURL = try await vm.chatData.saveChatSession(lane0, for: fixture.workspace)
+        lane1.fileURL = try await vm.chatData.saveChatSession(lane1, for: fixture.workspace)
+        vm.sessions = [lane0.listStub(), lane1.listStub()]
+        _ = await vm.ensureSessionMessagesLoaded(lane0.id)
+        _ = await vm.ensureSessionMessagesLoaded(lane1.id)
+        XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).map(\.id), lane1.messages.map(\.id))
+        vm.currentSessionID = lane0.id
+        let lane0MessageID = try XCTUnwrap(vm.messagesSnapshot(for: lane0.id).last?.id)
+        // Mark Lane 0 actively streaming before mounting the popover so neither
+        // `setDisplayedSession` nor a later streaming toggle schedules an unrelated
+        // `upcomingInputTokenText` or `streamingSessions` layout pass mid-measurement.
+        vm.setSessionStreaming(lane0.id, queryId: lane0MessageID, streamId: nil)
+        defer { vm.clearSessionStreaming(lane0.id) }
+        vm.setDisplayedSession(lane0.id)
+
+        let rootView = ChatMessagesView(
+            viewModel: vm,
+            autoScrollEnabled: .constant(false),
+            bottomOcclusion: 0,
+            showsScrollControls: true,
+            autoScrollOnAppear: false,
+            sessionIDOverride: lane1.id,
+            actionPolicy: .nonMutating
+        )
+        .frame(width: 800, height: 580)
+
+        let hostingView = CountingHostingView(rootView: rootView)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 580),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hostingView
+        window.layoutIfNeeded()
+        defer { window.orderOut(nil) }
+
+        func awaitQuiescentLayout(after phase: String) async throws -> Int {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(2))
+            var quietSince = clock.now
+            var previous = hostingView.layoutCallCount
+            repeat {
+                try await Task.sleep(for: .milliseconds(25))
+                window.layoutIfNeeded()
+                let now = clock.now
+                let current = hostingView.layoutCallCount
+                if current != previous {
+                    quietSince = now
+                    previous = current
+                } else if quietSince.duration(to: now) >= .milliseconds(100) {
+                    return current
+                }
+            } while clock.now < deadline
+            XCTFail("Oracle transcript layout did not stay quiet after \(phase)")
+            return previous
+        }
+
+        _ = try await awaitQuiescentLayout(after: "mount")
+
+        // Drive manual scrolling across the settled answer and verify layout converges cleanly.
+        let scrollView = try XCTUnwrap(firstScrollView(in: hostingView))
+        let documentView = try XCTUnwrap(scrollView.documentView)
+        let clipView = scrollView.contentView
+        let maxY = documentView.bounds.height - clipView.bounds.height
+        XCTAssertGreaterThan(maxY, 1, "The retained transcript must be tall enough to scroll")
+        let initialY = clipView.bounds.minY
+        var didScroll = false
+        for fraction in [0.0, 0.35, 0.7, 1.0, 0.5, 0.0] {
+            clipView.scroll(to: NSPoint(x: 0, y: maxY * fraction))
+            scrollView.reflectScrolledClipView(clipView)
+            try await Task.sleep(for: .milliseconds(15))
+            if abs(clipView.bounds.minY - initialY) > 1 {
+                didScroll = true
+            }
+        }
+        XCTAssertTrue(didScroll, "The fixture must move the transcript viewport")
+        let postScrollLayoutCount = try await awaitQuiescentLayout(after: "manual scrolling")
+        let layoutPassBudget = 40
+        XCTAssertLessThan(
+            postScrollLayoutCount,
+            layoutPassBudget,
+            "Scrolling a settled Oracle answer must keep hosting-view layout passes bounded"
+        )
+
+        // Check the view's streaming inputs directly. AppKit can also perform deferred
+        // layout from scrolling, independently of whether Lane 1 receives an update.
+        var sourcePublications = 0
+        var siblingPublications = 0
+        var wholeModelPublications = 0
+        let observers = [
+            vm.transcriptChanges(for: lane0.id).sink { _ in sourcePublications += 1 },
+            vm.transcriptChanges(for: lane1.id).sink { _ in siblingPublications += 1 },
+            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+        ]
+        for step in 1 ... 20 {
+            vm.updateMessage(withId: lane0MessageID) { msg in
+                msg.updateContent("Lane 0 delta \(step)")
+            }
+        }
+        observers.forEach { $0.cancel() }
+        XCTAssertEqual(sourcePublications, 20)
+        XCTAssertEqual(siblingPublications, 0)
+        XCTAssertEqual(wholeModelPublications, 0)
+        let postStreamLayoutCount = try await awaitQuiescentLayout(after: "sibling streaming")
+        XCTAssertLessThan(postStreamLayoutCount, layoutPassBudget, "Sibling streaming must keep layout passes bounded")
+        XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).map(\.content), [lane1Question, longMarkdown])
     }
 
     @MainActor
@@ -2056,9 +2505,17 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let attachment = AgentFileAttachment(source: .localFile(path: temporaryFile.path), title: "shot.png")
         session.appendItem(.user("look", attachments: [attachment]))
         let reservationID = viewModel.attachmentRuntime.reserveAttachmentsForTurn([attachment], session: session)
+        session.runState = .running
+        let nextImage = try writeSourceImage()
+        let attachedNextImage = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [nextImage])
+        XCTAssertTrue(attachedNextImage)
+        let nextDraft = try XCTUnwrap(session.pendingFileAttachments.first)
 
         viewModel.attachmentRuntime.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
         await viewModel.attachmentRuntime.waitForRetention()
+        XCTAssertEqual(session.pendingFileAttachments, [nextDraft])
+        guard case let .localFile(nextPath) = nextDraft.source else { return XCTFail("Expected an imported draft file") }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: nextPath)), try Data(contentsOf: nextImage))
 
         let keptPath = AgentSessionAttachmentStore(rootURL: attachmentsRoot)
             .sessionFolderURL(sessionID: agentSessionID)
@@ -2479,22 +2936,95 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         XCTAssertEqual(session.pendingFileAttachments.count, 1)
     }
 
-    func testPasteAndDropAreBlockedWhileAgentIsBusyWithoutTouchingTheTranscript() async throws {
+    func testRunningComposerStagesAndRemovesPickedFileAndPastedImageWithoutChangingTranscript() async throws {
         let viewModel = makeViewModel()
         let tabID = UUID()
         let session = viewModel.session(for: tabID)
+        session.selectedAgent = .claudeCode
         session.runState = .running
-        let itemCountBefore = session.items.count
-        let source = try writeSourceImage()
-
-        XCTAssertEqual(viewModel.imageAttachmentBlockReason(tabID: tabID), .agentBusy)
-        let accepted = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [source])
-        XCTAssertFalse(accepted)
-
+        session.appendItem(.user("in progress"))
+        let before = session.items
+        let actions = AgentComposerActions.make(vm: viewModel, subject: .tab(tabID), composerUI: viewModel.ui.composer, windowID: 0)
+        let file = workspaceDirectory.appendingPathComponent("notes.txt")
+        try Data("notes".utf8).write(to: file)
+        let attach = try XCTUnwrap(actions.prepareFileAttachment(tabID))
+        await attach([file])
+        let image = try writeSourceImage()
+        let accepted = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [image])
+        XCTAssertTrue(accepted)
+        let staged = session.pendingFileAttachments
+        XCTAssertEqual(staged.map(\.fileName), [file.lastPathComponent, image.lastPathComponent])
+        for attachment in staged {
+            actions.removePendingAttachment(tabID, attachment.id)
+        }
         XCTAssertTrue(session.pendingFileAttachments.isEmpty)
-        XCTAssertEqual(session.items.count, itemCountBefore, "A running turn streams into the last row")
-        XCTAssertEqual(viewModel.imageAttachmentNotice?.tabID, tabID)
-        XCTAssertEqual(viewModel.imageAttachmentNotice?.message, AgentImageAttachmentBlockReason.agentBusy.message)
+        XCTAssertEqual(session.items, before)
+    }
+
+    func testTextOnlyFollowUpRefusesFilesBeforeConsumingTheComposerDraft() throws {
+        let viewModel = makeViewModel()
+        let source = try writeSourceImage()
+        let bytes = try Data(contentsOf: source)
+        for draft in ["  please review  ", ""] {
+            let tabID = UUID()
+            let session = viewModel.session(for: tabID)
+            session.selectedAgent = .openCode
+            session.runState = .running
+            let attachment = AgentFileAttachment(source: .localFile(path: source.path))
+            session.pendingFileAttachments = [attachment]
+            viewModel.storeDraftText(for: tabID, draft)
+            XCTAssertEqual(
+                viewModel.submitUserTurn(text: draft, tabID: tabID),
+                .blocked(message: "Files are still attached to your draft. Send them after this turn finishes.")
+            )
+            XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), draft)
+            XCTAssertEqual(session.pendingFileAttachments, [attachment])
+            XCTAssertEqual(try Data(contentsOf: source), bytes)
+            XCTAssertTrue(session.pendingInstructions.isEmpty)
+            XCTAssertTrue(session.items.isEmpty)
+        }
+    }
+
+    func testRunningClaudeSteeringTakesTheStagedFileWithItsUserRow() throws {
+        let viewModel = makeViewModel()
+        let tabID = UUID()
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = .claudeCode
+        let owner = session.beginRunAttempt(source: "test.claude.steering")
+        session.runState = .running
+        // Hold the steering drain so the test observes delivery ownership without launching a provider.
+        session.isMCPInstructionDispatchInProgress = true
+        let attachment = AgentFileAttachment(source: .url("https://example.invalid/steer.png"))
+        session.pendingFileAttachments = [attachment]
+        XCTAssertEqual(viewModel.submitUserTurn(text: "Review this", tabID: tabID), .submitted)
+        let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+        let steering = try XCTUnwrap(session.pendingClaudeSteeringInstructions.first)
+        XCTAssertEqual(steering.targetRunAttemptID, owner.attemptID)
+        XCTAssertEqual(steering.optimisticUserItemID, row.id)
+        XCTAssertEqual(steering.attachments, [attachment])
+        XCTAssertEqual(row.attachments, [attachment])
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+    }
+
+    func testNoncomposerFollowUpLeavesHumanFilesAndTagsOutOfTheRequest() {
+        let viewModel = makeViewModel()
+        let tabID = UUID()
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = .openCode
+        session.runState = .running
+        let attachment = AgentFileAttachment(source: .url("https://example.invalid/draft.png"))
+        let tag = AgentTaggedFileAttachment(relativePath: "Note.swift", displayName: "Note.swift")
+        session.pendingFileAttachments = [attachment]
+        session.pendingTaggedFileAttachments = [tag]
+        XCTAssertEqual(viewModel.submitUserTurn(text: "Text only", tabID: tabID, isLocalComposerInput: false), .submitted)
+        XCTAssertTrue(viewModel.notificationSubmitInstruction(tabID: tabID, text: "Notification reply"))
+        XCTAssertEqual(session.pendingInstructions.map(\.providerText), ["Text only", "Notification reply"])
+        let rows = session.items.filter { $0.kind == .user }
+        XCTAssertEqual(rows.map(\.text), ["Text only", "Notification reply"])
+        XCTAssertTrue(rows.allSatisfy { $0.attachments.isEmpty && $0.taggedFileAttachments.isEmpty })
+        XCTAssertEqual(session.pendingFileAttachments, [attachment])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
     }
 
     func testPasteAndDropAreBlockedForProvidersWithoutImageSupport() async throws {
@@ -2504,6 +3034,14 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         session.selectedAgent = .grokBuild
         let source = try writeSourceImage()
 
+        session.runState = .running
+        let running = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [source])
+        XCTAssertFalse(running)
+        XCTAssertTrue(session.items.isEmpty)
+        let notice = AgentComposerProjection.props(vm: viewModel, subject: .tab(tabID)).imageAttachmentNotice
+        XCTAssertEqual(notice?.message, AgentImageAttachmentBlockReason.providerUnsupported(providerName: AgentProviderKind.grokBuild.displayName).message)
+
+        session.runState = .idle
         let accepted = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [source])
         XCTAssertFalse(accepted)
 
@@ -2584,12 +3122,21 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let tabID = UUID()
         let original = viewModel.session(for: tabID)
         let source = try writeSourceImage()
+        let actions = AgentComposerActions.make(vm: viewModel, subject: .tab(tabID), composerUI: viewModel.ui.composer, windowID: 0)
+        let pick = try XCTUnwrap(actions.prepareFileAttachment(tabID))
         let attachBeforeReplacement = viewModel.prepareAttachmentIntake(tabID: tabID)
         viewModel.test_removeSession(tabID: tabID)
         let replacement = viewModel.session(for: tabID)
         await attachBeforeReplacement([source], [])
+        await pick([source])
         XCTAssertTrue(original.pendingFileAttachments.isEmpty)
         XCTAssertTrue(replacement.pendingFileAttachments.isEmpty)
+        replacement.runState = .running
+        let attachBeforeCycle = viewModel.prepareAttachmentIntake(tabID: tabID)
+        replacement.testInstallPersistentSessionBinding(sessionID: nil)
+        await attachBeforeCycle([source], [])
+        XCTAssertTrue(replacement.pendingFileAttachments.isEmpty)
+        XCTAssertNil(AgentComposerProjection.props(vm: viewModel, subject: .tab(tabID)).imageAttachmentNotice)
         let attachBeforeRebinding = viewModel.prepareAttachmentIntake(tabID: tabID)
         replacement.testInstallPersistentSessionBinding(sessionID: UUID())
         await attachBeforeRebinding([source], [])
@@ -2742,12 +3289,16 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let before = session.items
         let source = try writeSourceImage()
         let attach = viewModel.prepareAttachmentIntake(tabID: tabID)
-        for urls in [[], [source]] {
-            await attach(urls, [AgentAttachmentFailure(fileName: "folder", reason: "Not a regular file")])
-            XCTAssertEqual(session.items, before)
-            XCTAssertTrue(session.pendingFileAttachments.isEmpty)
-            XCTAssertEqual(viewModel.imageAttachmentNotice?.message, AgentImageAttachmentBlockReason.agentBusy.message)
-        }
+        let loadFailure = AgentAttachmentFailure(fileName: "folder", reason: "Not a regular file")
+        await attach([], [loadFailure])
+        XCTAssertEqual(AgentComposerProjection.props(vm: viewModel, subject: .tab(tabID)).imageAttachmentNotice?.message, "Failed to attach folder: Not a regular file")
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        await attach([source, workspaceDirectory], [loadFailure])
+        XCTAssertEqual(session.items, before)
+        XCTAssertEqual(session.pendingFileAttachments.count, 1)
+        let notice = try XCTUnwrap(AgentComposerProjection.props(vm: viewModel, subject: .tab(tabID)).imageAttachmentNotice?.message)
+        XCTAssertTrue(notice.contains("Failed to attach folder: Not a regular file"))
+        XCTAssertTrue(notice.contains("Only files can be attached, not folders."))
     }
 
     func testMixedEditorFileAndRawImageDropKeepsBothWithoutDuplicatingRepresentations() async throws {

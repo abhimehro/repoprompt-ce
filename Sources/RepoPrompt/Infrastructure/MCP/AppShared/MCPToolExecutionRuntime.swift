@@ -46,6 +46,7 @@ final class MCPToolExecutionRuntime {
     private struct ActiveToolExecution {
         let executionID: UUID
         let runID: UUID?
+        let owningRunID: UUID?
         let connectionID: UUID?
         let runRoutingRegistrationID: UUID?
         let toolName: String
@@ -61,6 +62,9 @@ final class MCPToolExecutionRuntime {
     @MainActor
     private var activeToolExecutionIDsByConnectionID: [UUID: Set<UUID>] = [:]
 
+    typealias WaitPublication = (snapshot: AgentRunMCPSnapshot, cursor: AgentRunSessionStore.WaitCursor)
+    typealias WaitPublicationSource = @MainActor (UUID) -> WaitPublication?
+
     @MainActor
     private struct AgentRunWaitScope {
         let token: UUID
@@ -69,6 +73,7 @@ final class MCPToolExecutionRuntime {
         let startedAt: Date
         let timeoutSeconds: TimeInterval
         let metadata: MCPRequestMetadata
+        let exactPublication: WaitPublicationSource?
     }
 
     @MainActor
@@ -120,11 +125,14 @@ final class MCPToolExecutionRuntime {
 
     /// Retiring a policy may cancel only executions dispatched by that original registration.
     /// Preserve successor executions and do not reset the shared run-wide completion counters.
+    /// Matches against `owningRunID` rather than the optional steering idle-index `runID`, so
+    /// external control-plane tools excluded from `activeToolExecutionIDsByRunID` still cancel
+    /// when their originating registration is retired.
     @discardableResult
     func cancelActiveTools(ownedBy receipt: MCPRunRoutingCleanupReceipt, reason: String?) -> Int {
         guard receipt.routeOwner?.toolExecutionRuntime === self else { return 0 }
         let executionIDs = activeToolExecutionsByID.values.compactMap { execution in
-            execution.runID == receipt.runID && execution.runRoutingRegistrationID == receipt.policyID
+            execution.owningRunID == receipt.runID && execution.runRoutingRegistrationID == receipt.policyID
                 ? execution.executionID : nil
         }
         return executionIDs.reduce(into: 0) { count, executionID in
@@ -136,6 +144,7 @@ final class MCPToolExecutionRuntime {
     func registerToolExecution(
         executionID: UUID,
         runID: UUID?,
+        owningRunID: UUID? = nil,
         connectionID: UUID?,
         toolName: String,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
@@ -145,6 +154,7 @@ final class MCPToolExecutionRuntime {
         let execution = ActiveToolExecution(
             executionID: executionID,
             runID: runID,
+            owningRunID: owningRunID ?? runID,
             connectionID: connectionID,
             runRoutingRegistrationID: runRoutingRegistrationID,
             toolName: toolName,
@@ -370,7 +380,16 @@ final class MCPToolExecutionRuntime {
         }
         steeringDebugLog("[AgentRunSteeringWake] parent wake child agent_run waiters source=\(source) parentRunID=\(runID) childSessions=\(sessionIDs.map(\.uuidString).sorted().joined(separator: ",")) active=\(debugActiveTools(for: runID))")
         for sessionID in sessionIDs {
-            guard let publication = publicationForSessionID(sessionID) else {
+            let matchingScopes = agentRunWaitScopesByToken.values.filter {
+                $0.parentRunID == runID && $0.childSessionIDs.contains(sessionID)
+            }
+            // Independent children may live on different routes. Use only their admitted
+            // publication sources. A displaced exact source cannot fall back to a tab lookup.
+            var publications = matchingScopes.compactMap { $0.exactPublication?(sessionID) }
+            if matchingScopes.contains(where: { $0.exactPublication == nil }), let legacy = publicationForSessionID(sessionID) {
+                publications.append(legacy)
+            }
+            guard !publications.isEmpty else {
                 steeringDebugLog("[AgentRunSteeringWake] parent wake skipped missing child snapshot source=\(source) parentRunID=\(runID) childSessionID=\(sessionID)")
                 continue
             }
@@ -379,14 +398,16 @@ final class MCPToolExecutionRuntime {
                     await beforeAgentRunWaiterWakeForTesting(runID, sessionID)
                 }
             #endif
-            let validatedSteeringOriginRunID = steeringOriginRunID()
-            await AgentRunSessionStore.wakeCurrentWaiters(
-                publication.snapshot,
-                cursor: publication.cursor,
-                reason: .steeringRequested,
-                steeringMessage: steeringMessage,
-                steeringOriginRunID: validatedSteeringOriginRunID
-            )
+            var woken: Set<AgentRunSessionStore.WaitCursor> = []
+            for publication in publications where woken.insert(publication.cursor).inserted {
+                await AgentRunSessionStore.wakeCurrentWaiters(
+                    publication.snapshot,
+                    cursor: publication.cursor,
+                    reason: .steeringRequested,
+                    steeringMessage: steeringMessage,
+                    steeringOriginRunID: steeringOriginRunID()
+                )
+            }
         }
         await Task.yield()
         steeringDebugLog("[AgentRunSteeringWake] parent wake yielded source=\(source) parentRunID=\(runID)")
@@ -438,7 +459,8 @@ final class MCPToolExecutionRuntime {
         parentRunID: UUID,
         metadata: MCPRequestMetadata,
         sessionIDs: Set<UUID>,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        exactPublication: WaitPublicationSource? = nil
     ) -> AgentRunWaitScopeRegistration {
         let token = UUID()
         // The caller already froze its resolved wait; stale-scope purging must age against that
@@ -449,7 +471,8 @@ final class MCPToolExecutionRuntime {
             childSessionIDs: sessionIDs,
             startedAt: Date(),
             timeoutSeconds: timeoutSeconds,
-            metadata: metadata
+            metadata: metadata,
+            exactPublication: exactPublication
         )
         agentRunWaitScopesByToken[token] = scope
         for sessionID in sessionIDs {

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// App-side adapter for the domain-owned `DomainAgentSessionOperationAuthorizer`.
@@ -177,6 +178,16 @@ enum AgentSessionTargetOperationGuard {
         agentModeVM: AgentModeViewModel,
         workspace: WorkspaceModel?
     ) async -> DomainAgentSessionTargetProvenance {
+        switch AgentMCPCanonicalSessionResolver.resolveLiveTarget(sessionID: sessionID, agentModeVM: agentModeVM) {
+        case let .local(writer), let .detachedCanonical(writer, _):
+            if writer.session.hasLoadedPersistedState {
+                return .known(targetSessionID: sessionID, parentSessionID: writer.session.parentSessionID)
+            }
+        case .conflicting:
+            return .unknown(targetSessionID: sessionID)
+        case .otherWindowPresented, .unavailable:
+            break
+        }
         if let liveSession = try? agentModeVM.authoritativeLiveSession(for: sessionID),
            liveSession.hasLoadedPersistedState
         {
@@ -231,12 +242,30 @@ enum AgentSessionTargetOperationGuard {
         hasManageGrant: ManageGrantResolver,
         authorizationEngine: OverseerAuthorizationEngine? = nil
     ) async throws -> WorktreeBindingAuthority {
-        let engine = authorizationEngine ?? .current
         let caller = await resolveCaller(
             metadata: metadata,
             targetWindow: targetWindow,
             resolveSpawnParentSessionID: resolveSpawnParentSessionID
         )
+        return try await requireWorktreeBindingAuthority(
+            targetSessionID: targetSessionID, caller: caller,
+            resolveObserverEndpoint: { await resolveObserverEndpoint(metadata, targetWindow) },
+            resolveTargetProvenance: resolveTargetProvenance, hasManageGrant: hasManageGrant,
+            authorizationEngine: authorizationEngine
+        )
+    }
+
+    /// The caller is derived by the transport owner before entering this overload. Its policy
+    /// and grant capture are shared by legacy physical and independently composed routes.
+    static func requireWorktreeBindingAuthority(
+        targetSessionID: UUID,
+        caller: DomainAgentSessionCallerIdentity,
+        resolveObserverEndpoint: () async -> DomainAgentSessionLinkEndpointIdentity?,
+        resolveTargetProvenance: TargetProvenanceResolver,
+        hasManageGrant: ManageGrantResolver,
+        authorizationEngine: OverseerAuthorizationEngine? = nil
+    ) async throws -> WorktreeBindingAuthority {
+        let engine = authorizationEngine ?? .current
         // Capture independent spawn-parent authority even if full access short-circuits admission.
         let parentSessionID: UUID? = if case let .agentSession(callerSessionID) = caller, callerSessionID != targetSessionID {
             await resolveTargetProvenance(targetSessionID).parentSessionID
@@ -248,7 +277,7 @@ enum AgentSessionTargetOperationGuard {
         // acquire a replacement link after a suspension.
         let manageAuthority: WorktreeBindingAuthority? = if case let .agentSession(callerSessionID) = caller,
                                                             callerSessionID != targetSessionID,
-                                                            let endpoint = await resolveObserverEndpoint(metadata, targetWindow),
+                                                            let endpoint = await resolveObserverEndpoint(),
                                                             endpoint.sessionID == callerSessionID
         {
             await hasManageGrant(endpoint, targetSessionID)

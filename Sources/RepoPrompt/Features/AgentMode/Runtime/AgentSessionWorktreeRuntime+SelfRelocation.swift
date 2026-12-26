@@ -1,9 +1,70 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 
 /// The originating writer owns relocation through terminal drain, binding publication and launch.
 extension AgentSessionWorktreeRuntime {
     static let selfWorktreeRelocationIdleBudget: Duration = .seconds(30)
+
+    /// Capture the requested execution roots on the originating live turn before materializing
+    /// or publishing any change. A different writer cannot acquire the scheduled transition.
+    func scheduleSelfWorktreeRelocation(
+        _ desiredBindings: [AgentSessionWorktreeBinding], admission: AgentSessionWorktreeRuntime.Admission,
+        originRunID: UUID, originRunAttemptID: UUID, beforeRecord: @MainActor () async throws -> Void
+    ) async throws -> AgentSelfWorktreeRelocation? {
+        guard let scope, admission.command.writer.scope === scope else { throw TransitionError.stale }
+        try admission.requireCurrent()
+        let sessionID = admission.command.identity.sessionID
+        let session = admission.session
+        func originTurnIsLive() -> Bool {
+            session.runState.isActive
+                && session.runID == originRunID
+                && session.activeRunAttemptID == originRunAttemptID
+                && !session.terminalCommitInProgress
+        }
+        guard originTurnIsLive() else { return nil }
+        try Self.requireNoPendingSelfWorktreeRelocation(in: session, originRunAttemptID: originRunAttemptID)
+        let previousBindings = admission.bindings
+        guard AgentSessionWorktreeRuntime.changesExecutionRoots(
+            from: previousBindings, to: desiredBindings, fallbackWorkspacePath: admission.resources.fallbackWorkspacePath
+        ) else { return nil }
+        if !desiredBindings.isEmpty {
+            try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(desiredBindings)
+        }
+        try await beforeRecord()
+        guard admission.isCurrent,
+              session.activeAgentSessionID == sessionID,
+              session.worktreeBindings == previousBindings,
+              originTurnIsLive()
+        else {
+            throw MCPError.invalidParams(
+                "The turn that requested this worktree switch ended before the switch could be scheduled. Nothing was changed; inspect the session's current binding before retrying."
+            )
+        }
+        // A concurrent request from the same turn may have recorded first while the fence awaited.
+        try Self.requireNoPendingSelfWorktreeRelocation(in: session, originRunAttemptID: originRunAttemptID)
+        let relocation = AgentSelfWorktreeRelocation(
+            id: UUID(),
+            writer: admission.command.identity,
+            originRunID: originRunID,
+            originRunAttemptID: originRunAttemptID,
+            previousBindings: previousBindings,
+            desiredBindings: desiredBindings,
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        session.pendingSelfWorktreeRelocation = relocation
+        return relocation
+    }
+
+    static func requireNoPendingSelfWorktreeRelocation(in session: AgentTabSession, originRunAttemptID: UUID) throws {
+        guard let pending = session.pendingSelfWorktreeRelocation,
+              pending.originRunAttemptID == originRunAttemptID
+        else { return }
+        let location = Self.selfWorktreeRelocationLocationSummary(pending.desiredBindings)
+        throw MCPError.invalidParams(
+            "This turn already scheduled a worktree switch (relocation \(pending.id.uuidString)) to \(location). Only one switch is allowed per turn, and it is unchanged. End this turn now; the switch applies when the turn completes and the session continues automatically, where any further worktree changes can be requested."
+        )
+    }
 
     private func terminalCommand(for identity: AgentSessionRuntimeStore.WriterIdentity) throws -> AgentSessionRuntimeStore.Command {
         guard let scope,
@@ -89,16 +150,28 @@ extension AgentSessionWorktreeRuntime {
                 row: "The requested worktree switch was not applied because the runtime continuation or tool-drain capability was unavailable. The session remains in its previous location."
             )
         }
-        guard let admission = try? admit(command) else {
-            return settleSelfWorktreeRelocation(
-                pending, session: session,
-                row: "The requested worktree switch was not applied because the session's execution workspace was unavailable."
-            )
-        }
         func isCurrent() -> Bool {
             command.isCurrent
                 && session.activeAgentSessionID == pending.writer.sessionID
                 && session.pendingSelfWorktreeRelocation?.id == pending.id
+        }
+        // Canonical hosts borrow their own activation; the admission await can observe
+        // supersession or Stop, which settle exactly as they do inside the idle loop below.
+        let admission: Admission
+        do {
+            admission = try await admitForExecution(command)
+        } catch {
+            guard isCurrent() else { return settleSelfWorktreeRelocation(pending, session: session, row: nil) }
+            guard stopFence.permitsQueuedDelivery(to: session) else {
+                return settleSelfWorktreeRelocation(
+                    pending, session: session,
+                    row: "The requested worktree switch was cancelled by Stop. The session remains in its previous location."
+                )
+            }
+            return settleSelfWorktreeRelocation(
+                pending, session: session,
+                row: "The requested worktree switch was not applied because the session's execution workspace was unavailable."
+            )
         }
         var lastRefusal: String?
         let clock = ContinuousClock()

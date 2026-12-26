@@ -6,6 +6,41 @@ import XCTest
 
 @MainActor
 final class WorkspaceSwitchPresentationTests: XCTestCase {
+    func testValidFolderAliasAndMissingWorkspaceDocumentUseFreshEvidence() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Workspace-opening-\(UUID())")
+        let folder = root.appendingPathComponent("Folder")
+        let alias = root.appendingPathComponent("Alias")
+        let document = root.appendingPathComponent("workspace.json")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        try Data("{}".utf8).write(to: document)
+        let target = WorkspaceOpeningAvailability.Target(folders: [alias.path], document: document)
+
+        let available = try await WorkspaceOpeningAvailability.inspect(target)
+        XCTAssertEqual(available, .available)
+        try FileManager.default.removeItem(at: folder)
+        let folderRemoved = try await WorkspaceOpeningAvailability.inspect(target)
+        XCTAssertEqual(folderRemoved, .foldersUnavailable)
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.removeItem(at: document)
+        let documentRemoved = try await WorkspaceOpeningAvailability.inspect(target)
+        XCTAssertEqual(documentRemoved, .documentUnavailable)
+    }
+
+    func testConfirmationDistinguishesRetainedAgentExecutionFromCancelledChat() {
+        let confirmation = WorkspaceSwitchConfirmation(
+            targetWorkspaceName: "Other",
+            items: [.init(id: "chat", count: 1, singularLabel: "active chat session", pluralLabel: "active chat sessions")],
+            preservesActiveAgentExecution: true
+        )
+        XCTAssertEqual(
+            confirmation.message,
+            "Switching to \"Other\" will terminate 1 active chat session. Agent runs in the original workspace will continue. Do you want to continue?"
+        )
+    }
+
     func testBlockedResultsPublishSharedNoticeAndStaleDismissalCannotClearReplacement() async throws {
         let manager = makeComposition().workspaceManager
         await manager.awaitInitialized()
@@ -52,10 +87,11 @@ final class WorkspaceSwitchPresentationTests: XCTestCase {
         manager.isRefreshing = false
     }
 
-    func testActiveWorkspaceRequestIsBlockedWithoutPublishingNotice() async throws {
+    func testActiveWorkspaceRequestIsBlockedWithoutPublishingNotice() async {
         let manager = makeComposition().workspaceManager
         await manager.awaitInitialized()
-        let active = try XCTUnwrap(manager.activeWorkspace)
+        let active = manager.createWorkspace(name: "Active NoOp Target", repoPaths: [], ephemeral: true)
+        _ = await manager.requestWorkspaceSwitch(to: active, saveState: false, reason: "setup")
 
         let result = await manager.requestWorkspaceSwitch(to: active, reason: "sameWorkspaceNoOp")
 
@@ -124,24 +160,9 @@ final class WorkspaceSwitchPresentationTests: XCTestCase {
         defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
         return WindowStateCompositionFactory.make(
             windowID: -1000 - Int.random(in: 1 ... 99),
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService()
         )
     }
-}
-
-@MainActor
-private final class PresentationWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
-    func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
-        [WorkspaceSwitchSessionItem(
-            id: "presentation",
-            count: 1,
-            singularLabel: "presentation session",
-            pluralLabel: "presentation sessions"
-        )]
-    }
-
-    func cancelSwitchSessions() async {}
 }
 
 #if DEBUG
@@ -180,7 +201,6 @@ private final class PresentationWorkspaceSwitchSessionProvider: WorkspaceSwitchS
 
             let composition = WindowStateCompositionFactory.make(
                 windowID: -600 - Int.random(in: 1 ... 99),
-                deferredInitialAgentSystemWorkspaceRefresh: true,
                 sharedMCPService: MCPService(),
                 workspaceSearchService: searchService,
                 loadStoredAPISettingsDataOnInit: false,

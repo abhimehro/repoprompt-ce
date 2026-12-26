@@ -30,6 +30,8 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from swift_imports import SwiftImportScanError, imported_modules
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ROOT = SCRIPT_DIR.parent
 DEFAULT_BASELINE = Path("docs/migrations/build-modularization/ratchets.json")
@@ -43,6 +45,8 @@ FIRST_PARTY_SOURCE_DIRS = (Path("Sources"), Path("Packages"))
 RATCHETED_METRICS: Tuple[str, ...] = (
     "app_files_over_5000_lines",
     "app_files_over_2000_lines",
+    "app_type_families_over_10000_lines",
+    "app_type_families_over_5000_lines",
     "tests_testable_import_app_files",
     "app_static_shared_declarations",
 )
@@ -51,10 +55,13 @@ RATCHETED_METRICS: Tuple[str, ...] = (
 # too noisy to gate and the index-store count needs a build (ledger, P0.2).
 TRACKED_METRICS: Tuple[str, ...] = (
     "app_target_swift_lines",
+    "app_largest_type_family_lines",
     "app_shared_accessor_uses",
     "app_userdefaults_standard_uses",
     "app_wrong_way_file_edges",
     "app_largest_cycle_components",
+    "tests_app_target_swift_files",
+    "tests_app_target_swift_lines",
     "tests_sleep_calls",
 )
 
@@ -81,7 +88,6 @@ _IDENTIFIER = re.compile(r"\b[A-Za-z_]\w{3,}\b")
 _STATIC_SHARED = re.compile(r"\bstatic\s+(?:let|var)\s+shared\b")
 _SHARED_USE = re.compile(r"\b[A-Z]\w+\.shared\b")
 _USER_DEFAULTS = re.compile(r"\bUserDefaults\.standard\b")
-_TESTABLE_APP = re.compile(r"^@testable\s+import\s+RepoPromptApp\b", re.M)
 _SLEEP = re.compile(r"\bTask\.sleep\b|\busleep\(|\bThread\.sleep\b|(?<![\w.])sleep\(")
 
 # Triage layering (lower rank = more foundational). Mirrors Appendix A of the plan;
@@ -129,13 +135,16 @@ def strip_swift(text: str) -> str:
 def swift_files(directory: Path) -> List[Path]:
     if not directory.is_dir():
         return []
-    found = [
-        Path(dirpath) / name
-        for dirpath, dirnames, filenames in os.walk(directory)
-        for name in filenames
-        if name.endswith(".swift")
-    ]
-    return sorted(p for p in found if ".build" not in p.parts)
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    found = []
+    for dirpath, dirnames, filenames in os.walk(directory, onerror=raise_walk_error):
+        # Only skip build output inside the scanned tree. The checkout itself
+        # may be a dependency under a parent's .build directory.
+        dirnames[:] = [name for name in dirnames if name != ".build"]
+        found.extend(Path(dirpath) / name for name in filenames if name.endswith(".swift"))
+    return sorted(found)
 
 
 def component_for(relative: str) -> str:
@@ -159,6 +168,25 @@ def layer_rank(component: str) -> Optional[int]:
 
 def count_lines(text: str) -> int:
     return text.count("\n") + (0 if text.endswith("\n") or not text else 1)
+
+
+def type_family_for(relative: str) -> str:
+    """Group a Swift file with its `+Extension.swift` siblings under the base stem."""
+    return Path(relative).stem.split("+", 1)[0]
+
+
+def type_family_stats(file_lines: Mapping[str, int]) -> Dict[str, Tuple[int, int]]:
+    """Return `{family: (file_count, total_lines)}` across a source directory."""
+    totals: Dict[str, List[int]] = {}
+    for rel, lines in file_lines.items():
+        family = type_family_for(rel)
+        entry = totals.get(family)
+        if entry is None:
+            totals[family] = [1, lines]
+        else:
+            entry[0] += 1
+            entry[1] += lines
+    return {family: (counts[0], counts[1]) for family, counts in totals.items()}
 
 
 class SourceSet:
@@ -285,6 +313,7 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
     app = SourceSet(root, APP_SOURCE_DIR)
     tests = SourceSet(root, APP_TEST_DIR)
     app_lines = {rel: count_lines(text) for rel, text in app.raw.items()}
+    tests_lines = {rel: count_lines(text) for rel, text in tests.raw.items()}
     first_party_lines = 0
     for directory in FIRST_PARTY_SOURCE_DIRS:
         for path in swift_files(root / directory):
@@ -296,6 +325,15 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
     def total(pattern: re.Pattern, texts: Iterable[str]) -> int:
         return sum(len(pattern.findall(text)) for text in texts)
 
+    testable_app_import_files = 0
+    for relative, text in tests.raw.items():
+        try:
+            if "RepoPromptApp" in imported_modules(text, attribute="testable"):
+                testable_app_import_files += 1
+        except SwiftImportScanError as error:
+            raise SwiftImportScanError(f"{tests.base / relative}: {error}") from error
+
+    app_families = type_family_stats(app_lines)
     metrics: Dict[str, int] = {
         "app_target_swift_files": len(app_lines),
         "app_target_swift_lines": app_total,
@@ -303,10 +341,15 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
         "app_share_permille": (app_total * 1000 // first_party_lines) if first_party_lines else 0,
         "app_files_over_2000_lines": sum(1 for n in app_lines.values() if n > 2000),
         "app_files_over_5000_lines": sum(1 for n in app_lines.values() if n > 5000),
+        "app_type_families_over_10000_lines": sum(1 for _, lines in app_families.values() if lines > 10000),
+        "app_type_families_over_5000_lines": sum(1 for _, lines in app_families.values() if lines > 5000),
+        "app_largest_type_family_lines": max((lines for _, lines in app_families.values()), default=0),
         "app_static_shared_declarations": total(_STATIC_SHARED, app.stripped.values()),
         "app_shared_accessor_uses": total(_SHARED_USE, app.stripped.values()),
         "app_userdefaults_standard_uses": total(_USER_DEFAULTS, app.stripped.values()),
-        "tests_testable_import_app_files": sum(1 for text in tests.raw.values() if _TESTABLE_APP.search(text)),
+        "tests_app_target_swift_files": len(tests_lines),
+        "tests_app_target_swift_lines": sum(tests_lines.values()),
+        "tests_testable_import_app_files": testable_app_import_files,
         "tests_sleep_calls": total(_SLEEP, tests.stripped.values()),
     }
     graph, details = graph_metrics(app)
@@ -314,6 +357,12 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
     details["largest_files"] = [
         {"file": rel, "lines": n}
         for rel, n in sorted(app_lines.items(), key=lambda item: (-item[1], item[0]))[:25]
+    ]
+    details["largest_type_families"] = [
+        {"family": family, "files": files, "lines": lines}
+        for family, (files, lines) in sorted(
+            app_families.items(), key=lambda item: (-item[1][1], -item[1][0], item[0])
+        )[:25]
     ]
     return dict(sorted(metrics.items())), details
 

@@ -122,6 +122,21 @@ The mixed warm burst improved 7.8% median and 13.4% p95 with 3.6% more median CP
 
 Memory pressure flags stayed normal (raw 1), thermal state fair (raw 1), fd soft limit 9,472 with 21–27 descriptors observed. One-minute system load ranged 16.8–97.9 on eight logical cores. Compression/swapout counters and free/inactive pages are retained per row in local evidence. This is a heavily competing-host Debug result, **not nominal-condition, release, or visible-app evidence**. A prior read-only process snapshot showed browser/UI applications consuming roughly six core-equivalents outside the benchmark; nothing was stopped or launched to alter those conditions. Nominal-condition performance qualification, read regression attribution, full-source initial indexing, and the transient CodeMap/RSS outlier remain open. Review readiness for the independently reproduced correctness fix does not certify those performance goals.
 
+### Open indexing / release memory follow-ups
+
+Until these close, do not treat host-admission evidence as a memory-constrained
+indexing or release-RSS gate. Status inventory:
+[`docs/testing.md`](../testing.md#memory-constrained-indexing-and-release-rss-status).
+Release telemetry variants (linked+DSN vs linked+no-DSN vs process-disabled):
+[`docs/releasing.md`](../releasing.md#release-telemetry-configuration-matrix).
+
+Still open:
+
+1. Full-source initial indexing under an explicit memory budget (fixture size, pressure, pass/fail RSS).
+2. Transient ~2 GiB CodeMap/RSS outlier ownership (phase checkpoints + heap/allocation trace).
+3. Nominal-condition and **release-binary** RSS/CPU certification across telemetry Variants A–C.
+4. Read-regression cause attribution separate from admission service cost.
+
 A separate, predeclared follow-up diagnostic ran ten counterbalanced read-only pairs in fresh processes, with no preceding mixed/search case (same source and common harness; Conductor `16d6e589-c7bc-4d12-a5ee-1375fd4a8bda`, 20/20 exact-result processes passed). Warm read wall median/p95 was 306/332 ms main versus 324/347 ms candidate (+5.9%/+4.4%); median CPU 988/1011 ms (+2.3%), p95 lifetime RSS 325.6/329.4 MiB. First-pass median wall was 369/370 ms. System load was 6.5–8.2 with normal memory flags/fair thermal state. This narrows but does not eliminate the regression when prior cases are absent; it does **not** establish its cause, and does not replace the primary triplet results. The isolated read regression is another reason not to declare the latency goal achieved or attribute the full 20.7% triplet regression to the small uncontended gate cost.
 
 ### Bounded investigation of the rejected ~2 GiB process

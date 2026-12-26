@@ -15,7 +15,7 @@ final class AIModelIdentityContractTests: XCTestCase {
             .geminiCustom(name: "same"), .deepseekCustom(name: "same"), .fireworksCustom(name: "same"),
             .azureCustom(name: "same"), .grokCustom(name: "same"), .groqCustom(name: "same"),
             .zaiCustom(name: "same"), .codexCustom(name: "same"), .openCodeCustom(name: "same"),
-            .cursorCustom(name: "same"), .grokBuildCustom(name: "same"), .devinCustom(name: "same"),
+            .cursorCustom(name: "same"), .grokBuildCustom(name: "same"), .antigravityCustom(name: "same"), .devinCustom(name: "same"),
             .customProvider(name: "same", provider: "provider", model: "model"),
             .customProvider(name: "different", provider: "provider", model: "model"),
             .customProvider(name: "same", provider: "different", model: "model"),
@@ -54,6 +54,20 @@ final class AIModelIdentityContractTests: XCTestCase {
         let b = AIModel.openAIServiceTierVariant(base: .claudeCodeModel(specifier: "opus"), tier: "Exact")
         XCTAssertEqual(a, b)
         XCTAssertEqual([a: "nested"][b], "nested")
+    }
+
+    func testReadableOracleModelUsesExactAliasesAndTierSelection() {
+        let executionID = "gpt-6-astra"
+        let tier = "openai_tier__priority__ gpt-6-astra-pro-high"
+        let nested = "openai_tier__flex__" + tier
+        XCTAssertEqual(AIModel.readableModelID(selectedID: tier, executionID: executionID), tier)
+        XCTAssertEqual(AIModel.readableModelID(selectedID: nested, executionID: executionID), nested)
+        XCTAssertEqual(
+            AIModel.readableModelID(selectedID: nested, executionID: executionID, preservesServiceTierVariants: true),
+            executionID
+        )
+        XCTAssertEqual(AIModel.readableModelID(selectedID: "GPT-6-ASTRA-PRO", executionID: executionID), executionID)
+        XCTAssertEqual(AIModel.readableModelID(selectedID: tier, executionID: "another"), "another")
     }
 
     func testProviderVocabularyRetainsSynthesizedCodableGoldenEncodings() throws {

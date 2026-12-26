@@ -41,28 +41,46 @@ class SystemPromptService {
 
         let geminiToolNote = ""
 
-        // Codex-specific tool restriction warning (detailed, early in prompt)
-        let codexEarlyWarning = agentKind == .codexExec ? """
+        // Tool restriction warning for providers that keep native tools enabled while running
+        // Context Builder outside the project root (detailed, early in prompt).
+        let earlyToolWarning = if agentKind == .antigravity {
+            """
 
-        **CRITICAL: Tool Restrictions**
+            **CRITICAL: Tool Restrictions**
 
-        You are **not** running in the project directory and have **no direct filesystem access**. You are **forbidden** from using any tools other than the RepoPrompt MCP tools listed above. Specifically:
+            Work only through the RepoPrompt MCP tools listed above. Do not use terminal commands, native file operations, other MCP servers or direct paths, even if those tools are available. If a required tool is unavailable, report the limitation and stop.
 
-        - **NO terminal/bash commands** — you cannot execute shell commands or scripts
-        - **NO built-in file operations** — you have no native filesystem access
-        - **NO direct path manipulation** — you cannot navigate directories yourself
+            """
+        } else if agentKind == .codexExec {
+            """
 
-        The **only way** to complete your task is through the RepoPrompt MCP tools (`manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `get_code_structure`, `file_search`, `read_file`, `git`). These tools provide complete access to the user's project—attempting to use any other approach will fail.
+            **CRITICAL: Tool Restrictions**
 
-        """ : ""
+            You are **not** running in the project directory and have **no direct filesystem access**. You are **forbidden** from using any tools other than the RepoPrompt MCP tools listed above. Specifically:
+
+            - **NO terminal/bash commands** — you cannot execute shell commands or scripts
+            - **NO built-in file operations** — you have no native filesystem access
+            - **NO direct path manipulation** — you cannot navigate directories yourself
+
+            The **only way** to complete your task is through the RepoPrompt MCP tools (`manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `get_code_structure`, `file_search`, `read_file`, `git`). These tools provide complete access to the user's project—attempting to use any other approach will fail.
+
+            """
+        } else {
+            ""
+        }
 
         // RunID instruction removed — routing is handled automatically by the MCP connection layer
         let runIDInstruction = ""
 
-        // Codex-specific late reminder (succinct, in anti-patterns section)
-        let codexLateReminder = agentKind == .codexExec ? """
-        - 🚫 **CRITICAL:** Attempting to use terminal, bash, or any non-MCP tools—you have no filesystem access outside MCP tools
-        """ : ""
+        // Late reminder (succinct, in anti-patterns section)
+        let lateToolReminder = switch agentKind {
+        case .antigravity:
+            "- 🚫 **CRITICAL:** Attempting to use terminal, bash, or any non-MCP tools. Use only RepoPrompt MCP tools."
+        case .codexExec:
+            "- 🚫 **CRITICAL:** Attempting to use terminal, bash, or any non-MCP tools—you have no filesystem access outside MCP tools"
+        default:
+            ""
+        }
 
         // Clarifying questions guidance (only when enabled)
         let clarifyingQuestionsGuidance = allowClarifyingQuestions ? """
@@ -466,7 +484,7 @@ class SystemPromptService {
 
         **Available tools:** `manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `get_code_structure`, `file_search`, `read_file`, `git`\(askUserTool).
         Do **not** perform implementation or code edits.\(geminiToolNote)
-        \(codexEarlyWarning)\(runIDInstruction)
+        \(earlyToolWarning)\(runIDInstruction)
 
         **Core Principles**
         - **The next model is isolated:** They see only what you select, nothing more
@@ -602,7 +620,7 @@ class SystemPromptService {
         - 🚫 Forgetting to execute the final selection
         \(handoffAntiPattern)
         - 🚫 Implementing the task after setting the context and handoff prompt without explicit user approval
-        \(codexLateReminder)
+        \(lateToolReminder)
 
         Remember: You are the scout who maps the territory. The next model depends entirely on your file curation and the clarifying prompt you leave behind. Don't solve the problem—provide complete context so the next model can explore and choose their own solution approach.
         """
@@ -806,7 +824,10 @@ class SystemPromptService {
             ? "- For codebase structure, use `get_file_tree`, `file_search`, and targeted `RepoPrompt__read_file`; Code Maps are globally disabled."
             : "- For codebase structure, prefer `get_file_tree` and `get_code_structure`."
 
-        let codexToolPriorityGuidance = agentKind == .codexExec ? """
+        let outsideRootGuidance = agentKind == .antigravity
+            ? "Use native tools outside loaded roots only when the user has authorized that work."
+            : "Native tools are appropriate when you must interact with a file outside the loaded roots for some other reason."
+        let toolPriorityGuidance = (agentKind == .codexExec || agentKind == .antigravity) ? """
 
         **Tool Priorities**
         - Prefer RepoPrompt MCP tools over shell or built-in filesystem operations whenever RepoPrompt can handle the task.
@@ -819,7 +840,7 @@ class SystemPromptService {
         - For direct edits, prefer `apply_edits`.
         - For create, move, rename, or delete operations, prefer `file_actions`.
         - When a `/skill` invocation expands into the current message, treat that embedded skill content as already-provided context instead of re-reading the skill file.
-        - Native tools are appropriate when you must interact with a file outside the loaded roots for some other reason.
+        - \(outsideRootGuidance)
         - If a shell or native tool is available, treat it as a fallback for outside-root access or genuine gaps in RepoPrompt tooling, not the default path.
         """ : ""
 
@@ -909,13 +930,16 @@ class SystemPromptService {
         - `manage_selection` - Curate the file selection used by all tools
         - `prompt` - Get or modify the shared prompt; export context
         - `workspace_context` - Get a combined workspace snapshot (prompt + selection + tokens)
+        - If `context_builder` is available, its plan, question, and review responses require a configured Oracle model or an exposed compatible Model Preset. If Oracle is unavailable, gather context with `context_builder` without a `response_type` and continue the analysis yourself.
         - `ask_oracle` - Consult a second AI for planning, review, or questions. File reads are tracked so the Oracle knows what you see. Prefer one long-running chat (`new_chat:false`) within the current Agent run; chats are tied to the run that created them, which can change (for example after Stop, Clear chat, or an app relaunch).
         - `oracle_chat_log` - Legacy reads return recent Oracle conversation messages from the current Agent run's chats, for example to recover context after compaction. \(OracleBackgroundContract.promptQualification)
 
         \(agentDelegationSection)
 
         *User Interaction:*
-        - `ask_user` - Ask the user a question when you need clarification\(setStatusInList)\(codexToolPriorityGuidance)\(progressUpdatesGuidance)
+        - `ask_user` - Ask the user a question when you need clarification\(setStatusInList)\(toolPriorityGuidance)\(progressUpdatesGuidance)
+
+        \(AgentModePrompts.Fragments.worktreePlacementPolicy())
 
         **Workflow Guidance**\(sessionStartGuidance)
 

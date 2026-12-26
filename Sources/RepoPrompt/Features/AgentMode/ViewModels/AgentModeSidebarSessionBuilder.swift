@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -265,7 +266,10 @@ struct AgentModeSidebarSessionBuilder {
             hasUnknownConversationContent: entry.hasUnknownConversationContent,
             isMCPOriginated: entry.isMCPOriginated,
             worktreeBindingSummaries: entry.worktreeBindingSummaries,
-            activeWorktreeMergeSummaries: entry.activeWorktreeMergeSummaries
+            activeWorktreeMergeSummaries: entry.activeWorktreeMergeSummaries,
+            originWorkflowID: entry.originWorkflowID,
+            originWorkflowDisplayName: entry.originWorkflowDisplayName,
+            lastRunStartedAt: entry.lastRunStartedAt
         )
     }
 
@@ -342,6 +346,7 @@ struct AgentModeSidebarSessionBuilder {
             lastUserMessageAt: lastUserMessageAt,
             activityDate: activityDate,
             isPinned: tab.isPinned,
+            color: tab.sessionColor,
             sessionID: resolvedSessionID,
             canStash: canStash,
             parentSessionID: resolvedParentSessionID,
@@ -826,6 +831,7 @@ struct AgentModeSidebarSessionBuilder {
             lastUserMessageAt: session.lastUserMessageAt,
             activityDate: session.activityDate,
             isPinned: session.isPinned,
+            color: session.color,
             sessionID: session.sessionID,
             canStash: session.canStash,
             parentSessionID: session.parentSessionID,

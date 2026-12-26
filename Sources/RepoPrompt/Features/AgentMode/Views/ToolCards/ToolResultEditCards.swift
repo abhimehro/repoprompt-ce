@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptFileSystem
+import RepoPromptMCPToolOutput
 import SwiftUI
 
 private struct EditCardJSONCacheKey: Equatable {
@@ -27,20 +28,27 @@ private extension View {
 struct ApplyEditsResultCard: View {
     let item: AgentChatItem
     let isMostRecentEdit: Bool
-    @State private var isExpanded: Bool
+    @AgentTranscriptDisclosure private var isExpanded: Bool
     @State private var cachedPresentation: Presentation?
     private static let legacySummaryDiffScanByteThreshold = 24000
 
     init(item: AgentChatItem, isMostRecentEdit: Bool = true) {
         self.item = item
         self.isMostRecentEdit = isMostRecentEdit
-        _isExpanded = State(initialValue: Self.shouldAutoExpandInitially(item: item, isMostRecentEdit: isMostRecentEdit))
-        _cachedPresentation = State(initialValue: nil)
+        let initialPresentation = Self.buildPresentation(for: item)
+        _isExpanded = AgentTranscriptDisclosure(
+            wrappedValue: Self.shouldAutoExpandInitially(item: item, isMostRecentEdit: isMostRecentEdit, dto: initialPresentation.dto),
+            "ApplyEditsResultCard"
+        )
+        _cachedPresentation = State(initialValue: initialPresentation)
     }
 
-    private static func shouldAutoExpandInitially(item: AgentChatItem, isMostRecentEdit: Bool) -> Bool {
+    private static func shouldAutoExpandInitially(
+        item: AgentChatItem,
+        isMostRecentEdit: Bool,
+        dto: ToolResultDTOs.EditSummary?
+    ) -> Bool {
         guard isMostRecentEdit else { return false }
-        let dto = ToolJSON.decode(ToolResultDTOs.EditSummary.self, from: item.toolResultJSON)
         // Keep the most recent live apply_edits card openable when it carries an in-memory
         // compact preview diff, even if the payload is otherwise summary-oriented.
         if hasCompactDisplayDiff(dto) {
@@ -68,10 +76,14 @@ struct ApplyEditsResultCard: View {
     }
 
     private func buildPresentation() -> Presentation {
+        Self.buildPresentation(for: item)
+    }
+
+    private static func buildPresentation(for item: AgentChatItem) -> Presentation {
         let dto = ToolJSON.decode(ToolResultDTOs.EditSummary.self, from: item.toolResultJSON)
         let args = ToolJSON.decodeArgs(ToolArgsDTOs.ApplyEditsArgs.self, from: item.toolArgsJSON)
-        let displayDiff = Self.resolvedDisplayDiff(from: dto)
-        let status = resolvedStatus(from: dto)
+        let displayDiff = dto?.displayUnifiedDiff
+        let status = resolvedStatus(for: item, from: dto)
         return Presentation(
             dto: dto,
             displayDiff: displayDiff,
@@ -82,18 +94,11 @@ struct ApplyEditsResultCard: View {
         )
     }
 
-    private static func resolvedDisplayDiff(from dto: ToolResultDTOs.EditSummary?) -> String? {
-        guard let dto else { return nil }
-        if let diff = dto.cardUnifiedDiff, !diff.isEmpty { return diff }
-        if let diff = dto.unifiedDiff, !diff.isEmpty { return diff }
-        return nil
-    }
-
     private static func hasCompactDisplayDiff(_ dto: ToolResultDTOs.EditSummary?) -> Bool {
-        resolvedDisplayDiff(from: dto)?.isEmpty == false
+        dto?.displayUnifiedDiff != nil
     }
 
-    private func buildSummary(dto: ToolResultDTOs.EditSummary?, diff: String?, path: String?) -> String {
+    private static func buildSummary(dto: ToolResultDTOs.EditSummary?, diff: String?, path: String?) -> String {
         var parts: [String] = []
         if let path {
             parts.append(fileName(from: path))
@@ -107,7 +112,7 @@ struct ApplyEditsResultCard: View {
         return parts.joined(separator: " • ")
     }
 
-    private func lineChangeFragment(dto: ToolResultDTOs.EditSummary, diff: String?) -> String? {
+    private static func lineChangeFragment(dto: ToolResultDTOs.EditSummary, diff: String?) -> String? {
         if dto.addedLines != nil || dto.deletedLines != nil {
             let addedLines = dto.addedLines ?? 0
             let deletedLines = dto.deletedLines ?? 0
@@ -124,7 +129,7 @@ struct ApplyEditsResultCard: View {
         return nil
     }
 
-    private func resolvedApplyEditsRenderMode(dto: ToolResultDTOs.EditSummary?, displayDiff: String?) -> AgentToolCardRenderMode {
+    private static func resolvedApplyEditsRenderMode(dto: ToolResultDTOs.EditSummary?, displayDiff: String?) -> AgentToolCardRenderMode {
         if displayDiff?.isEmpty == false {
             return .diffPreview
         }
@@ -134,7 +139,7 @@ struct ApplyEditsResultCard: View {
         return .markdownFallback
     }
 
-    private func resolvedStatus(from dto: ToolResultDTOs.EditSummary?) -> ToolCardStatus {
+    private static func resolvedStatus(for item: AgentChatItem, from dto: ToolResultDTOs.EditSummary?) -> ToolCardStatus {
         if item.toolIsError == true { return .failure }
         if let dto {
             switch dto.status.lowercased() {
@@ -148,8 +153,8 @@ struct ApplyEditsResultCard: View {
         return ToolResultStatusResolver.resolve(toolIsError: item.toolIsError, raw: item.toolResultJSON, fallback: .neutral)
     }
 
-    private func countDiffLinesIfCheap(_ diff: String) -> (adds: Int, dels: Int)? {
-        guard diff.utf8.count <= Self.legacySummaryDiffScanByteThreshold else { return nil }
+    private static func countDiffLinesIfCheap(_ diff: String) -> (adds: Int, dels: Int)? {
+        guard diff.utf8.count <= legacySummaryDiffScanByteThreshold else { return nil }
         var adds = 0
         var dels = 0
         for line in diff.components(separatedBy: "\n") {
@@ -203,8 +208,15 @@ struct ApplyEditsResultCard: View {
                 ToolMarkdownExpandedContent(item: item)
             }
         }
-        .updatingEditCardPresentation(key: presentationCacheKey, isMostRecentEdit: isMostRecentEdit, isExpanded: $isExpanded) {
+        .onChange(of: presentationCacheKey) { _, _ in
             cachedPresentation = buildPresentation()
+        }
+        .onChange(of: isMostRecentEdit) { _, isMostRecent in
+            if !isMostRecent, isExpanded {
+                performAgentToolCardExpansionStateUpdateWithoutAnimation {
+                    _isExpanded.automaticBinding.wrappedValue = false
+                }
+            }
         }
     }
 }
@@ -344,16 +356,16 @@ struct CursorNativeEditResultPresentation: Equatable {
 struct CursorNativeEditResultCard: View {
     let item: AgentChatItem
     let isMostRecentEdit: Bool
-    @State private var isExpanded: Bool
+    @AgentTranscriptDisclosure private var isExpanded: Bool
     @State private var cachedPresentation: CursorNativeEditResultPresentation?
 
     init(item: AgentChatItem, isMostRecentEdit: Bool = true) {
         self.item = item
         self.isMostRecentEdit = isMostRecentEdit
-        _isExpanded = State(initialValue: CursorNativeEditResultPresentation.shouldAutoExpandInitially(
+        _isExpanded = AgentTranscriptDisclosure(wrappedValue: CursorNativeEditResultPresentation.shouldAutoExpandInitially(
             item: item,
             isMostRecentEdit: isMostRecentEdit
-        ))
+        ), "CursorNativeEditResultCard")
         _cachedPresentation = State(initialValue: nil)
     }
 
@@ -409,7 +421,7 @@ struct CursorNativeEditResultCard: View {
                 }
             }
         }
-        .updatingEditCardPresentation(key: presentationCacheKey, isMostRecentEdit: isMostRecentEdit, isExpanded: $isExpanded) {
+        .updatingEditCardPresentation(key: presentationCacheKey, isMostRecentEdit: isMostRecentEdit, isExpanded: _isExpanded.automaticBinding) {
             cachedPresentation = CursorNativeEditResultPresentation.build(for: item)
         }
     }
@@ -418,13 +430,13 @@ struct CursorNativeEditResultCard: View {
 struct ApplyPatchResultCard: View {
     let item: AgentChatItem
     let isMostRecentEdit: Bool
-    @State private var isExpanded: Bool
+    @AgentTranscriptDisclosure private var isExpanded: Bool
     @State private var cachedPresentation: Presentation?
 
     init(item: AgentChatItem, isMostRecentEdit: Bool = true) {
         self.item = item
         self.isMostRecentEdit = isMostRecentEdit
-        _isExpanded = State(initialValue: Self.shouldAutoExpandInitially(item: item, isMostRecentEdit: isMostRecentEdit))
+        _isExpanded = AgentTranscriptDisclosure(wrappedValue: Self.shouldAutoExpandInitially(item: item, isMostRecentEdit: isMostRecentEdit), "ApplyPatchResultCard")
         _cachedPresentation = State(initialValue: nil)
     }
 
@@ -581,7 +593,7 @@ struct ApplyPatchResultCard: View {
                 ToolMarkdownExpandedContent(item: item)
             }
         }
-        .updatingEditCardPresentation(key: presentationCacheKey, isMostRecentEdit: isMostRecentEdit, isExpanded: $isExpanded) {
+        .updatingEditCardPresentation(key: presentationCacheKey, isMostRecentEdit: isMostRecentEdit, isExpanded: _isExpanded.automaticBinding) {
             cachedPresentation = buildPresentation()
         }
     }

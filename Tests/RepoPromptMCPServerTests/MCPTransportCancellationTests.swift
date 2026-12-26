@@ -37,7 +37,7 @@ final class UnixSocketMCPTransportCancellationTests: XCTestCase {
             if params.name == "unrelated" {
                 unrelatedEntered.fulfill()
                 await unrelated.wait()
-                return .init(content: [.text("unrelated-result")])
+                return .init(content: [.text(text: "unrelated-result", annotations: nil, _meta: nil)])
             }
             return try await withTaskCancellationHandler {
                 entered.fulfill()
@@ -45,7 +45,7 @@ final class UnixSocketMCPTransportCancellationTests: XCTestCase {
                 if customError {
                     throw CancelledByClient()
                 }
-                return .init(content: [.text("late-cancelled-result")])
+                return .init(content: [.text(text: "late-cancelled-result", annotations: nil, _meta: nil)])
             } onCancel: {
                 cancelled.fulfill()
             }
@@ -82,7 +82,9 @@ final class UnixSocketMCPTransportCancellationTests: XCTestCase {
             let preparedSentinel = try await ledger.prepare(frame: sentinel, direction: .clientToServer, now: 32)
             try await ledger.commit(preparedSentinel, now: 32)
             try write(sentinel, to: peer)
-            let replies = try await Task.detached { try Self.readThroughSentinel(from: peer) }.value
+            let replies = try await Task.detached { @Sendable [peer] in
+                try UnixSocketMCPTransportCancellationTests.readThroughSentinel(from: peer)
+            }.value
             XCTAssertFalse(replies.contains { reply in
                 JSONRPCBridgeFrameInspector.inspectPermissively(reply, direction: .serverToClient)
                     .contains { $0.id == .number(7) }

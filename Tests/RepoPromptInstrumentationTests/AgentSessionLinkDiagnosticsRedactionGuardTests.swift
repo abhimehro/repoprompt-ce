@@ -7,12 +7,11 @@ import XCTest
 /// republish that content, unredacted, into a log file that the sanitizer never sees and that no
 /// response-shape test inspects.
 ///
-/// The shipped surface emits none of these facilities, so this guard pins that property rather than
-/// trying to prove that some future log line happens to be redacted. If a diagnostic is genuinely
+/// The lane refusal diagnostic below is the only allowed use of these facilities. If another diagnostic is genuinely
 /// needed here, add it deliberately and extend this test with the exact allowed call and the reason
 /// its arguments cannot carry overseen content.
 ///
-/// One facility is deliberately allowed: the debug-only, opt-in `WorkspaceRestorePerfLog` shared with
+/// The debug-only, opt-in `WorkspaceRestorePerfLog` is also allowed. It is shared with
 /// window/workspace restore. Its oversight call sites are compiled behind `#if DEBUG` and pass only
 /// enum-like outcome labels, counts, window IDs, and `shortID` identifier prefixes — never a
 /// transcript item, a session or workspace name, a delivered message, a worktree/backup path, or a
@@ -39,18 +38,20 @@ final class AgentSessionLinkDiagnosticsRedactionGuardTests: XCTestCase {
         "mcpRoutingInternalDebugLog"
     ]
 
-    /// Directory whose entire contents are session-link owned, so files added later are guarded
-    /// automatically instead of silently escaping this test.
-    private static let guardedDirectory = "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks"
+    /// Directories whose entire contents are session-link owned, including future files.
+    private static let guardedDirectories = [
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks",
+        "Sources/RepoPromptAgentRuntime/SessionLinks"
+    ]
 
-    /// Session-link files that live outside the guarded directory.
+    /// Session-link files that live outside the guarded directories.
     private static let guardedFiles = [
         "Sources/RepoPromptDomainRuntime/DomainAgentSessionLinkAuthority.swift",
         "Sources/RepoPromptDomainRuntime/DomainAgentSessionLinkModels.swift",
         "Sources/RepoPromptDomainRuntime/DomainAgentSessionOperationAuthorizer.swift",
         "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSessionLinkMCPToolService.swift",
         "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSessionTargetOperationGuard.swift",
-        "Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentSessionLinkPrompts.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Prompts/SystemPromptService+SessionLinks.swift",
         "Sources/RepoPrompt/App/WindowStatesManager+AgentSessionLinks.swift",
         "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentMonitorPillModels.swift",
         "Sources/RepoPrompt/Features/AgentMode/Views/Components/AgentMonitorPill.swift"
@@ -63,7 +64,25 @@ final class AgentSessionLinkDiagnosticsRedactionGuardTests: XCTestCase {
 
         var violations: [String] = []
         for url in sources {
-            let code = try Self.strippingComments(String(contentsOf: url, encoding: .utf8))
+            var code = try Self.strippingComments(String(contentsOf: url, encoding: .utf8))
+            if RepoRoot.relativePath(for: url, relativeTo: root) ==
+                "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLaneModelRefusalDiagnostic.swift"
+            {
+                // Only the two closed categories can reach this sink. Keep scanning every other call.
+                let allowed = #"""
+                    static func record(
+                        stage: Stage, reason: Reason,
+                        emit: (String) -> Void = { os_log("%{public}@", log: log, type: .default, $0) }
+                    ) {
+                        emit("Lane model refused stage=\(stage.rawValue) reason=\(reason.code)")
+                    }
+                """#
+                if let range = code.range(of: allowed) {
+                    code.removeSubrange(range)
+                } else {
+                    XCTFail("Review the lane refusal diagnostic for content safety before changing its log format")
+                }
+            }
             for call in Self.forbiddenCalls where Self.containsCall(call, in: code) {
                 violations.append("\(RepoRoot.relativePath(for: url, relativeTo: root)) calls \(call)(")
             }
@@ -79,17 +98,18 @@ final class AgentSessionLinkDiagnosticsRedactionGuardTests: XCTestCase {
         )
     }
 
-    /// The guarded directory must actually be the session-link implementation, so a rename that
-    /// empties it fails loudly instead of turning the whole guard into a no-op.
+    /// A rename must fail loudly when it leaves an old guarded path.
     func testGuardedPathsAllExist() throws {
         let root = try RepoRoot.url()
-        var isDirectory: ObjCBool = false
-        let directory = root.appendingPathComponent(Self.guardedDirectory, isDirectory: true)
-        XCTAssertTrue(
-            FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory)
-                && isDirectory.boolValue,
-            "missing guarded directory \(Self.guardedDirectory)"
-        )
+        for path in Self.guardedDirectories {
+            var isDirectory: ObjCBool = false
+            let directory = root.appendingPathComponent(path, isDirectory: true)
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory)
+                    && isDirectory.boolValue,
+                "missing guarded directory \(path)"
+            )
+        }
         for path in Self.guardedFiles {
             XCTAssertTrue(
                 FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path),
@@ -101,13 +121,14 @@ final class AgentSessionLinkDiagnosticsRedactionGuardTests: XCTestCase {
     // MARK: - Helpers
 
     private func guardedSourceURLs(root: URL) throws -> [URL] {
-        let directory = root.appendingPathComponent(Self.guardedDirectory, isDirectory: true)
-        let contents = try FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil
-        )
-        let inDirectory = contents.filter { $0.pathExtension == "swift" }
-        return inDirectory + Self.guardedFiles.map { root.appendingPathComponent($0) }
+        let inDirectories = try Self.guardedDirectories.flatMap { path in
+            let directory = root.appendingPathComponent(path, isDirectory: true)
+            return try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: nil
+            ).filter { $0.pathExtension == "swift" }
+        }
+        return inDirectories + Self.guardedFiles.map { root.appendingPathComponent($0) }
     }
 
     /// Removes whole-line `//` comments so prose such as "never print the message body" cannot trip

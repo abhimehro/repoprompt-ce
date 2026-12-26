@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // Presentation models for the oversight dashboard and its toolbar pill.
@@ -223,12 +224,12 @@ enum AgentMonitorAutoWakeCopy {
     static let tooltip = """
     When on, updates from every lane can start a turn for this agent, no more often than the limit \
     below. When off, only lanes you select individually can; other updates wait for its next turn. \
-    A lane that asks for attention wakes it either way.
+    A lane that asks for attention or waits for your input wakes it either way.
     """
     static let accessibilityLabel = "Auto-wake on overseen lane updates"
     static let accessibilityHint = """
     Lets updates from every lane start turns for this agent; when off, only individually selected lanes \
-    can. Attention requests wake it either way.
+    can. Attention requests and lanes waiting for your input wake it either way.
     """
     static let unavailableMessage = "That Agent session is no longer active."
     static let loadingReason = "This Agent session is still loading."
@@ -255,6 +256,7 @@ enum AgentMonitorWakeNowRefusal: Equatable {
     case sessionBusy
     /// The provider context cannot carry a lane supplement right now.
     case notReady
+    case claudeSizeFailure
 
     /// Shown in the dashboard's existing observer-control message area, and as the button tooltip.
     var message: String {
@@ -269,6 +271,8 @@ enum AgentMonitorWakeNowRefusal: Equatable {
             "This session is busy. Try again when its current turn finishes."
         case .notReady:
             "This session can’t carry an update right now."
+        case .claudeSizeFailure:
+            "Auto-wake is paused after Claude hit a size limit. See the last turn’s error for next steps."
         }
     }
 }
@@ -426,15 +430,16 @@ struct AgentMonitorPendingUpdates: Equatable {
 }
 
 enum AgentMonitorPeriodicWakeCopy {
-    static let label = "Wake after being idle for:"
+    static let label = "Keep-alive interval"
     static let intervalLabel = "Periodic wake interval"
-    static let tooltip = """
-    While overseeing another session, wake after this much idle time, even without updates. \
-    Each wake uses a model turn and only follows prior user instructions.
-    """
+    static let title = "Keep-alive"
+    static let oversightOnly = "On while overseeing"
+    static let enableStandalone = "Allow without oversight"
+    static let spend = "Each idle wake uses a model turn and may incur provider charges."
+    static let unavailable = "Keep-alive is unavailable for this chat."
 
     static func optionLabel(seconds: Int) -> String {
-        "\(seconds / 60) min"
+        seconds >= 3600 ? "\(seconds / 3600)h" : "\(seconds / 60) min"
     }
 }
 
@@ -679,18 +684,18 @@ enum AgentMonitorAutoWakeSnoozeCopy {
         return "Expires today at \(time)."
     }
 
-    static func minutes(forSeconds seconds: Int) -> Int {
-        max(1, seconds / 60)
+    static func durationLabel(seconds: Int) -> String {
+        AgentMonitorPeriodicWakeCopy.optionLabel(seconds: seconds)
     }
 
     static func setOptionLabel(seconds: Int) -> String {
-        "Snooze for \(minutes(forSeconds: seconds)) minutes"
+        "Snooze for \(durationLabel(seconds: seconds))"
     }
 
     /// `at least`, because the server keeps the later of the two deadlines: the horizon the user
     /// picks is a floor, never a replacement.
     static func extendOptionLabel(seconds: Int) -> String {
-        "Extend to at least \(minutes(forSeconds: seconds)) minutes from now"
+        "Extend to at least \(durationLabel(seconds: seconds)) from now"
     }
 
     /// The offers worth showing: everything when nothing is snoozed, and only the horizons that
@@ -709,10 +714,18 @@ enum AgentMonitorAutoWakeSnoozeCopy {
         seconds: Int,
         isExtension: Bool
     ) -> String {
-        isExtension
+        let duration: String
+        if seconds >= 3600 {
+            let hours = seconds / 3600
+            duration = "\(hours) \(hours == 1 ? "hour" : "hours")"
+        } else {
+            let minutes = max(1, seconds / 60)
+            duration = "\(minutes) \(minutes == 1 ? "minute" : "minutes")"
+        }
+        return isExtension
             ? "Extend status Auto-wake snooze for \(displayName) to at least "
-            + "\(minutes(forSeconds: seconds)) minutes from now"
-            : "Snooze status Auto-wake for \(displayName) for \(minutes(forSeconds: seconds)) minutes"
+            + "\(duration) from now"
+            : "Snooze status Auto-wake for \(displayName) for \(duration)"
     }
 
     static func menuAccessibilityLabel(displayName: String) -> String {
@@ -855,35 +868,6 @@ enum AgentMonitorActivityFormatter {
 }
 
 // MARK: - Location and detail line
-
-/// Resolves the **UI-only** execution-location label carried by one oversight row.
-///
-/// A session bound to a worktree on its primary root names that worktree. A session with no
-/// primary-root worktree binding — including one bound only to a secondary root — produces no
-/// indicator at all, and an empty slot in the detail line is indistinguishable from "location
-/// unknown" — which is the exact question this popover exists to answer for a user working across
-/// many windows. It therefore falls back to the workspace name
-/// qualified with `(main)`: the workspace name is what distinguishes rows across windows and
-/// workspaces, and the qualifier keeps it from reading as a worktree that does not exist.
-///
-/// Resolved in the endpoint's **own** window, so a row describing another window names that window's
-/// workspace rather than the viewer's. Like every other location value on this surface it is UI only
-/// and never enters an agent-facing snapshot, inventory, or prompt.
-enum AgentMonitorLocationLabelFormatter {
-    static func label(worktreeLabel: String?, workspaceName: String?) -> String {
-        if let worktree = worktreeLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !worktree.isEmpty
-        {
-            return worktree
-        }
-        guard let workspace = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !workspace.isEmpty
-        else {
-            return "main"
-        }
-        return "\(workspace) (main)"
-    }
-}
 
 /// Builds supporting preview, inbound, and non-layout detail lines.
 ///
@@ -1672,171 +1656,11 @@ struct AgentMonitorResolvedPreview: Equatable {
 
 // MARK: - Durable persistence copy
 
-/// User-facing copy for durable oversight persistence.
-///
-/// Deliberately free of session names, UUIDs, backup paths, and internal reasons: these strings are
-/// rendered next to a control the user just used, and the only actionable content is what they can
-/// do about it.
-enum AgentSessionOversightPersistenceCopy {
-    static let loading = "Saved oversight links are still loading."
-    static let suppressedLaunch = "Saved oversight links are unavailable in this launch mode."
-    static let autoRestoreDisabled = "Saved oversight links will remain dormant while window restoration is turned off."
-    static let futureSchema = "Saved continuity uses a newer format and was preserved. Current approved links still work; use a compatible version to recover those saved records."
-    static let unreadable = "Saved link continuity could not open. Existing data is preserved and current approved links still work. Check local storage permissions and disk space, then retry saving."
-    static let quarantined = "Legacy link data could not be decoded and remains preserved for recovery; no unknown authority was activated."
-    static let terminalRestorationSummary = "Some saved oversight links couldn’t be restored. They were kept for a later launch."
-    static let deletedRestorationSummary = "Saved oversight links for deleted sessions were removed."
-    static let duplicateWaiting = "Some saved oversight links are waiting because a session is open in more than one window. Close the extra window to let RepoPrompt reconsider restoration."
-    static let addWriteFailed = "Live oversight and continuity saving have separate results. This change is not saved; check disk space and storage permissions, then retry saving."
-    static let addCompensationFailed = "Oversight didn’t start, and RepoPrompt couldn’t clear its saved request. It won’t retry again this launch; check disk space and permissions before relaunching."
-    static let stopWriteFailed = "Saved link removal is pending or failed. The live unlink result is separate; check disk space and storage permissions, then retry saving."
-    static let automaticCleanupFailed = "Oversight ended, but RepoPrompt couldn’t update saved oversight links. It may be restored after relaunch."
-    static let shutdownBeforeInsert = "RepoPrompt is shutting down, so oversight wasn’t changed."
-    static let shutdownAfterInsert = "RepoPrompt is shutting down. Oversight wasn’t started, but its saved request can be reconsidered next launch."
-
-    static func message(for reason: AgentSessionOversightPersistenceBlockReason) -> String {
-        switch reason {
-        case .unsupportedFutureSchema:
-            futureSchema
-        // A preserved oversized or over-long file reads to the user exactly like an unreadable one:
-        // RepoPrompt kept the file and refuses to change it. Naming the limit would be diagnostics,
-        // not something they can act on.
-        case .unreadable, .fileTooLarge, .tooManyRows:
-            unreadable
-        }
-    }
-}
-
-// MARK: - Persistence presentation
-
-/// One bounded, dismissible app-level warning about durable oversight state.
-///
-/// Identifiers are runtime-stable strings derived from the *kind* of warning, never from a session
-/// name or UUID: these strings are rendered in every window, and the whole point of the aggregate
-/// surface is that it says nothing about which sessions were involved.
-struct AgentSessionOversightWarning: Equatable, Identifiable {
-    let id: String
-    let message: String
-}
-
-/// Process-wide durable-oversight state, overlaid onto every window's Oversee props.
-///
-/// The bridge owns exactly one of these and broadcasts it; a tab with no links at all still has to
-/// render it, because "saved oversight links can’t be changed" is precisely the state in which the
-/// user is about to try to create their first one.
-struct AgentSessionOversightPersistencePresentation: Equatable {
-    enum Availability: Equatable {
-        /// The launch load has not settled yet.
-        case loading
-        /// The store is readable and writable, and automatic restore ran.
-        case ready
-        /// Readable and writable, but window restoration is off so saved intent stays dormant.
-        case dormant
-        /// Deterministic or persistence-suppressed launch: no production file I/O at all.
-        case suppressed
-        /// Live changes are usable while their continuity transactions are queued.
-        case saving
-        /// Continuity failed; live user decisions remain usable.
-        case blocked(String)
-    }
-
-    /// Cap and dedupe are both deliberate: a repeated disk failure must not turn the popover into a
-    /// log, and five is already more than a user can act on at once.
-    static let maxWarnings = 5
-
-    var availability: Availability
-    var warnings: [AgentSessionOversightWarning]
-    /// A token-qualified cleanup that failed to write. Surfaces **Retry saving**, which is one of the
-    /// few permitted retry triggers — ordinary topology events never retry disk cleanup.
-    var hasPendingCleanupRetry: Bool
-
-    init(
-        availability: Availability = .loading,
-        warnings: [AgentSessionOversightWarning] = [],
-        hasPendingCleanupRetry: Bool = false
-    ) {
-        self.availability = availability
-        self.warnings = warnings
-        self.hasPendingCleanupRetry = hasPendingCleanupRetry
-    }
-
-    /// Neutral value for a process with no durable layer installed (focused tests, headless runs).
-    ///
-    /// Deliberately `.ready` rather than `.loading`: with no store there is nothing to wait for, and
-    /// reporting “still loading” forever would disable Add in every context that never wanted
-    /// persistence in the first place.
-    static let noDurableLayer = AgentSessionOversightPersistencePresentation(availability: .ready)
-
-    /// Why Add must stay disabled for persistence reasons, or `nil`.
-    ///
-    /// Continuity diagnostics never override actual caller/endpoint eligibility.
-    var addBlockerMessage: String? {
-        nil // Continuity cannot veto an explicit current-session user decision.
-    }
-
-    /// Informational line rendered even when Add is permitted.
-    var noticeMessage: String? {
-        switch availability {
-        case .loading: "Saved link continuity is opening; new explicit live links remain usable."
-        case .ready: nil
-        case .dormant: AgentSessionOversightPersistenceCopy.autoRestoreDisabled
-        case .suppressed: "Continuity saving is disabled for this launch; live links are process-local."
-        case .saving: "Live changes apply now; continuity saving is pending."
-        case let .blocked(message): message + " New explicit live links remain usable; saving will retry."
-        }
-    }
-
-    /// Appends a warning under the cap, collapsing an existing entry with the same identity.
-    ///
-    /// Returns `false` when nothing changed, so a caller can skip a broadcast that would repaint
-    /// every window for an identical value.
-    @discardableResult
-    mutating func appendWarning(id: String, message: String) -> Bool {
-        if let existing = warnings.first(where: { $0.id == id }), existing.message == message {
-            return false
-        }
-        warnings.removeAll { $0.id == id }
-        warnings.append(AgentSessionOversightWarning(id: id, message: message))
-        if warnings.count > Self.maxWarnings {
-            // Oldest first: the newest failure is the one the user is currently reacting to.
-            warnings.removeFirst(warnings.count - Self.maxWarnings)
-        }
-        return true
-    }
-
-    @discardableResult
-    mutating func dismissWarnings(ids: Set<String>) -> Bool {
-        guard warnings.contains(where: { ids.contains($0.id) }) else { return false }
-        warnings.removeAll { ids.contains($0.id) }
-        return true
-    }
-}
-
-/// Stable warning identities. Kept as an enum so the dedupe key can never drift from the copy.
-enum AgentSessionOversightWarningID {
-    static let quarantined = "oversight.persistence.quarantined"
-    static let terminalRestoration = "oversight.persistence.terminalRestoration"
-    static let deletedRestoration = "oversight.persistence.deletedRestoration"
-    static let duplicateWaiting = "oversight.persistence.duplicateWaiting"
-    static let cleanupFailed = "oversight.persistence.cleanupFailed"
-    static let compensationFailed = "oversight.persistence.compensationFailed"
-}
-
-/// Outcome of stopping one oversight row.
-///
-/// Distinguishes "the link is gone" from "it was already gone" from "nothing changed, and here is
-/// why": a Stop that could not commit its durable removal must never render as success, because the
-/// link is still live and will still be restored next launch.
-enum AgentMonitorStopOutcome: Equatable {
-    case stopped
-    case alreadyStopped
-    case failed(message: String)
-
-    var failureMessage: String? {
-        guard case let .failed(message) = self else { return nil }
-        return message
-    }
-}
+// User-facing copy for durable oversight persistence.
+//
+// `AgentSessionOversightPersistenceCopy`, `AgentSessionOversightWarning`,
+// `AgentSessionOversightPersistencePresentation`, `AgentSessionOversightWarningID`,
+// `AgentMonitorStopOutcome`, and `AgentMonitorAddOutcome` live in `RepoPromptAgentRuntime`.
 
 /// Copy and timing for the one-slot, time-bounded recovery offered after a successful Unlink.
 ///
@@ -1873,14 +1697,7 @@ enum AgentMonitorUnlinkUndo {
 }
 
 /// Outcome of the popover's resolve/add flow.
-enum AgentMonitorAddOutcome: Equatable {
-    case added(linkID: UUID, targetSessionID: UUID)
-    /// The exact endpoint pair already has an active link; no second generation is created.
-    case alreadyLinked(linkID: UUID, targetSessionID: UUID)
-    case failed(AgentSessionLinkResolveFailure)
-    /// The authority refused the reservation or activation for a non-resolution reason.
-    case rejected(message: String)
-
+extension AgentMonitorAddOutcome {
     var sidebarActionOutcome: AgentSidebarOversightActionOutcome {
         switch self {
         case .added:
@@ -1891,17 +1708,6 @@ enum AgentMonitorAddOutcome: Equatable {
             .failed(message: failure.uiMessage)
         case let .rejected(message):
             .failed(message: message)
-        }
-    }
-
-    var failureMessage: String? {
-        switch self {
-        case .added, .alreadyLinked:
-            nil
-        case let .failed(failure):
-            failure.uiMessage
-        case let .rejected(message):
-            message
         }
     }
 }

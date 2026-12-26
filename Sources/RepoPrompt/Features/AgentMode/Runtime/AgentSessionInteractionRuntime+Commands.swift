@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -336,8 +337,7 @@ extension AgentSessionInteractionRuntime {
                 }
                 return .permissions(request: request, decision: decision)
             }
-            guard let approval = session.pendingApproval,
-                  approval.id == interactionID
+            guard let approval = session.pendingApproval(matching: interactionID)
             else {
                 throw MCPError.invalidParams("The pending approval no longer matches interaction_id.")
             }
@@ -364,7 +364,7 @@ extension AgentSessionInteractionRuntime {
                     "response must be one of: \(mcpApprovalDecisionLabels(for: approval, session: session, includeAliases: false).joined(separator: ", "))."
                 )
             }
-            guard CodexAgentModeCoordinator.allowsApprovalDecision(decision, request: approval, session: session) else {
+            guard Self.allowsApprovalDecision(decision, request: approval, session: session) else {
                 throw MCPError.invalidParams(
                     "response must be one of: \(mcpApprovalDecisionLabels(for: approval, session: session, includeAliases: false).joined(separator: ", ")). No response was applied."
                 )
@@ -419,7 +419,7 @@ extension AgentSessionInteractionRuntime {
             }
         case let .approval(request, decision):
             guard submitApprovalDecision(command: command, requestID: request.id, decision: decision) else {
-                let current = session.pendingApproval ?? request
+                let current = session.pendingApproval(matching: request.id) ?? session.pendingApproval ?? request
                 throw MCPError.invalidParams(
                     "The approval is unavailable, unsupported, or no longer matches interaction_id. response must be one of: \(mcpApprovalDecisionLabels(for: current, session: session, includeAliases: false).joined(separator: ", ")). No response was applied."
                 )

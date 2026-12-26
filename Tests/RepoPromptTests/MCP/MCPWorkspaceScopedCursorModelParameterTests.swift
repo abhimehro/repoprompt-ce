@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -8,6 +9,7 @@ import RepoPromptSettingsCore
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 @_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptTestSupport
 import XCTest
 
 @MainActor
@@ -883,6 +885,40 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let resumedParameters = try XCTUnwrap(resumed.objectValue?["agent"]?.objectValue?["model_parameters"]?.arrayValue)
         XCTAssertEqual(resumedParameters.compactMap { $0.objectValue?["value"]?.stringValue }, ["low", "false"])
         XCTAssertEqual(resumedParameters.compactMap { $0.objectValue?["base_model"]?.stringValue }, ["grok-4.6", "grok-4.6"])
+    }
+
+    func testPhysicalWorkflowCatalogAndStartUseProspectiveAgentBeforeAllocation() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let window = try await makeWindow(name: "Workflow destination", root: fixture.root)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let catalog = try await makeManageService(window: window).execute(args: ["op": .string("list_workflows")])
+        let workflows = try XCTUnwrap(catalog.objectValue?["workflows"]?.arrayValue)
+        let expectedWorkflowIDs = Set(AgentWorkflowStore.shared.allWorkflows.filter {
+            $0.builtInWorkflow != .oracleExport
+        }.map(\.id))
+        XCTAssertEqual(Set(workflows.compactMap { $0.objectValue?["id"]?.stringValue }), expectedWorkflowIDs)
+        let vm = window.agentModeViewModel
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let before = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
+        let sessions = Set(vm.sessions.keys)
+        let tabs = window.promptManager.currentComposeTabs.map(\.id)
+        let path = fixture.root.appendingPathComponent("unexpected-worktree")
+        do {
+            _ = try await makeRunService(window: window).execute(args: [
+                "op": .string("start"), "message": .string("Refuse before preparing a worktree"),
+                "workflow_name": .string(AgentWorkflow.oracleExport.displayName), "worktree_create": .bool(true),
+                "worktree_path": .string(path.path), "model_id": .string(cursorModelID)
+            ])
+            XCTFail("Unavailable workflow allocated a session")
+        } catch let MCPError.invalidRequest(message) {
+            XCTAssertTrue(message?.contains("prompt") == true, "\(String(describing: message))")
+        }
+        let after = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
+        XCTAssertEqual(Set(before), Set(after))
+        XCTAssertEqual(Set(vm.sessions.keys), sessions)
+        XCTAssertEqual(window.promptManager.currentComposeTabs.map(\.id), tabs)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
     }
 
     func testAgentRunStartRejectsUnknownRuntimeCatalogParameter() async throws {
