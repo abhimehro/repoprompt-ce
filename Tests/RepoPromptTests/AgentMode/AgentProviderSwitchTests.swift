@@ -1,4 +1,5 @@
 import RepoPromptAgentRuntime
+import RepoPromptMCPToolOutput
 #if DEBUG
     import Darwin
     import Foundation
@@ -184,6 +185,14 @@ import RepoPromptAgentRuntime
             }
         }
 
+        @MainActor
+        func testUnresolvedCompactionBlockerSaysWhyAndWhatToDo() {
+            XCTAssertEqual(
+                AgentProviderSwitchPreview.blockerText(AgentSessionLinkSendBlocker.pendingSelfCompact.rawValue),
+                "RepoPrompt can't confirm that this chat's last compaction finished cleanly. Cancel, send a message and wait for the reply, then try again."
+            )
+        }
+
         func testPendingDeliveryCodecAndLightweightHeaderPreservePayloadAndFailClosed() async throws {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -268,18 +277,18 @@ import RepoPromptAgentRuntime
             session.appendItem(cutoff)
             session.pendingHandoff = .init(payload: "carrier", sourceItemID: cutoff.id, providerSwitchDelivery: .ready)
             session.appendItem(.system("Provider changed from source to destination; handover: Full history.", sequenceIndex: 1, recoveryDiagnostic: .init(reason: "providerSwitch", outcome: "applied", text: "boundary")))
-            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+            XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
             let accepted = AgentChatItem.user("same words", sequenceIndex: 2)
             session.appendItem(accepted)
-            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
-            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session, excluding: accepted.id))
+            XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
+            XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session, excluding: accepted.id))
             session.appendItem(.user("same words", sequenceIndex: 3))
-            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session, excluding: accepted.id), "Equal text cannot impersonate the exact current input")
+            XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session, excluding: accepted.id), "Equal text cannot impersonate the exact current input")
             session.pendingHandoff.providerSwitchDelivery = .sending
-            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
-            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session), "Orphan sending Review must refresh genuinely later accepted input too")
+            XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
+            XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session), "Orphan sending Review must refresh genuinely later accepted input too")
             session.pendingHandoff.clearAfterSend()
-            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+            XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
             XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
         }
 

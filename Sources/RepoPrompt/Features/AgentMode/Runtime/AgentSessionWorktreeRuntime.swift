@@ -312,7 +312,9 @@ final class AgentSessionWorktreeRuntime {
             if ownsOrigin() { presentation?.gateChanged(session) }
         }
         func requireCurrent() throws {
-            guard command.isCurrent, resources.isCurrent(), session.worktreeBindings == previousBindings else {
+            guard command.isCurrent, resources.isCurrent(), session.worktreeBindings == previousBindings,
+                  !session.composerState.hasDispatchingTurns, !scope.attachments.hasUnsettledFiles(for: session)
+            else {
                 throw TransitionError.stale
             }
         }
@@ -584,7 +586,7 @@ final class AgentSessionWorktreeRuntime {
               !session.isComposerSubmissionInFlight, !session.isPreparingInitialWorktree,
               ownsExecutionLocationGate || !session.isChangingExecutionLocation,
               !session.mcpFollowUpRunPending, session.pendingSupersedingTurnCompletions == 0,
-              session.pendingInstructions.isEmpty, session.pendingClaudeSteeringInstructions.isEmpty,
+              !session.hasPendingDirectSends, session.pendingInstructions.isEmpty, session.pendingClaudeSteeringInstructions.isEmpty,
               session.pendingACPSteeringInstructions.isEmpty, session.claudeSteeringFlushTask == nil,
               session.acpSteeringFlushTask == nil, session.codexNativeToolLiveness.inFlight.isEmpty,
               session.oversight.pendingAutoWake == nil, !session.selfCompactState.blocksOverseerDelivery,

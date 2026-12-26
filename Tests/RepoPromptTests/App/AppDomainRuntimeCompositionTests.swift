@@ -460,7 +460,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             XCTAssertTrue(host.scope.sessions.isEmpty)
         }
         do {
-            _ = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+            _ = try await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCreateLane(
                 destinationWindowID: host.routeID, workspaceID: working.id, creatorSessionID: creatorID,
                 sessionName: "Unavailable export", selection: selection, workflow: AgentWorkflow.oracleExport.definition,
                 authorizesPublication: { true }
@@ -2341,6 +2341,56 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertNil(session.pendingApproval)
         XCTAssertNotEqual(respondValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.expired.rawValue)
 
+        // Detached respond with wait=true clears the answered approval in the store and blocks until the next prompt.
+        let chainedApprovalA = AgentApprovalRequest(
+            id: UUID(),
+            requestID: .acp("detached-wait-a"),
+            method: "session/request_permission",
+            kind: .commandExecution,
+            threadID: "detached-thread",
+            turnID: "detached-turn",
+            itemID: "detached-item-a",
+            reason: "first detached tool",
+            plainApproveAvailable: true
+        )
+        session.enqueuePendingApproval(chainedApprovalA)
+        session.runState = .waitingForApproval
+        await host.scope.mcp.publishObservedMCPStateChangeNow(for: session)
+
+        let detachedRespondWait = Task { @MainActor in
+            try await runService.executeRespond(args: [
+                "session_id": .string(sessionID.uuidString),
+                "interaction_id": .string(chainedApprovalA.id.uuidString),
+                "response": .string("accept"),
+                "wait": .bool(true),
+                "timeout_seconds": .int(5)
+            ])
+        }
+        defer { detachedRespondWait.cancel() }
+        try await AsyncTestWait.waitUntil("detached respond cleared first approval") {
+            session.pendingApproval == nil && session.runState == .running
+        }
+        let chainedApprovalB = AgentApprovalRequest(
+            id: UUID(),
+            requestID: .acp("detached-wait-b"),
+            method: "session/request_permission",
+            kind: .commandExecution,
+            threadID: "detached-thread",
+            turnID: "detached-turn",
+            itemID: "detached-item-b",
+            reason: "second detached tool",
+            plainApproveAvailable: true
+        )
+        session.enqueuePendingApproval(chainedApprovalB)
+        session.runState = .waitingForApproval
+        host.scope.mcp.handleObservedMCPStateChange(for: session)
+        let detachedWaitedValue = try await detachedRespondWait.value
+        XCTAssertEqual(detachedWaitedValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.waitingForInput.rawValue)
+        XCTAssertEqual(detachedWaitedValue.objectValue?["interaction_id"]?.stringValue, chainedApprovalB.id.uuidString)
+        session.clearPendingApprovals()
+        session.runState = .running
+        await host.scope.mcp.publishObservedMCPStateChangeNow(for: session)
+
         do {
             let links = try XCTUnwrap(host.scope.linkExecution)
             let waitID = UUID()
@@ -2371,10 +2421,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
                 session.items.contains { $0.kind == .user && $0.text == text }
             }
 
-            let attachment = host.scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                turnComplete: { _ in }, turnFailed: { _, _ in }
-            ))
+            let attachment = host.scope.presentation.attach(session, presenter: TestAgentSessionPresenter())
             defer { host.scope.presentation.detach(attachment) }
             XCTAssertTrue(command.isCurrent)
             XCTAssertFalse(AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(command.writer))
@@ -2421,6 +2468,58 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    private func verifyDetachedChildCensus(
+        _ candidate: AgentSessionLinkEndpointCandidate, store: AgentSessionRuntimeStore, fixture: VisibleHostPreparationFixture
+    ) async throws {
+        let manager = WindowStatesManager.shared
+        let scope = store.makeScope()
+        defer { scope.removeAllSessions() }
+        var observed: DomainAgentSessionLaneBoard?
+        let token = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkInstallObservation(for: candidate) {
+            observed = manager.sessionLinkHost.agentSessionLinkObservationSnapshot(for: candidate).board
+        })
+        defer { token.invalidate() }
+        await manager.sessionLinkHost.agentSessionLinkRefreshSubagentCensus(for: [candidate])
+        XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkObservationSnapshot(for: candidate).board.directRunningHelperCount, 0)
+        let child = AgentTabSession(tabID: UUID())
+        child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: UUID(), workspaceID: candidate.workspaceID))
+        child.parentSessionID = candidate.sessionID
+        child.runState = .running
+        scope.installSession(child)
+        await manager.sessionLinkHost.agentSessionLinkRefreshSubagentCensus(for: [candidate])
+        XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkObservationSnapshot(for: candidate).board.directRunningHelperCount, 1)
+        child.runState = .completed
+        try await AsyncTestWait.waitUntil("detached parent observed child completion") { observed?.subagentFinished == 1 }
+
+        var tab = ComposeTabState()
+        tab.activeAgentSessionID = child.activeAgentSessionID
+        func publish(stashed: Bool, revision: UInt64) throws {
+            var workspace = fixture.workspace
+            if stashed { workspace.stashedTabs.append(StashedTab(tab: tab)) }
+            else { workspace.composeTabs.append(tab) }
+            let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: fixture.workspaceURL)
+            manager.sessionLinkHost.publishCanonicalOversightMetadata([.init(
+                document: document, revisions: .init(workingRevision: revision, savedRevision: revision, dirtyRevision: nil),
+                health: .writable, contexts: []
+            )])
+        }
+        try publish(stashed: false, revision: 100)
+        try publish(stashed: true, revision: 101)
+        try await AsyncTestWait.waitUntil("stash removes the idle child without polling") {
+            observed?.subagentFinished == 0 && observed?.directRunningHelperCount == 0 && observed?.children.isEmpty == true
+        }
+        child.runState = .running
+        try await AsyncTestWait.waitUntil("running writer overrides the stash") { observed?.directRunningHelperCount == 1 }
+        XCTAssertEqual(observed?.children.first?.sessionID, child.activeAgentSessionID)
+        child.runState = .completed
+        try await AsyncTestWait.waitUntil("completed writer returns to the stash") {
+            observed?.directRunningHelperCount == 0 && observed?.subagentFinished == 0
+        }
+        try publish(stashed: false, revision: 102)
+        try await AsyncTestWait.waitUntil("restore returns the idle child without polling") { observed?.subagentFinished == 1 }
+    }
+
+    @MainActor
     func testDetachedCanonicalHostVisibleInCommandCenterCensusAndConversationHost() async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
@@ -2450,10 +2549,14 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         session.runState = .running
 
         XCTAssertNil(host.workspaceActivation?.retainedCarrierSessionID)
-        let samples = WindowStatesManager.shared.savedHostStatusSamples()
+        let samples = WindowStatesManager.shared.sessionLinkHost.savedHostStatusSamples()
         let sample = try XCTUnwrap(samples.first(where: { $0.candidate.sessionID == sessionID }))
         XCTAssertEqual(sample.candidate.workspaceID, fixture.workspace.id)
         XCTAssertNotNil(sample.status)
+        let cold = AgentSessionLinkCensusObservation(workspaceID: fixture.workspace.id, runtime: host.scope.store)
+        try await cold.refresh(from: XCTUnwrap(host.workspaceActivation))
+        XCTAssertNil(cold.snapshot(for: host.workspaceActivation?.censusWorkspace), "Metadata alone cannot establish active tab membership")
+        try await verifyDetachedChildCensus(sample.candidate, store: host.scope.store, fixture: fixture)
 
         let row = CommandCenterSessionRow(
             sessionID: sessionID,
@@ -2476,9 +2579,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertEqual(snapshot.runState, AgentSessionRunState.running.rawValue)
         XCTAssertTrue(snapshot.rows.contains(where: { $0.text.contains("detached cc live output") }))
 
-        let presenter = host.scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in },
+        let presenter = host.scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             canPublishActiveTranscriptBindings: { _ in false }
         ))
         defer { host.scope.presentation.detach(presenter) }
@@ -2937,10 +3038,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             session.items.contains { $0.kind == .user && $0.text == framed }
         }
 
-        let attachment = host.scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in }
-        ))
+        let attachment = host.scope.presentation.attach(session, presenter: TestAgentSessionPresenter())
         defer { host.scope.presentation.detach(attachment) }
         XCTAssertTrue(command.isCurrent)
         XCTAssertFalse(AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(command.writer))
@@ -3268,6 +3366,7 @@ final class DebugStateBootstrapTests: XCTestCase {
             "fileURL": sessionURL.absoluteString,
             "providerSessionID": "production-remote",
             "codexConversationID": "production-thread",
+            "codexWindowResumeThreadID": "production-thread",
             "providerCleanupHandle": ["id": "production-remote"],
             "autoWakeOnOversightUpdates": true,
             "items": [["text": "kept history"]]
@@ -3287,6 +3386,7 @@ final class DebugStateBootstrapTests: XCTestCase {
         XCTAssertNil(copySession["providerSessionID"])
         XCTAssertNil(copySession["providerCleanupHandle"])
         XCTAssertNil(copySession["codexConversationID"])
+        XCTAssertNil(copySession["codexWindowResumeThreadID"])
         XCTAssertEqual(copySession["autoWakeOnOversightUpdates"] as? Bool, false)
         XCTAssertEqual(copySession["fileURL"] as? String, destination.appendingPathComponent("AgentSessions/" + sessionURL.lastPathComponent).absoluteString)
         XCTAssertNotNil(copySession["items"])

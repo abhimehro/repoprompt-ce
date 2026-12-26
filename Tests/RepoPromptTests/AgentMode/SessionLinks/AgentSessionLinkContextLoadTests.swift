@@ -1,8 +1,10 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import XCTest
 
@@ -73,7 +75,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
                 modelContextWindow: usage?.window
             )
         }
-        return AgentModeViewModel.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0))
+        return AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0))
     }
 
     func testClaudeSessionWithKnownUsagePublishesExactContextLoad() throws {
@@ -94,7 +96,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         fallback.contextUsageSnapshot = usage(40000, nil, confidence: .bestEffort)
         fallback.noteLiveContextUsageReport(contextUsedTokens: nil, promptTokens: 40000, modelContextWindow: nil)
         let partial = try XCTUnwrap(
-            AgentModeViewModel.observationSnapshot(for: fallback, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: fallback, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
         )
         XCTAssertEqual(partial.confidence, .bestEffort)
         XCTAssertEqual(partial.usedTokens, 40000)
@@ -157,7 +159,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
         XCTAssertTrue(viewModel.usageRuntime.ingestNonCodexUsageReport(
@@ -214,7 +216,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
         _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
@@ -255,7 +257,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
         _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
@@ -292,7 +294,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
         session.activeNonCodexTurnTokenAccumulator = AgentModeViewModel.NonCodexTurnTokenAccumulator()
@@ -322,7 +324,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
         _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
@@ -371,7 +373,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
         _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
@@ -402,7 +404,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
             AgentContextUsage(modelContextWindow: 500_000, lastTotalTokens: 400_000, totalTotalTokens: 900_000),
             session: session
         )
-        let context = try XCTUnwrap(AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context)
+        let context = try XCTUnwrap(AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context)
         XCTAssertEqual(context.usedTokens, 400_000, "The last request's context, never the cumulative total")
         XCTAssertEqual(context.windowTokens, 500_000, "The reported window, not the requested preset")
         XCTAssertEqual(context.usedPercent, 80.0)
@@ -412,7 +414,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         // from the pre-compaction figures.
         session.contextCompactedAt = Date()
         viewModel.usageRuntime.refreshCodexContextUsageSnapshot(for: session)
-        let compacted = AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+        let compacted = AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         XCTAssertNil(compacted?.usedTokens)
         XCTAssertEqual(compacted?.windowTokens, 500_000)
     }
@@ -444,7 +446,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
             XCTAssertEqual(session.codexContextUsage?.lastTotalTokens, 90000, "\(agent): the ring's store")
             XCTAssertEqual(session.codexContextUsage?.modelContextWindow, 200_000, "\(agent): the ring's window")
 
-            let context = AgentModeViewModel.observationSnapshot(
+            let context = AgentSessionLinkObservationProjection.observationSnapshot(
                 for: session, candidate: makeCandidate(tabID: tabID),
                 subagentCounts: (running: 0, finished: 0)
             ).context
@@ -467,7 +469,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
             modelContextWindow: 272_000, session: session
         )
         let context = try XCTUnwrap(
-            AgentModeViewModel.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
         )
         XCTAssertNil(context.usedTokens)
         XCTAssertEqual(context.windowTokens, 272_000)
@@ -483,7 +485,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .grokBuild
 
@@ -509,7 +511,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .devin
 
@@ -545,7 +547,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .devin
 
@@ -573,7 +575,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .grokBuild
 
@@ -617,7 +619,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .devin
 
@@ -649,7 +651,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .devin
 
@@ -682,7 +684,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .devin
 
@@ -709,7 +711,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .devin
 
@@ -739,7 +741,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .devin
 
@@ -766,7 +768,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .devin
 
@@ -796,7 +798,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .openCode
 
@@ -821,7 +823,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .openCode
 
@@ -851,7 +853,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.selectedAgent = .cursor
         XCTAssertNil(
-            AgentModeViewModel.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
         )
         XCTAssertNil(session.contextUsageSnapshot)
         XCTAssertNil(session.codexContextUsage)
@@ -865,7 +867,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .claudeCode
         _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
@@ -955,7 +957,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         )
 
         let context = try XCTUnwrap(
-            AgentModeViewModel.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
         )
         XCTAssertEqual(context.usedTokens, 152_500)
         XCTAssertEqual(context.windowTokens, 200_000)
@@ -982,7 +984,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         XCTAssertNil(session.contextUsageSnapshot?.used)
         XCTAssertNil(session.vouchedContextCount)
         let context = try XCTUnwrap(
-            AgentModeViewModel.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
         )
         XCTAssertNil(context.usedTokens)
         XCTAssertEqual(context.windowTokens, 200_000)
@@ -1008,7 +1010,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         _ = viewModel.usageRuntime.ingestNonCodexUsageReport(
@@ -1042,13 +1044,13 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         session.contextUsageSnapshot = usage(40000, nil, confidence: .bestEffort)
         session.noteLiveContextUsageReport(contextUsedTokens: nil, promptTokens: 40000, modelContextWindow: nil)
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         session.noteLiveContextUsageReport(contextUsedTokens: 40000, promptTokens: nil, modelContextWindow: nil)
 
         let context = try XCTUnwrap(
-            AgentModeViewModel.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
         )
         XCTAssertEqual(context.confidence, .exact)
         XCTAssertEqual(signals, 1)
@@ -1063,7 +1065,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         session.contextUsageSnapshot = usage(400_000, 1_000_000, source: .codexNativeUsage)
         XCTAssertNil(session.vouchedContextCount)
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         session.noteLiveContextUsageReport(contextUsedTokens: 400_000, promptTokens: nil, modelContextWindow: 1_000_000)
@@ -1079,7 +1081,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         session.contextUsageSnapshot = usage(90000, 200_000)
         session.noteLiveContextUsageReport(contextUsedTokens: 90000, promptTokens: nil, modelContextWindow: 200_000)
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         session.contextUsageSnapshot = nil
@@ -1112,7 +1114,7 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         )
 
         let context = try XCTUnwrap(
-            AgentModeViewModel.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: makeCandidate(tabID: tabID), subagentCounts: (running: 0, finished: 0)).context
         )
         XCTAssertEqual(context.usedTokens, 100_000)
         XCTAssertEqual(context.confidence, .exact)
@@ -1126,11 +1128,11 @@ final class AgentSessionLinkContextLoadTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         let candidate = makeCandidate(tabID: tabID)
         func reported() -> DomainAgentSessionContextLoad? {
-            AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0)).context
         }
         session.selectedAgent = .grokBuild
         var signals = 0
-        let subscription = session.monitorObservationSignal.sink { signals += 1 }
+        let subscription = session.observeMonitorObservationSignal { signals += 1 }
         defer { subscription.cancel() }
 
         viewModel.usageRuntime.acpContextUsageEstimator.beginTurn(session: session, initialMessage: "one")

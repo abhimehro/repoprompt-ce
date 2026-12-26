@@ -23,7 +23,7 @@ struct HoverButtonStyle: ButtonStyle {
 }
 
 struct ManagePresetsView: View {
-    @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
+    @Environment(WorkspaceManagerViewModel.self) var workspaceManager
 
     /// Whether this sheet is currently visible
     @Binding var isPresented: Bool
@@ -37,10 +37,7 @@ struct ManagePresetsView: View {
     @State private var presetBeingRenamed: WorkspacePreset?
     @State private var renameField: String = ""
     @State private var refreshTrigger = UUID()
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Get the current workspace from workspaceManager to ensure we have the latest data
     private var currentWorkspace: WorkspaceModel? {

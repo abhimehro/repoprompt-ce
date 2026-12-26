@@ -7,6 +7,7 @@ import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import XCTest
 
 final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
@@ -1011,6 +1012,54 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
     }
 
     @MainActor
+    func testProductionAdapterForwardsPermissionAdmissionThroughRuntimeProtocol() async throws {
+        let runtime = ClaudeAgentModeCoordinator.test_makeDefaultController(
+            runID: UUID(), tabID: UUID(), windowID: 1,
+            launchSettings: .init(
+                runtimeVariant: .standard, workspacePath: nil, permissionMode: "bypassPermissions",
+                allowNativeBashTool: true, mcpStrictMode: nil
+            )
+        )
+        addTeardownBlock { await runtime.shutdown() }
+        let adapter = try XCTUnwrap(runtime as? ClaudeCompatibleNativeSessionAdapter)
+        let underlying = await adapter.test_processController()
+        let controller = try XCTUnwrap(underlying)
+        let writes = WrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        let received = expectation(description: "Production adapter forwards the tool approval")
+        let reader = Task { () -> String? in
+            for await event in await runtime.events {
+                if case let .approvalRequest(request) = event {
+                    received.fulfill()
+                    return request.requestID.displayValue
+                }
+            }
+            return nil
+        }
+        await controller.test_handleControlRequest(
+            requestID: "tool-1", subtype: "can_use_tool",
+            request: ["subtype": "can_use_tool", "tool_name": "Bash", "input": ["command": "echo fixture"]]
+        )
+        await fulfillment(of: [received], timeout: 5)
+        reader.cancel()
+        let receipt = await reader.value
+        let id = try XCTUnwrap(receipt)
+        let manual = await runtime.autoApproveAdmittedPermissionRequest(id: id) { _ in .manual }
+        XCTAssertFalse(manual)
+        XCTAssertEqual(writes.count, 0)
+        let admitted = await runtime.autoApproveAdmittedPermissionRequest(id: id) { @MainActor mode in
+            XCTAssertEqual(mode, "bypassPermissions")
+            return .automatic
+        }
+        XCTAssertTrue(admitted)
+        XCTAssertEqual(writes.count, 1)
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        XCTAssertEqual(envelope["request_id"] as? String, "tool-1")
+        XCTAssertEqual((envelope["response"] as? [String: Any])?["behavior"] as? String, "allow")
+    }
+
+    @MainActor
     func testProductionFactoryAdapterAndControlResponseGateConfigurationProof() async throws {
         let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
         let runID = UUID(), tabID = UUID()
@@ -1475,11 +1524,11 @@ final class ClaudeNativeRunnerSettlementTests: XCTestCase {
         let b = UUID(), c = UUID(), d = UUID()
         session.claudeExpectedTurnIDs = [b, c, d]
         let runner = try ClaudeIntegratedAgentModeRunner(claudeCoordinator: harness.host.claudeCoordinator, hooks: XCTUnwrap(harness.hooks), terminalCommitBarrier: AgentRunTerminalCommitBarrier())
-        let partial = await runner.testConsumeQuietEvents([.turnsCompleted(turnIDs: [b, c], status: .completed)], session: session, runID: runID, owner: owner)
-        XCTAssertFalse(partial)
+        let partial = await runner.testConsumeTurnStatus([.turnsCompleted(turnIDs: [b, c], status: .completed)], session: session, runID: runID, owner: owner)
+        XCTAssertNotEqual(partial, .completed)
         XCTAssertEqual(session.claudeExpectedTurnIDs, [d])
-        let terminal = await runner.testConsumeQuietEvents([.turnsCompleted(turnIDs: [d], status: .completed)], session: session, runID: runID, owner: owner)
-        XCTAssertTrue(terminal)
+        let terminal = await runner.testConsumeTurnStatus([.turnsCompleted(turnIDs: [d], status: .completed)], session: session, runID: runID, owner: owner)
+        XCTAssertEqual(terminal, .completed)
     }
 
     @MainActor
@@ -2862,7 +2911,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertNil(before)
         sessions.removeValue(forKey: other.tabID)
         writer.scope.replaceSessions(sessions)
-        let attachment = writer.scope.presentation.attach(f.session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }))
+        let attachment = writer.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter())
         writer.scope.presentation.detach(attachment)
         let prepared = await writer.scope.mcp.prepareClaudeProviderEpoch(command: command, fence: .init(session: f.session))
         XCTAssertTrue(prepared, "Runtime epoch preparation does not require a presentation sink")
@@ -3046,7 +3095,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             await until("ordinary input is registered") { session.claudeExpectedTurnIDs.count == 1 }
             let input = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
             let attempt = try XCTUnwrap(session.activeRunAttemptID)
-            XCTAssertEqual(AgentModeViewModel.observationContextLoad(for: session)?.usedTokens, behavior == "fresh-during-write" ? 20000 : nil, behavior)
+            XCTAssertEqual(session.observationContextLoad?.usedTokens, behavior == "fresh-during-write" ? 20000 : nil, behavior)
             if let replacement {
                 XCTAssertTrue(session.claudeController === replacement)
                 let next = await h.host.claudeCoordinator.test_installEventListener(for: session)
@@ -3056,7 +3105,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             switch behavior {
             case "fresh-low", "fresh-withdrawn":
                 reportOverflowFixtureLoad(20000, to: session)
-                XCTAssertEqual(AgentModeViewModel.observationContextLoad(for: session)?.usedTokens, 20000)
+                XCTAssertEqual(session.observationContextLoad?.usedTokens, 20000)
                 if behavior == "fresh-withdrawn" { session.invalidateClaudeWakeUsage() }
             case "compact-signal", "compact-boundary":
                 let estimator = ClaudeContextUsageEstimator(tokenEstimator: { _ in 0 }, contextUsageBuilder: { _, _ in nil })
@@ -3169,7 +3218,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await controller.test_setBeforeConfigurationSend { await sendGate.wait() }
         try await startOverflowFixtureRun(h, session: session, execution: service)
         await until("native send reaches the configured write boundary") { sendGate.isWaiting }
-        let priorLoad = AgentModeViewModel.observationContextLoad(for: session)
+        let priorLoad = session.observationContextLoad
         XCTAssertEqual(priorLoad?.usedTokens, 95000)
         XCTAssertEqual(priorLoad?.windowTokens, 100_000)
         XCTAssertEqual(priorLoad?.confidence, .exact)
@@ -3188,7 +3237,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         guard hold.recoveryOriginAttemptID == origin else { return }
         await until("real link scheduler reaches the originating drain") { checkedDrain }
         XCTAssertEqual(session.items.count(where: { $0.kind == .error }), 1)
-        XCTAssertNil(AgentModeViewModel.observationContextLoad(for: session)?.usedTokens)
+        XCTAssertNil(session.observationContextLoad?.usedTokens)
         XCTAssertEqual(writes.count, 1, "No maintenance before the original tools drain")
 
         toolsAreActive = false
@@ -3209,7 +3258,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(session.selfCompactState.latest?.outcome, .compacted)
         XCTAssertEqual(session.selfCompactState.latest?.noteDelivery, .notSent)
         XCTAssertNil(session.activeClaudeContextAutoWakeHold)
-        XCTAssertNil(AgentModeViewModel.observationContextLoad(for: session)?.usedTokens)
+        XCTAssertNil(session.observationContextLoad?.usedTokens)
         XCTAssertEqual(writes.count, 2, "No rejected text replay or continuation write")
 
         seedCompletedOverflowFixtureTurn(session)
@@ -3762,10 +3811,6 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(history.compactionFrontier?.frozenPrefixTurnCount, 9999)
         XCTAssertEqual(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history), 70)
         print("C2 compacted setup=\(setupStarted.duration(to: .now)) seededItems=20000 turns=\(history.turns.count) workingRows=\(AgentTranscriptIO.workingSourceItems(from: history).count) frozenPrefix=\(history.compactionFrontier?.frozenPrefixTurnCount ?? 0) workingUnits=\(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history))")
-        AgentTranscriptDebugInstrumentation.configure(.init(refreshAttemptHandler: { metrics in
-            print("C2 refresh tab=\(metrics.tabID) state=\(metrics.runState) path=\(metrics.incrementalPath)")
-        }))
-        defer { AgentTranscriptDebugInstrumentation.reset() }
         var counts: [Int] = []
         for seedCount in [0, 20000] {
             let setupStarted = ContinuousClock.now
@@ -3987,7 +4032,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                     to: candidate,
                     request: .init(requestID: UUID(), linkID: UUID(), linkGeneration: 1, observerEndpoint: observer, observerDisplayName: "Overseer"),
                     liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
-                    queueHasCommittedDrain: { false }, withdrawInbound: { true }, commitAuthorization: { .committed }
+                    commitAuthorization: { .committed }
                 )
                 if case let .settled(receipt) = stop {
                     XCTAssertEqual(receipt.result, .stopped)

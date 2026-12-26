@@ -19,7 +19,7 @@ package extension AgentSessionRuntimeStore.Scope {
         for observer in settlementObservers.values {
             observer.yield(())
         }
-        if appHooks.shouldCheckDetachedFinalSaveFailureOnSettlement() {
+        if appDelegate?.shouldCheckDetachedFinalSaveFailureOnSettlement() == true {
             persistence.retainDetachedFinalSaveFailureIfReady()
         }
     }
@@ -66,11 +66,11 @@ package extension AgentSessionRuntimeStore.Scope {
         {
             blockers.insert(.run)
         }
-        if session.lastTerminalCommitRevision != nil, !appHooks.providerSwitchTerminalIsSettled(session) {
+        if session.lastTerminalCommitRevision != nil, appDelegate?.providerSwitchTerminalIsSettled(for: session) != true {
             blockers.insert(.terminalTeardown)
         }
         if session.isComposerSubmissionInFlight || continuation.hasPendingStarts(for: session)
-            || session.mcpFollowUpRunPending || session.scheduledACPFollowUp != nil
+            || session.hasPendingDirectSends || session.mcpFollowUpRunPending || session.scheduledACPFollowUp != nil
             || !session.pendingInstructions.isEmpty || session.selfCompactAdmissionPendingID != nil
             || session.bindingTransitionInProgress || session.isPreparingInitialWorktree || session.isChangingExecutionLocation
             || session.oversight.pendingAutoWake != nil
@@ -92,12 +92,12 @@ package extension AgentSessionRuntimeStore.Scope {
             blockers.insert(.provider)
         }
         let identity = ObjectIdentifier(session)
-        if appHooks.hasBlockingContextBuilderRun(identity) { blockers.insert(.provider) }
-        if appHooks.hasPendingWorktreeTransitions() { blockers.insert(.worktree) }
+        if appDelegate?.hasBlockingContextBuilderRun(forSessionIdentity: identity) == true { blockers.insert(.provider) }
+        if appDelegate?.hasPendingWorktreeTransitions() == true { blockers.insert(.worktree) }
         if session.activeAgentSessionID.map({ saveQueue.inFlightSessionIDs.contains($0) }) == true
-            || appHooks.hasPendingAttachmentRetentionForSession(session)
-            || appHooks.hasPendingInteractionEffectsForSession(session)
-            || appHooks.hasPendingLinkEffectsForSession(identity)
+            || appDelegate?.hasPendingAttachmentRetention(for: session) == true
+            || appDelegate?.hasPendingInteractionEffects(for: session) == true
+            || appDelegate?.hasPendingLinkEffects(forSessionIdentity: identity) == true
             || messageDelivery.hasPending(for: identity)
         {
             blockers.insert(.effects)
@@ -109,7 +109,7 @@ package extension AgentSessionRuntimeStore.Scope {
         if session.isDirty, !deleted { blockers.insert(.durability) }
         return .init(
             blockers: blockers,
-            legacyDrainCanRelease: !session.runState.isActive && !session.isComposerSubmissionInFlight
+            legacyDrainCanRelease: !session.runState.isActive && !session.isComposerSubmissionInFlight && !session.hasPendingDirectSends
                 && !session.terminalCommitInProgress && (!session.isDirty || deleted)
         )
     }

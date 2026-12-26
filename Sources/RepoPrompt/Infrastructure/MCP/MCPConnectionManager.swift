@@ -3,7 +3,6 @@ import RepoPromptSettingsCore
 
 // MARK: - Connection Management Components
 
-import Combine
 import CryptoKit
 import Darwin
 import Dispatch
@@ -125,7 +124,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     @MainActor
     static func liveRouteOwners() async -> [MCPHostRouteResources] {
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
-        return WindowStatesManager.shared.allWindows.map(\.mcpServer.routeResources) + independent
+        let windows = WindowStatesManager.shared.allWindows
+        let windowOwners = windows.map(\.mcpServer.routeResources)
+        return windowOwners + independent
     }
 
     /// Resolve the window currently associated with a run ID.
@@ -800,7 +801,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     struct AutomaticAgentAdmission {
         enum Source {
             case pendingPolicy(key: String, id: UUID)
-            case pendingTicket(key: String, id: UUID, ticket: String)
+            case pendingTicket(key: String, id: UUID, ticket: String, replacement: Bool)
             case liveToken(String)
         }
 
@@ -987,6 +988,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         /// Optional one-time run-binding ticket for deterministic app-managed child binding (v3).
         var runBindingTicket: String?
         var cleanupReceipt: MCPRunRoutingCleanupReceipt?
+        var isWatchdogReplacement = false
     }
 
     /// Run-scoped policy state captured when the first connection for a run is admitted.
@@ -1132,73 +1134,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         willSet { revokeBecomeOverseerActivationProofs { revocationFenceGenerationByRunID[$0.runID] != newValue[$0.runID] } }
     }
 
-    enum RunCatalogObservationOrigin: Equatable {
-        case completeList, invalidation, syntheticDebug, retirement
-    }
-
     var deferredTransports: [UUID: DeferredTransport] = [:]
     /// Only the original cleanup can resume its successor. Run IDs can be reused.
     var deferredCleanupWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
-
-    struct RunCatalogSocketIncarnation: Hashable {
-        let connectionID: UUID
-        let connectionIdentity: ObjectIdentifier
-        let lifecycleGeneration: UInt64
-    }
-
-    struct RunCatalogListReceipt: Equatable {
-        let socket: RunCatalogSocketIncarnation
-        let runID: UUID
-    }
-
-    struct RunCatalogObservation: Equatable {
-        let origin: RunCatalogObservationOrigin
-        let runID: UUID
-        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity?
-        let connectionID: UUID?
-        let routingAuthorityGeneration: UInt64?
-        let connectionLifecycleGeneration: UInt64?
-        let hasAgentSessionLink: Bool?
-        let hasAnyActiveLink: Bool?
-        let hasActiveOutboundLink: Bool?
-        let expectedSurface: Data?
-        let returnedSurface: Data?
-        let returnedCatalog: [String: [MCP.Tool]]?
-        let offerInputs: MCPRunCatalogOfferInputs?
-        let offerExpiresAt: Date?
-        let projectionRevision: UInt64
-
-        var routeToken: AgentSessionLinkRunCatalogRouteToken? {
-            guard let observerEndpoint,
-                  let connectionID,
-                  let routingAuthorityGeneration,
-                  let connectionLifecycleGeneration
-            else { return nil }
-            return AgentSessionLinkRunCatalogRouteToken(
-                runID: runID,
-                observerEndpoint: observerEndpoint,
-                connectionID: connectionID,
-                routingAuthorityGeneration: routingAuthorityGeneration,
-                connectionLifecycleGeneration: connectionLifecycleGeneration
-            )
-        }
-
-        var projection: AgentSessionLinkRunCatalogProjection {
-            AgentSessionLinkRunCatalogProjection(
-                runID: runID,
-                routeToken: routeToken,
-                projectionRevision: projectionRevision,
-                hasAgentSessionLink: hasAgentSessionLink,
-                hasAnyActiveLink: hasAnyActiveLink,
-                hasActiveOutboundLink: hasActiveOutboundLink,
-                expectedSurface: expectedSurface,
-                returnedSurface: returnedSurface,
-                returnedCatalog: returnedCatalog,
-                offerInputs: offerInputs,
-                offerExpiresAt: offerExpiresAt
-            )
-        }
-    }
 
     private nonisolated static let catalogAdvertisementClock = MCPCatalogAdvertisementClock()
 
@@ -1212,21 +1150,20 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         catalogAdvertisementClock.read()
     }
 
-    struct RunCatalogWaiter {
-        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-        let minimumRevision: UInt64
-        let continuation: CheckedContinuation<AgentSessionLinkRunCatalogWaitOutcome, Never>
-        var timeoutTask: Task<Void, Never>?
-    }
-
-    var runCatalogObservationByRunID: [UUID: RunCatalogObservation] = [:]
+    var runCatalogObservationByRunID: [UUID: MCPRunCatalogObservation] = [:]
     /// A run observation may be an invalidation, and a socket can move to a new run.
-    var runCatalogListSuccessByConnectionID: [UUID: RunCatalogListReceipt] = [:]
+    var runCatalogListSuccessByConnectionID: [UUID: MCPRunCatalogListReceipt] = [:]
     // Projection revisions order delivery; causal watermarks qualify work within one run.
     var runCatalogProjectionRevision: UInt64 = 0
     var nextRunCatalogCausalWatermark: UInt64 = 0
     var runCatalogCausalWatermarkByRunID: [UUID: UInt64] = [:]
-    var runCatalogWaitersByRunID: [UUID: [UUID: RunCatalogWaiter]] = [:]
+    var runCatalogWaitersByRunID: [UUID: [UUID: MCPRunCatalogWaiter]] = [:]
+
+    var toolListChangedDeliveries = MCPToolListChangedDeliveryQueue()
+    var antigravityToolListPacer = MCPToolListAdmissionPacer()
+    #if DEBUG
+        var toolListDebugHooks = MCPToolListDebugHooks()
+    #endif
 
     /// Per-run "route may have changed" pulses for `awaitAuthoritativeRunCatalogRouteToken`.
     ///

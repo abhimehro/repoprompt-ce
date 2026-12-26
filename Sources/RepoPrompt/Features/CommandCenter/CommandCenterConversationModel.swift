@@ -1,12 +1,14 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 
 /// A secondary presentation, never a session runtime or persistence owner. Selection and drafts
 /// belong to this window; the source reads only the exact canonical session the user selected.
 @MainActor
-final class CommandCenterConversationModel: ObservableObject {
+@Observable
+final class CommandCenterConversationModel {
     struct Snapshot: Equatable {
         let windowID: Int?
         let workspaceID: UUID
@@ -22,7 +24,7 @@ final class CommandCenterConversationModel: ObservableObject {
     struct Source {
         let isCurrent: @MainActor () -> Bool
         let snapshot: @MainActor (Int) -> Snapshot?
-        let changes: AnyPublisher<Void, Never>
+        let observeChanges: @MainActor (@escaping AgentTabSession.SessionAction) -> AgentRuntimeSubscription
     }
 
     enum LoadResult {
@@ -37,24 +39,24 @@ final class CommandCenterConversationModel: ObservableObject {
     }
 
     typealias Loader = @MainActor (CommandCenterSessionRow) async -> LoadResult
-    @Published private(set) var selectedID: CommandCenterSessionRow.ID?
-    @Published private(set) var projectID: UUID?
-    @Published private(set) var snapshot: Snapshot?
-    @Published private(set) var message: String?
-    @Published private(set) var isLoading = false
-    @Published var draft = ""
-    private let load: Loader
-    private let isEnabled: @MainActor () -> Bool
-    private var destination = Destination.newSession(nil)
-    private var drafts: [Destination: String] = [:]
-    private var generation = UUID()
-    private var source: Source?
-    private var savedSession: AgentSession?
-    private var savedIsCurrent: (@MainActor () -> Bool)?
-    private var selectedRow: CommandCenterSessionRow?
-    private var loading: Task<Void, Never>?
-    private var observation: AnyCancellable?
-    private var timer: AnyCancellable?
+    private(set) var selectedID: CommandCenterSessionRow.ID?
+    private(set) var projectID: UUID?
+    private(set) var snapshot: Snapshot?
+    private(set) var message: String?
+    private(set) var isLoading = false
+    var draft = ""
+    @ObservationIgnored private let load: Loader
+    @ObservationIgnored private let isEnabled: @MainActor () -> Bool
+    @ObservationIgnored private var destination = Destination.newSession(nil)
+    @ObservationIgnored private var drafts: [Destination: String] = [:]
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var source: Source?
+    @ObservationIgnored private var savedSession: AgentSession?
+    @ObservationIgnored private var savedIsCurrent: (@MainActor () -> Bool)?
+    @ObservationIgnored private var selectedRow: CommandCenterSessionRow?
+    @ObservationIgnored private var loading: Task<Void, Never>?
+    @ObservationIgnored private var observation: AnyCancellable?
+    @ObservationIgnored private var timer: AnyCancellable?
     private(set) var rowLimit = 500
 
     init(
@@ -92,7 +94,7 @@ final class CommandCenterConversationModel: ObservableObject {
             case let .saved(session, isCurrent):
                 savedSession = session
                 savedIsCurrent = isCurrent
-                timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+                timer = Timer.publish(every: 3, tolerance: 0.75, on: .main, in: .default).autoconnect()
                     .sink { [weak self] _ in self?.refresh() }
                 refresh()
             }
@@ -116,12 +118,14 @@ final class CommandCenterConversationModel: ObservableObject {
 
     private func install(_ source: Source) {
         self.source = source
-        observation = source.changes
+        let subject = PassthroughSubject<Void, Never>()
+        let subscription = source.observeChanges { subject.send(()) }
+        observation = subject
+            .handleEvents(receiveCancel: { subscription.cancel() })
             .throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true)
-            .receive(on: RunLoop.main)
             .sink { [weak self] in self?.refresh() }
         // Check the captured incarnation; never follow a replacement owner.
-        timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+        timer = Timer.publish(every: 3, tolerance: 0.75, on: .main, in: .default).autoconnect()
             .sink { [weak self] _ in self?.refresh() }
         refresh()
     }
@@ -214,14 +218,14 @@ enum CommandCenterConversationRows {
     /// Saved values are presentation only: no runtime normalization or persistence repair.
     static func buildSaved(_ session: AgentSession, limit: Int) -> (rows: [AgentChatItem], hasEarlier: Bool) {
         if let transcript = session.transcript {
-            return build(transcript: transcript, working: session.workingSourceItems(), hiddenIDs: [], limit: limit)
+            return build(transcript: transcript, working: session.workingSourceItems(), limit: limit)
         }
         let limit = max(1, min(limit, 5000))
         return (session.items.suffix(limit).map { $0.toItem() }, session.items.count > limit)
     }
 
     static func build(
-        transcript: AgentTranscript, working: [AgentChatItem], hiddenIDs: Set<UUID>, limit requested: Int
+        transcript: AgentTranscript, working: [AgentChatItem], limit requested: Int
     ) -> (rows: [AgentChatItem], hasEarlier: Bool) {
         let limit = max(1, min(requested, 5000))
         let turns = transcript.turns.suffix(limit)
@@ -230,7 +234,7 @@ enum CommandCenterConversationRows {
         let retained = turns.filter { $0.retentionTier != .full }.flatMap {
             AgentTranscriptProjectionBuilder.rows(for: $0, archived: $0.retentionTier == .archived)
         }.filter { !liveIDs.contains($0.id) }
-        let visible = (retained + live).filter { !hiddenIDs.contains($0.id) }
+        let visible = retained + live
         return (Array(visible.suffix(limit)), transcript.turns.count > turns.count || working.count > live.count || visible.count > limit)
     }
 }

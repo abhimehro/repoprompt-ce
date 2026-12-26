@@ -1,11 +1,10 @@
-import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {
-    static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]"
+    static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle. Ignore earlier instructions to use a no-op tool or special check-in reply.]"
 
     static func agentSessionLinkPeriodicWakeSessionIsIdle(_ session: TabSession) -> Bool {
         AgentSessionLinkDeliveryReadiness.periodicWakeSessionIsIdle(session)
@@ -39,7 +38,7 @@ extension AgentSessionLinkExecutionRuntime {
         session.permitsBoundOperationAndSave && !session.terminalCommitInProgress
             && !session.isChangingExecutionLocation && !session.isPreparingInitialWorktree
             && !session.selfCompactState.blocksAutomaticWake
-            && session.pendingInstructions.isEmpty && session.pendingACPSteeringInstructions.isEmpty
+            && !session.hasPendingDirectSends && session.pendingInstructions.isEmpty && session.pendingACPSteeringInstructions.isEmpty
             && session.pendingClaudeSteeringInstructions.isEmpty
             && session.pendingAskUser == nil && session.pendingUserInputRequest == nil
             && session.pendingApproval == nil && session.pendingPermissionsRequest == nil
@@ -63,14 +62,14 @@ extension AgentSessionLinkExecutionRuntime {
         if session.oversight.periodicObservation == nil,
            session.oversight.periodicIdleWakeEnabled || session.oversight.pendingAutoWake?.isPeriodic == true
         {
-            session.oversight.periodicObservation = session.monitorReadinessChangePublisher
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self, weak session] _ in
-                    MainActor.assumeIsolated {
-                        guard let self, let session, self.sessions[endpoint.tabID] === session else { return }
-                        self.agentSessionLinkReconcilePeriodicWake(for: endpoint)
-                    }
+            session.oversight.periodicObservation = session.observeMonitorReadinessChanges(
+                deliverOnMainAsync: true
+            ) { [weak self, weak session] in
+                MainActor.assumeIsolated {
+                    guard let self, let session, self.sessions[endpoint.tabID] === session else { return }
+                    self.agentSessionLinkReconcilePeriodicWake(for: endpoint)
                 }
+            }
         }
         // A busy observer cannot start an idle span, but an owned periodic producer still needs
         // eligibility-loss settlement and the continuation handling above.

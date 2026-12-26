@@ -1,6 +1,7 @@
 import MCP
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -917,6 +918,119 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             XCTAssertTrue(activeAfterShutdown.isEmpty)
         }
 
+        func testDecodedModelCacheEnforcesEntryAndDecodedByteBoundsAndEvictsOnMutationAndStop() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+
+            let runtime = fixture.makeRuntime()
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+
+            var models: [WorkspaceModel] = []
+            for index in 0 ..< 4 {
+                let model = WorkspaceModel(
+                    name: "Bounded Workspace \(index)",
+                    repoPaths: ["/Users/dev/bounded-\(index)"],
+                    isSavedWorkspace: true
+                )
+                let created = try await fixture.create(model, in: runtime)
+                XCTAssertEqual(created.disposition, .applied)
+                models.append(model)
+            }
+
+            let catalogStore = WorkspaceCatalogStore(store: runtime.workspaceStore)
+            defer { catalogStore.stop() }
+            await catalogStore.awaitLoaded()
+
+            let snapshot = await runtime.workspaceStore.snapshot()
+            let snapshotsByID = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map { ($0.document.workspaceID, $0) })
+            let preparation = WorkspaceFileDecodeCache.shared.documentPreparation
+
+            // 1. Entry bound evicts least-recently-used decoded models.
+            catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 2, maxDecodedBytes: 32 * 1024 * 1024)
+            let orderedRecords = try models.map { try XCTUnwrap(snapshotsByID[$0.id]) }
+            let prepared = try await preparation.decode(orderedRecords)
+            XCTAssertFalse(prepared.wasOnMainThread)
+            XCTAssertTrue(prepared.failedIDs.isEmpty)
+            XCTAssertEqual(prepared.decodedByteCosts.count, orderedRecords.count)
+            catalogStore.storeDecodedModels(prepared, for: orderedRecords)
+            var stats = catalogStore.decodedCacheStatsForTesting()
+            XCTAssertEqual(stats.entries, 2)
+            XCTAssertEqual(stats.orderCount, 2)
+            XCTAssertNil(catalogStore.cachedDecodedModel(
+                workspaceID: orderedRecords[0].document.workspaceID,
+                contentDigest: orderedRecords[0].document.contentDigest,
+                fileURL: orderedRecords[0].document.fileURL
+            ))
+            XCTAssertNotNil(catalogStore.cachedDecodedModel(
+                workspaceID: orderedRecords[3].document.workspaceID,
+                contentDigest: orderedRecords[3].document.contentDigest,
+                fileURL: orderedRecords[3].document.fileURL
+            ))
+
+            // 2. Decoded byte bound caps retained models independently of entry count.
+            let singleCost = WorkspaceFileDecodeCache.estimatedDecodedHeapBytes(
+                for: models[3],
+                inputByteCount: orderedRecords[3].document.documentBytes.count
+            )
+            catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 64, maxDecodedBytes: singleCost + singleCost / 2)
+            XCTAssertEqual(prepared.decodedByteCosts[models[3].id], singleCost)
+            catalogStore.storeDecodedModels(prepared, for: [orderedRecords[2], orderedRecords[3]])
+            stats = catalogStore.decodedCacheStatsForTesting()
+            XCTAssertEqual(stats.entries, 1)
+            XCTAssertLessThanOrEqual(stats.decodedBytes, singleCost + singleCost / 2)
+
+            // 3. Authoritative mutation that changes content immediately evicts the superseded model.
+            let mutatedID = orderedRecords[3].document.workspaceID
+            let renamed = await catalogStore.rename(workspaceID: mutatedID, newName: "Bounded Workspace 3 Renamed")
+            XCTAssertEqual(renamed.disposition, .applied)
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 0)
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().decodedBytes, 0)
+
+            // 4. A content-preserving save (revisions advance, digest and fileURL unchanged)
+            // must keep the cached decoded model instead of forcing a needless re-decode.
+            var dirtyModel = models[3]
+            dirtyModel.name = "Bounded Workspace 3 Working"
+            let dirtyBytes = try JSONEncoder().encode(dirtyModel)
+            let dirtyURL = try XCTUnwrap(catalogStore.entry(id: mutatedID)?.fileURL)
+            let dirtyDoc = try DomainWorkspaceDocument.decode(documentBytes: dirtyBytes, fileURL: dirtyURL)
+            let workingOutcome = await runtime.workspaceStore.execute(.init(
+                operationID: UUID(),
+                origin: .standalone,
+                command: .replaceWorkingDocument(dirtyDoc)
+            ))
+            XCTAssertEqual(workingOutcome.disposition, .applied)
+            let workingSnapshot = try XCTUnwrap(workingOutcome.workspace)
+            try await waitUntil { catalogStore.entry(id: mutatedID)?.revisions == workingSnapshot.revisions }
+
+            catalogStore.setDecodedCacheLimitsForTesting(maxEntries: 64, maxDecodedBytes: 32 * 1024 * 1024)
+            let working = try await preparation.decode([workingSnapshot])
+            catalogStore.storeDecodedModels(working, for: [workingSnapshot])
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 1)
+
+            let saveOutcome = await runtime.workspaceStore.execute(.init(
+                operationID: UUID(),
+                origin: .standalone,
+                command: .saveWorkspaceDocument(workspaceID: mutatedID)
+            ))
+            XCTAssertEqual(saveOutcome.disposition, .applied)
+            let savedSnapshot = try XCTUnwrap(saveOutcome.workspace)
+            XCTAssertEqual(savedSnapshot.document.contentDigest, workingSnapshot.document.contentDigest)
+            XCTAssertNotEqual(savedSnapshot.revisions, workingSnapshot.revisions)
+            try await waitUntil { catalogStore.entry(id: mutatedID)?.revisions == savedSnapshot.revisions }
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 1)
+            XCTAssertNotNil(catalogStore.cachedDecodedModel(
+                workspaceID: mutatedID,
+                contentDigest: savedSnapshot.document.contentDigest,
+                fileURL: savedSnapshot.document.fileURL
+            ))
+
+            // 5. Stopping the catalog store clears any retained decoded models.
+            catalogStore.stop()
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().entries, 0)
+            XCTAssertEqual(catalogStore.decodedCacheStatsForTesting().decodedBytes, 0)
+        }
+
         func testSharedStoreCodeMapSettingsRespectProcessWideRevisionAcrossWindows() async throws {
             let tempDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("SharedCodeMapRevisionTests-\(UUID().uuidString)", isDirectory: true)
@@ -1003,6 +1117,184 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
     }
 }
 
+#if DEBUG
+    @MainActor
+    final class AgentFolderCatalogTests: XCTestCase {
+        private typealias Client = DomainWorkspaceAuthorityClient
+
+        func testCreationPreservesProvenAbsentWorkspacesAcrossRestart() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let first = try await seedWorkspace("First", in: fixture)
+            let second = try await seedWorkspace("Second", in: fixture)
+            // Leave both catalog entries and clean journals intact, as when temporary parents vanish.
+            for workspace in [first, second] {
+                try FileManager.default.removeItem(at: workspace.url.deletingLastPathComponent())
+            }
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            let before = await client.store.catalogSummarySnapshot()
+            XCTAssertEqual(before.unavailableWorkspaceIDs, [first.id, second.id])
+
+            let approved = try await client.planAgentFolder(fixture.root.path).get()
+            let creation = try XCTUnwrap(approved.creation)
+            let result = try await client.resolveAgentFolder(
+                fixture.root.path, approved: approved, fileURL: fixture.workspaceURL(for:), canDispatch: { true }
+            )
+            XCTAssertEqual(result, .resolved(creation.id))
+            let after = await client.store.catalogSummarySnapshot()
+            XCTAssertEqual(after.entries.count, before.entries.count + 1)
+            XCTAssertEqual(after.unavailableWorkspaceIDs, before.unavailableWorkspaceIDs)
+            let restarted = await fixture.makeRuntime().workspaceStore.snapshot()
+            XCTAssertEqual(restarted.unavailableWorkspaceIDs, before.unavailableWorkspaceIDs)
+            XCTAssertEqual(restarted.workspaces.map(\.document.workspaceID), [creation.id])
+        }
+
+        func testMalformedDocumentBlocksOnlyCreationAndDoesNotMaskInvalidFolder() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let absent = try await seedWorkspace("Absent", in: fixture)
+            let broken = try await seedWorkspace("Broken", in: fixture)
+            let existing = try await seedWorkspace("Existing", in: fixture)
+            try FileManager.default.removeItem(at: absent.url.deletingLastPathComponent())
+            try Data("{".utf8).write(to: broken.url)
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            let before = await client.store.catalogSummarySnapshot()
+            XCTAssertEqual(before.unavailableWorkspaceIDs, [absent.id, broken.id])
+            guard case .failure(.catalogIncomplete) = await client.planAgentFolder(fixture.root.path) else {
+                return XCTFail("A single unreadable workspace must veto creation")
+            }
+            let invalid = fixture.root.appendingPathComponent("missing").path
+            guard case .failure(.folderUnavailable) = await client.planAgentFolder(invalid) else {
+                return XCTFail("The requested folder itself is missing")
+            }
+            let refused = try await client.resolveAgentFolder(fixture.root.path, fileURL: fixture.workspaceURL(for:), canDispatch: { true })
+            XCTAssertEqual(refused, .unavailable)
+            let match = try await client.planAgentFolder(fixture.workspacesRoot.path).get()
+            XCTAssertEqual(match.destination?.id, existing.id)
+            let after = await client.store.catalogSummarySnapshot()
+            XCTAssertEqual(after.entries.map(\.workspaceID), [existing.id])
+            XCTAssertEqual(after.catalogRevision, before.catalogRevision)
+        }
+
+        func testReadOnlyCatalogRefusesCreationAsCatalogUnavailable() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let runtime = fixture.makeRuntime()
+            let saved = WorkspaceModel(name: "Saved", repoPaths: [], isSavedWorkspace: true)
+            let outcome = try await fixture.create(saved, in: runtime)
+            XCTAssertEqual(outcome.disposition, .applied)
+            let directory = DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: runtime.configuration.profileIdentifier)
+            let catalog = fixture.root.appendingPathComponent(directory).appendingPathComponent("workspace-catalog.json")
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])
+            json["version"] = 999
+            try JSONSerialization.data(withJSONObject: json).write(to: catalog, options: .atomic)
+
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            let summary = await client.store.catalogSummarySnapshot()
+            XCTAssertTrue(summary.isBootstrapped)
+            XCTAssertFalse(summary.health.acceptsMutations)
+            guard case .failure(.catalogUnavailable) = await client.planAgentFolder(fixture.root.path) else {
+                return XCTFail("A future catalog is not a missing folder or an incomplete member list")
+            }
+        }
+
+        func testCreationGateRechecksAbsentParentAndDocumentAfterApproval() async throws {
+            for restoreDocument in [false, true] {
+                let fixture = try CatalogStoreRuntimeFixture()
+                defer { fixture.remove() }
+                let missing = try await seedWorkspace("Unrelated", in: fixture)
+                let bytes = try Data(contentsOf: missing.url)
+                let parent = missing.url.deletingLastPathComponent()
+                try FileManager.default.removeItem(at: parent)
+                var client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+                let before = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(before.unavailableWorkspaceIDs, [missing.id])
+                let approved = try await client.planAgentFolder(fixture.root.path).get()
+                let creation = try XCTUnwrap(approved.creation)
+                client.commandWillExecuteForTesting = { _ in
+                    do {
+                        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+                        if restoreDocument { try bytes.write(to: missing.url) }
+                    } catch { XCTFail(String(describing: error)) }
+                }
+                let result = try await client.resolveAgentFolder(
+                    fixture.root.path, approved: approved, fileURL: fixture.workspaceURL(for:), canDispatch: { true }
+                )
+                XCTAssertTrue(FileManager.default.fileExists(atPath: parent.path), "Must reach the command boundary")
+                XCTAssertEqual(FileManager.default.fileExists(atPath: missing.url.path), restoreDocument)
+                XCTAssertEqual(result, .unavailable)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.workspaceURL(for: creation).path))
+                let after = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(after.entries.count, before.entries.count)
+                XCTAssertEqual(after.catalogRevision, before.catalogRevision)
+            }
+        }
+
+        func testFolderPlanRefusalsReachSessionAdminClientsAsJSON() throws {
+            let cases: [(Client.AgentFolderPlanRefusal, String, String)] = [
+                (.folderUnavailable, "workspace_folder_unavailable", "A required workspace folder is unavailable."),
+                (.catalogUnavailable, "workspace_catalog_unavailable", "The saved workspace catalog is not ready or is read-only."),
+                (
+                    .catalogIncomplete, "workspace_catalog_incomplete",
+                    "Some saved workspaces cannot be read, so a new workspace cannot safely be created for this folder. "
+                        + "Open by workspace_id or repair the unavailable workspaces."
+                ),
+                (.cancelled, "workspace_open_caller_ineligible", "The requesting Agent session is no longer eligible to open this workspace.")
+            ]
+            for (refusal, reason, detail) in cases {
+                let value = try OverseerWorkspaceOpen.folderPlanRefusal(refusal)
+                let blocks = SessionAdminToolOutputFormatter.format(args: ["op": .string("open_workspace")], value: value)
+                guard case let .text(text, _, _) = try XCTUnwrap(blocks.first) else { return XCTFail("Expected JSON text") }
+                let fields = try JSONDecoder().decode([String: String].self, from: Data(text.utf8))
+                XCTAssertEqual(fields, ["status": "refused", "reason": reason, "detail": detail])
+            }
+        }
+
+        func testCancellationDuringApprovedFolderRecheckPropagates() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            let approved = try await client.planAgentFolder(fixture.root.path).get()
+            let proposed = try XCTUnwrap(approved.creation)
+            try await Task { @MainActor in
+                do {
+                    _ = try await client.resolveAgentFolder(
+                        fixture.root.path, approved: approved, fileURL: fixture.workspaceURL(for:), canDispatch: {
+                            withUnsafeCurrentTask { $0?.cancel() }
+                            return true
+                        }
+                    )
+                    XCTFail("A cancelled recheck must not be reported as an unavailable workspace")
+                } catch is CancellationError {}
+            }.value
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.workspaceURL(for: proposed).path))
+        }
+
+        func testCancelledFolderPlanPropagatesCancellationInsteadOfRefusal() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            _ = await client.snapshot()
+            try await Task { @MainActor in
+                withUnsafeCurrentTask { $0?.cancel() }
+                guard case .failure(.cancelled) = await client.planAgentFolder(fixture.root.path) else {
+                    return XCTFail("Cancelled planning must not report an invalid folder")
+                }
+                XCTAssertThrowsError(try OverseerWorkspaceOpen.folderPlanRefusal(.cancelled)) { error in
+                    XCTAssertTrue(error is CancellationError)
+                }
+            }.value
+        }
+
+        private func seedWorkspace(_ name: String, in fixture: CatalogStoreRuntimeFixture) async throws -> (id: UUID, url: URL) {
+            let model = WorkspaceModel(name: name, repoPaths: [fixture.workspacesRoot.path], isSavedWorkspace: true)
+            let outcome = try await fixture.create(model)
+            XCTAssertEqual(outcome.disposition, .applied)
+            return (model.id, fixture.workspaceURL(for: model))
+        }
+    }
+#endif
+
 private struct CatalogStoreRuntimeFixture {
     let root: URL
     let workspacesRoot: URL
@@ -1031,11 +1323,15 @@ private struct CatalogStoreRuntimeFixture {
         )
     }
 
-    func create(_ model: WorkspaceModel, in runtime: MCPDomainRuntime? = nil) async throws -> DomainCommandOutcome {
-        let targetRuntime = runtime ?? makeRuntime()
-        let fileURL = workspacesRoot
+    func workspaceURL(for model: WorkspaceModel) -> URL {
+        workspacesRoot
             .appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: model.name, id: model.id), isDirectory: true)
             .appendingPathComponent("workspace.json")
+    }
+
+    func create(_ model: WorkspaceModel, in runtime: MCPDomainRuntime? = nil) async throws -> DomainCommandOutcome {
+        let targetRuntime = runtime ?? makeRuntime()
+        let fileURL = workspaceURL(for: model)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(model)

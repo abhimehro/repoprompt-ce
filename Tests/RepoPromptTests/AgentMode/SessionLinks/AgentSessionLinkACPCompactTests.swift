@@ -510,7 +510,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
         )
         XCTAssertEqual(
             AgentSessionLinkDeliveryReadiness.evaluate(
-                snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                     session: fixture.session,
                     endpointMatchesGrant: true,
                     isClosing: false
@@ -545,14 +545,16 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
         attempt.admittedSupport = .acpAdvertisedCommand
         fixture.session.selfCompactState = AgentSelfCompactState(active: attempt)
         let coordinator = AgentSelfCompactNativeCompletionCoordinator(
-            load: { fixture.session.selfCompactState },
-            store: { fixture.session.selfCompactState = $0 },
-            isCurrentOwner: { _ in true },
-            dispatchNote: { _, _ in XCTFail("Failed command must not send the note")
-                return false
-            }
+            host: SessionSelfCompactNativeCompletionTestHost(
+                session: fixture.session,
+                dispatchNote: { _, _ in
+                    XCTFail("Failed command must not send the note")
+                    return false
+                }
+            )
         )
         fixture.session.selfCompactNativeCompletion = coordinator
+        defer { fixture.session.selfCompactNativeCompletion = nil }
         await controller.test_rejectNextTurnPreparation()
         let command = AgentProviderControlCommand.compact(
             expectedBinding: fixture.binding,
@@ -1121,7 +1123,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
 
     private func admission(_ session: AgentModeViewModel.TabSession) -> AgentSessionLinkDeliveryReadiness.Decision {
         AgentSessionLinkDeliveryReadiness.evaluate(
-            snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: session,
                 endpointMatchesGrant: true,
                 isClosing: false
@@ -1135,16 +1137,16 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         snapshot.backgroundCompactionSettling = true
         XCTAssertEqual(AgentSessionLinkDeliveryReadiness.evaluate(snapshot: snapshot), .blocked(.targetNotIdle))
 
-        typealias Inputs = AgentModeViewModel.SendReadinessInputs
+        typealias Inputs = AgentSessionLinkSendReadinessInputs
         let session = idleSession()
-        var input: Inputs = AgentModeViewModel.sendReadinessInputs(
+        var input: Inputs = AgentSessionLinkObservationProjection.sendReadinessInputs(
             session: session,
             candidate: candidate(tabID: session.tabID),
             status: .idle
         )
-        XCTAssertTrue(AgentModeViewModel.sendBlockers(input).isEmpty)
+        XCTAssertTrue(AgentSessionLinkObservationProjection.sendBlockers(input).isEmpty)
         input.backgroundCompactionSettling = true
-        XCTAssertEqual(AgentModeViewModel.sendBlockers(input).map(\.rawValue), ["background_compaction_settling"])
+        XCTAssertEqual(AgentSessionLinkObservationProjection.sendBlockers(input).map(\.rawValue), ["background_compaction_settling"])
     }
 
     func testASettlingSessionRefusesDeliveryAndWakesAndPollNamesTheHold() {
@@ -1159,13 +1161,13 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         XCTAssertEqual(
             admission(session),
             .blocked(.targetNotIdle),
-            "send, compact, and every parked when_sendable drain share this admission"
+            "send and compact share this admission"
         )
         XCTAssertFalse(
             AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session),
             "A periodic wake would start the very turn that cancels the compaction"
         )
-        let observed = AgentModeViewModel.observationSnapshot(for: session, candidate: target, subagentCounts: (0, 0))
+        let observed = AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: target, subagentCounts: (0, 0))
         XCTAssertEqual(observed.status, .idle, "The run itself is over; only delivery is held")
         XCTAssertFalse(observed.idleForSend, "until: sendable must not release a waiter into a refusal")
         XCTAssertEqual(observed.board.sendBlockers, ["background_compaction_settling"])
@@ -1174,7 +1176,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         XCTAssertFalse(session.isSettlingACPBackgroundCompaction)
         XCTAssertEqual(admission(session), .ready)
         XCTAssertTrue(
-            AgentModeViewModel.observationSnapshot(for: session, candidate: target, subagentCounts: (0, 0)).idleForSend
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: target, subagentCounts: (0, 0)).idleForSend
         )
     }
 
@@ -1182,7 +1184,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         let session = idleSession()
         var transitions: [Bool] = []
         let lifted = expectation(description: "the expiry publishes a readiness change")
-        let subscription = session.monitorReadinessChangePublisher.sink { [weak session] in
+        let subscription = session.observeMonitorReadinessChanges { [weak session] in
             guard let session else { return }
             transitions.append(session.isSettlingACPBackgroundCompaction)
             if session.acpBackgroundCompactionSettlesAt == nil { lifted.fulfill() }
@@ -1206,7 +1208,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         XCTAssertTrue(session.isSettlingACPBackgroundCompaction, "The superseded short hold must not lift the newer one")
 
         var signals = 0
-        let subscription = session.monitorReadinessChangePublisher.sink { signals += 1 }
+        let subscription = session.observeMonitorReadinessChanges { signals += 1 }
         defer { subscription.cancel() }
         session.endACPBackgroundCompactionSettle()
         session.endACPBackgroundCompactionSettle()

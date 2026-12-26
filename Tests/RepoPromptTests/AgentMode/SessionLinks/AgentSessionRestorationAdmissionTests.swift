@@ -99,6 +99,61 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
+    func testSavedSessionLatchedByOldCompactionCanSwitchProviderOnReopen() async throws {
+        let settledAt = Date(timeIntervalSince1970: 1_762_100_000)
+        typealias Refresh = (kinds: [AgentChatItemKind], state: AgentSessionRunState)
+        let failed: Refresh = ([.user, .error], .failed)
+        let histories: [(name: String, since: [Refresh], answeredSince: Bool)] = [
+            ("no later turn", [], false),
+            ("answered", [([.user, .assistant], .completed)], true),
+            ("answered, failed compact", [([.user, .assistant], .completed), ([], .running), ([.error], .failed)], true),
+            ("stopped, successful compact", [([.user, .assistant], .cancelled), ([], .running), ([], .completed)], false),
+            ("answered, notice, then a failed send", [([.user, .assistant], .completed), ([.system], .completed), failed], true),
+            ("stopped mid-reply, then a failed send", [([.user, .assistant], .cancelled), failed], false)
+        ]
+        for history in histories {
+            let root = try makeRoot()
+            let tabID = UUID(), sessionID = UUID()
+            let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
+            var items = [
+                AgentChatItem(timestamp: settledAt.addingTimeInterval(-100), kind: .user, text: "Question", sequenceIndex: 0),
+                AgentChatItem(timestamp: settledAt.addingTimeInterval(-99), kind: .assistant, text: "Answer", sequenceIndex: 1)
+            ]
+            var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed)
+            for refresh in history.since {
+                for kind in refresh.kinds {
+                    items.append(.init(
+                        timestamp: settledAt.addingTimeInterval(Double(items.count)), kind: kind, text: "Row \(items.count)", sequenceIndex: items.count
+                    ))
+                }
+                transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                    existingTranscript: transcript, workingItems: items, terminalState: refresh.state
+                )
+            }
+            let attempt = AgentSelfCompactAttempt(idempotencyKey: "interrupted", note: "Continue the task.", phase: .parked)
+            let saved = AgentSession(
+                id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "Latched",
+                transcript: transcript, agentKind: AgentProviderKind.claudeCode.rawValue,
+                lastRunState: (history.since.last?.state ?? .completed).rawValue, autoEditEnabled: false,
+                selfCompactState: .init(latest: .recoveryRequired(from: attempt, at: settledAt))
+            )
+            let url = sessionFile(root: root, sessionID: sessionID)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(saved).write(to: url)
+
+            let fixture = try await makeFixture(root: root, workspace: workspace)
+            let restored = await fixture.vm.ensureSessionReady(tabID: tabID)
+            XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
+            XCTAssertEqual(
+                fixture.vm.providerSwitchTransitionAdmission(restored),
+                history.answeredSince ? .clear : .hard(AgentSessionLinkSendBlocker.pendingSelfCompact.rawValue),
+                history.name
+            )
+            XCTAssertEqual(restored.selfCompactState, saved.selfCompactState, "Reopening must keep the recovery record")
+            XCTAssertTrue(fixture.providerRequests.events.isEmpty, "Unblocking must not need a new turn")
+        }
+    }
+
     func testRebindPreparationRejectsReacquiredBoundAndUnboundMembers() async throws {
         for loss in ["none", "boundSuccess", "unboundTarget", "boundTarget", "source"] {
             let fixture = try await makeFixture()
@@ -180,7 +235,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let target = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(targetTab)])
         let sourceBinding = try XCTUnwrap(source.persistentSessionBindingIdentity)
         let targetBinding = try XCTUnwrap(target.persistentSessionBindingIdentity)
-        let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"))
+        let windowManager = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"))
+        defer { withExtendedLifetime(windowManager) {} }
+        let registry = windowManager.sessionLinkHost
         fixture.vm.preparedSessionRuntimes = registry
         let intent = try XCTUnwrap(registry.beginRuntimeVisitIntent(sourceBinding.sessionID))
         let gate = TestReleaseFence(name: "rebind worktree release")
@@ -392,9 +449,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             fixture.vm.test_setSuppressesAgentSessionPersistence(false)
             let saves = session.saveRequestGeneration
             var events: [String] = []
-            let attachment = writer.scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = writer.scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                 hydration: { observed, event in
                     XCTAssertTrue(observed === session)
                     XCTAssertFalse(session.hasLoadedPersistedState)
@@ -1245,7 +1300,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let bytes = try JSONEncoder().encode(session)
         let file = folder.appendingPathComponent("ChatSession-\(session.id.uuidString).json")
         var wrote = false
-        let observation = fixture.vm.objectWillChange.sink {
+        let observation = fixture.vm.events.sessionsWillChange.sink {
             guard !wrote else { return }
             do {
                 try bytes.write(to: file, options: .atomic)
@@ -1303,7 +1358,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         )
         defer { builder.cancelRunForTesting(record) }
         var didRegister = false
-        let observation = fixture.vm.objectWillChange.sink {
+        let observation = fixture.vm.events.sessionsWillChange.sink {
             guard !didRegister else { return }
             didRegister = builder.registerRunRecordForTesting(record, makeCurrent: true)
         }
@@ -1441,7 +1496,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertNotNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
         XCTAssertNil(fixture.vm.sessions[healthy.id])
         var activated: [UUID] = []
-        let observer = fixture.prompt.$activeComposeTabID.sink { id in
+        let observer = fixture.prompt.activeComposeTabIDChanges.sink { id in
             if let id {
                 activated.append(id)
             }
@@ -1555,7 +1610,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
 
-        let observer = fixture.manager.$workspaces.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
+        let observer = fixture.manager.events.workspacesChanges.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
             MainActor.assumeIsolated {
                 guard let manager, manager.activeWorkspaceID == workspaceID,
                       let original = proposed.first(where: { $0.id == workspaceID }),
@@ -1599,7 +1654,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
         let edit = "Late publication edit"
-        let observer = fixture.manager.$workspaces.sink { [weak prompt = fixture.prompt] proposed in
+        let observer = fixture.manager.events.workspacesChanges.sink { [weak prompt = fixture.prompt] proposed in
             MainActor.assumeIsolated {
                 guard let original = proposed.first(where: { $0.id == workspaceID }),
                       original.composeTabs.map(\.id) == [neighbor.id],
@@ -1637,7 +1692,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
-        let observer = fixture.manager.$workspaces.sink { [weak vm = fixture.vm] proposed in
+        let observer = fixture.manager.events.workspacesChanges.sink { [weak vm = fixture.vm] proposed in
             MainActor.assumeIsolated {
                 guard let original = proposed.first(where: { $0.id == workspaceID }),
                       !original.composeTabs.contains(where: { $0.id == tabID }),
@@ -1666,7 +1721,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let saveListener = fixture.manager.addBeforeSaveListener { _ in saves.record("save") }
         defer { fixture.manager.removeBeforeSaveListener(saveListener) }
         let edit = "Late edit while selecting the new blank tab"
-        let observer = fixture.manager.$workspaces.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
+        let observer = fixture.manager.events.workspacesChanges.sink { [weak manager = fixture.manager, weak prompt = fixture.prompt] proposed in
             MainActor.assumeIsolated {
                 guard let manager, let selected = proposed.first(where: { $0.id == workspaceID }),
                       let blank = selected.composeTabs.first, blank.id != tabID,
@@ -1734,7 +1789,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         recovered.composeTabID = tabID
         let bytes = try JSONEncoder().encode(recovered)
         var restoredFile = false
-        let observation = fixture.vm.objectWillChange.sink {
+        let observation = fixture.vm.events.sessionsWillChange.sink {
             guard !restoredFile else { return }
             do {
                 try bytes.write(to: file, options: .atomic)
@@ -1944,17 +1999,67 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             XCTAssertTrue(runtime.queue.begin(sessionID: failed.sessionID))
             let composition = try XCTUnwrap(runtime.composition)
             var entered = false
-            runtime.composition = .init(
-                workspace: composition.workspace, workspaceWithID: composition.workspaceWithID,
-                displayName: composition.displayName, isSuppressed: composition.isSuppressed,
-                bypassesSuppression: composition.bypassesSuppression,
-                isPreparedSavedHost: composition.isPreparedSavedHost, saveAdmission: composition.saveAdmission,
-                creationIsCurrent: { handle in
-                    entered = true
-                    return composition.creationIsCurrent(handle)
-                },
-                admitBinding: composition.admitBinding, isRestoringConfiguration: composition.isRestoringConfiguration
-            )
+            final class CreationProbeComposition: AgentSessionPersistenceComposition {
+                let base: any AgentSessionPersistenceComposition
+                let onCreationCheck: () -> Void
+
+                init(base: any AgentSessionPersistenceComposition, onCreationCheck: @escaping () -> Void) {
+                    self.base = base
+                    self.onCreationCheck = onCreationCheck
+                }
+
+                func workspace() -> (any AgentSessionWorkspaceTarget)? {
+                    base.workspace()
+                }
+
+                func workspaceWithID(_ id: UUID) -> (any AgentSessionWorkspaceTarget)? {
+                    base.workspaceWithID(id)
+                }
+
+                func displayName(_ tabID: UUID) -> String {
+                    base.displayName(tabID)
+                }
+
+                func isSuppressed() -> Bool {
+                    base.isSuppressed()
+                }
+
+                func bypassesSuppression() -> Bool {
+                    base.bypassesSuppression()
+                }
+
+                func isPreparedSavedHost() -> Bool {
+                    base.isPreparedSavedHost()
+                }
+
+                func saveAdmission(_ session: AgentTabSession) -> String? {
+                    base.saveAdmission(session)
+                }
+
+                func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
+                    onCreationCheck()
+                    return base.creationIsCurrent(handle)
+                }
+
+                func admitBinding(_ session: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
+                    base.admitBinding(session)
+                }
+
+                func isRestoringConfiguration() -> Bool {
+                    base.isRestoringConfiguration()
+                }
+
+                var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage? {
+                    get { base.canonicalStorage }
+                    set { base.canonicalStorage = newValue }
+                }
+
+                var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)? {
+                    get { base.canonicalDisplayName }
+                    set { base.canonicalDisplayName = newValue }
+                }
+            }
+            runtime.composition = CreationProbeComposition(base: composition) { entered = true }
             let beforeDirty = failed.session.isDirty
             let task = Task { @MainActor in await fixture.vm.retrySessionInitialSave(retry) }
             addTeardownBlock { @MainActor in

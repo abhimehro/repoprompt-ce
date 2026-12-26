@@ -20,535 +20,6 @@ import XCTest
 #if DEBUG
     @MainActor
     final class MCPExportWatchdogIntegrationTests: XCTestCase {
-        func testW2ProductionTerminalObservationHooksPreserveTheResponseAndMailboxCut() async throws {
-            for claude in [true, false] {
-                for mutation in ["none", "premature", "outer"] {
-                    try await proveW0TerminalCut(claude: claude, mutation: mutation, productionCut: true)
-                }
-            }
-        }
-
-        func testW0ClaudeNormalTerminalRevalidatesExactResponseMailboxAndOwnershipCut() async throws {
-            for mutation in ["none", "premature", "veto", "drain", "owner", "active", "outer", "reentry"] {
-                try await proveW0TerminalCut(claude: true, mutation: mutation)
-            }
-        }
-
-        func testW0ClaudeMissingMismatchedAndOrphanNativeAssociationsRemainOrdinary() async throws {
-            for mutation in ["missing-key", "mismatch", "orphan"] {
-                try await proveW0TerminalCut(claude: true, mutation: mutation)
-            }
-        }
-
-        func testW0CodexNormalTerminalRevalidatesHostResponseMailboxAndOwnershipCut() async throws {
-            for mutation in ["none", "host-first", "duplicate-representation", "successor", "premature", "veto", "drain", "owner", "run", "active", "outer", "reentry"] {
-                try await proveW0TerminalCut(claude: false, mutation: mutation)
-            }
-        }
-
-        func testW0CodexTrailingProtocolMetadataPreservesDeclarationEligibilityButUnknownNotificationVetoes() async throws {
-            for mutation in ["trailing-metadata", "trailing-unknown"] {
-                try await proveW0TerminalCut(claude: false, mutation: mutation)
-            }
-        }
-
-        func testW0PinnedCodexMissingMismatchedDuplicateAndForeignWitnessesStayOrdinary() async throws {
-            for mutation in ["missing-key", "malformed-key", "mismatch", "wrong-thread", "native-wrong-thread", "wrong-turn", "orphan", "duplicate-dispatch", "overlap", "heuristic-veto", "unknown-status", "malformed-start", "malformed-result", "native-error", "noncandidate"] {
-                try await proveW0TerminalCut(claude: false, mutation: mutation)
-            }
-        }
-
-        /// The fake provider awaits the REAL socket response before its native result/terminal.
-        /// Negative premature completion deliberately breaks that fence. Membership is injected;
-        /// the ordinary read_file declaration is not registered/certified as self_noop.
-        private func proveW0TerminalCut(claude: Bool, mutation: String, productionCut: Bool = false) async throws {
-            try await MCPSharedServerTestLease.shared.withLease { lease in
-                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
-                let endpoint = try fixture.endpointA()
-                let manager = fixture.networkManager
-                let server = fixture.contextA.window.mcpServer
-                let harness = AgentSessionLinkRunnerHarness(
-                    headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
-                    testWindowID: productionCut ? fixture.contextA.window.windowID : 1,
-                    testMCPServer: productionCut ? server : nil
-                )
-                let session = harness.makeSession(agent: claude ? .claudeCode : .codexExec)
-                session.testInstallPersistentSessionBinding(sessionID: UUID())
-                let runID = UUID()
-                var currentTurnID = "w0-terminal"
-                session.installRunID(runID)
-                session.runState = .running
-                var owner = session.beginRunAttempt(source: "W0-terminal-cut")
-                let decoder = CodexNativeSessionController(
-                    client: CodexAppServerClient(),
-                    runID: runID,
-                    tabID: session.tabID,
-                    windowID: -1,
-                    workspacePaths: .uniform(nil)
-                )
-                if !claude {
-                    session.codexController = decoder
-                    await decoder.test_installThreadState(threadID: "w0-thread", authoritativeTurnID: currentTurnID, routingTurnID: currentTurnID)
-                    session.codexConversationID = "w0-thread"
-                    session.codexPendingTurnKind = .user
-                    await harness.host.test_codexCoordinator.test_handleCodexNativeEvent(.turnStarted(turnID: currentTurnID), session: session)
-                    XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, currentTurnID)
-                }
-                var wakeID = UUID()
-                session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
-                let originEndpoint = DomainAgentSessionLinkEndpointIdentity(
-                    windowID: fixture.contextA.window.windowID,
-                    workspaceID: fixture.contextA.workspaceID,
-                    tabID: owner.binding.tabID,
-                    sessionID: owner.binding.persistentSessionID!,
-                    persistentBindingGeneration: owner.binding.persistentBindingGeneration,
-                    bindingTransitionGeneration: owner.binding.bindingTransitionGeneration
-                )
-                var origin = AgentSelfMCPCallOrigin(endpoint: originEndpoint, runID: runID, runAttemptID: owner.attemptID)
-                let handler = harness.host.test_claudeCoordinator.testToolTrackingHandler(for: session)
-                let codex = harness.host.test_codexCoordinator
-                let mailbox = TestReleaseFence(name: "W0 terminal mailbox \(claude) \(mutation)")
-                let outer = TestReleaseFence(name: "W0 terminal outer observer")
-                let sibling = TestReleaseFence(name: "W0 terminal sibling active")
-                let lateOuter = TestReleaseFence(name: "W0 second outer observer")
-                let flushEntered: XCTestExpectation? = productionCut ? nil : expectation(description: "terminal entered observation flush")
-                var context: ToolInvocationContext?
-                var responseReturned = false
-                var sealEligibility: [Bool] = []
-                var terminalTask: Task<Void, Never>?
-                var requestTask: Task<PersistentMCPTestRPCResponse, Error>?
-                var siblingTask: Task<PersistentMCPTestRPCResponse, Error>?
-                var translator = ClaudeSDKNDJSONTranslator(isRepoPromptToolName: { MCPIntegrationHelper.isRepoPromptToolName($0) })
-                var nativeObserverTask: Task<Void, Never>?
-                var nativeDelivery: XCTestExpectation?
-                var nativeLocalIDs: [UUID] = []
-                var originalNativeEvents: [CodexNativeSessionController.Event] = []
-                let terminalDelivery = AsyncStream<Void>.makeStream()
-                let raw = claude ? "toolu_unmodified_native_string" : "call_original_non_UUID_native_string"
-                session.test_codexQuietDeclarationMembership = { $0.callID == raw && mutation != "noncandidate" }
-                session.test_quietDeclarationMembership = { stream in
-                    stream.claudeToolUseID == raw && stream.toolName == "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file"
-                }
-                @MainActor
-                func native(result: Bool, callID: String? = nil, turnOverride: String? = nil, duplicate: Bool = false) async throws {
-                    if !claude {
-                        let callID = callID ?? raw
-                        let thread = mutation == "native-wrong-thread" ? "foreign-thread" : "w0-thread"
-                        let turn = turnOverride ?? (mutation == "wrong-turn" ? "foreign-turn" : currentTurnID)
-                        if thread != "w0-thread" || turn != currentTurnID {
-                            await decoder.test_installThreadState(threadID: thread, authoritativeTurnID: turn, routingTurnID: turn)
-                        }
-                        let previousSequence = session.runLifecycle.liveness?.lastAcceptedSequence ?? 0
-                        let wasCurrent = session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
-                        let previousEventCount = nativeLocalIDs.count
-                        let delivered = duplicate ? nil : expectation(description: "original native MCP item delivered")
-                        nativeDelivery = delivered
-                        await decoder.test_handleNotification(method: result ? "item/completed" : "item/started", params: [
-                            "threadId": .string(thread), "turnId": .string(turn),
-                            "item": .object([
-                                "type": .string("mcpToolCall"),
-                                "id": .string(callID),
-                                "server": .string(MCPIntegrationHelper.repoPromptMCPServerName),
-                                "tool": .string("read_file"),
-                                "arguments": mutation == "malformed-start" ? .array([]) : .object(["path": .string(fixture.contextA.fileURL.path)]),
-                                "status": .string(mutation == "unknown-status" ? "future-status" : (result ? (mutation == "native-error" ? "failed" : "completed") : "inProgress")),
-                                "result": result ? (mutation == "malformed-result" ? .object([:]) : .object(["content": .array([.object(["type": .string("text"), "text": .string("contents")])])])) : .null
-                            ])
-                        ])
-                        if let delivered { await fulfillment(of: [delivered], timeout: 5) }
-                        nativeDelivery = nil
-                        if thread != "w0-thread" || turn != currentTurnID {
-                            await decoder.test_installThreadState(threadID: "w0-thread", authoritativeTurnID: currentTurnID, routingTurnID: currentTurnID)
-                        } else if duplicate {
-                            XCTAssertEqual(nativeLocalIDs.count, previousEventCount, "The normal canonical decoder deduplicates own representations, not handler entries")
-                        } else if wasCurrent {
-                            XCTAssertGreaterThan(session.runLifecycle.liveness?.lastAcceptedSequence ?? 0, previousSequence, "Membership does not bypass normal accepted tool liveness")
-                        }
-                        return
-                    }
-                    let block: [String: Any] = result
-                        ? ["type": "tool_result", "tool_use_id": raw, "content": [["type": "text", "text": "contents"]]]
-                        : ["type": "tool_use", "id": raw, "name": "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file", "input": ["path": fixture.contextA.fileURL.path]]
-                    let data = try JSONSerialization.data(withJSONObject: ["type": result ? "user" : "assistant", "message": ["content": [block]]])
-                    for stream in translator.parseNDJSONLine(data) {
-                        await harness.host.test_handleStreamResult(stream, session: session, runID: runID, runAttemptID: owner.attemptID)
-                    }
-                }
-                @MainActor
-                func flush() async {
-                    if claude { await handler.waitForPendingEventDeliveries() }
-                    else { await codex.testFlushCodexToolTracking(for: session) }
-                }
-                @MainActor
-                func startTerminal() -> Task<Void, Never> {
-                    Task {
-                        if claude {
-                            let turnID = UUID()
-                            session.claudeExpectedTurnIDs.insert(turnID)
-                            let runner = ClaudeIntegratedAgentModeRunner(
-                                claudeCoordinator: harness.host.test_claudeCoordinator,
-                                hooks: harness.hooks,
-                                terminalCommitBarrier: AgentRunTerminalCommitBarrier()
-                            )
-                            let stream = AsyncStream<NativeAgentRuntimeEvent> { continuation in
-                                continuation.yield(.turnCompleted(turnID: turnID, status: .completed))
-                                continuation.finish()
-                            }
-                            _ = await runner.testConsumeAndFinalizeQuietEvents(stream, session: session, runID: runID, owner: owner)
-                        } else {
-                            await decoder.test_handleNotification(method: "turn/completed", params: [
-                                "threadId": .string("w0-thread"), "turn": .object(["id": .string(currentTurnID), "status": .string("completed")])
-                            ])
-                            for await _ in terminalDelivery.stream {
-                                break
-                            }
-                        }
-                    }
-                }
-                @MainActor
-                func cleanup() async throws {
-                    outer.release()
-                    mailbox.release()
-                    sibling.release()
-                    lateOuter.release()
-                    if let requestTask { _ = try? await requestTask.value }
-                    if let siblingTask { _ = try? await siblingTask.value }
-                    if let terminalTask { await terminalTask.value }
-                    await decoder.shutdown()
-                    if let nativeObserverTask { await nativeObserverTask.value }
-                    terminalDelivery.continuation.finish()
-                    session.test_flushQuietToolObservations = nil
-                    session.test_quietToolObservationsAreComplete = { true }
-                    session.test_observeQuietSealEligibility = nil
-                    server.setBeforeDomainReadContextResolutionForTesting(nil)
-                    await manager.debugSetBeforeToolCompletionObserversForTesting(nil)
-                    if claude { await handler.stopTracking(for: session) } else { await codex.testStopCodexToolTracking(for: session) }
-                    await manager.debugSetDomainPeerIdentityForTesting(connectionID: endpoint.connectionID, identity: nil)
-                    await fixture.cleanup()
-                    try await fixture.assertCleanedUp()
-                }
-                do {
-                    try await Self.prepareCanonicalReadFixture(fixture, endpoint: endpoint, context: fixture.contextA)
-                    await manager.debugSeedConnectionRunRouting(connectionID: endpoint.connectionID, runID: runID, windowID: fixture.contextA.window.windowID)
-                    if claude { await handler.startTracking(runID: runID, session: session, clientNameHint: nil) }
-                    else {
-                        await codex.testStartCodexToolTracking(for: session, runID: runID)
-                        let events = decoder.events
-                        nativeObserverTask = Task {
-                            for await event in events {
-                                await codex.test_handleCodexNativeEvent(event, session: session, sourceController: decoder)
-                                switch event {
-                                case let .toolCall(_, localID, _, identity), let .toolResult(_, localID, _, _, _, identity):
-                                    XCTAssertNotNil(identity)
-                                    XCTAssertNotNil(localID)
-                                    if let localID { nativeLocalIDs.append(localID) }
-                                    originalNativeEvents.append(event)
-                                    nativeDelivery?.fulfill()
-                                case .turnCompleted: terminalDelivery.continuation.yield(())
-                                default: break
-                                }
-                            }
-                        }
-                    }
-                    server.setBeforeDomainReadContextResolutionForTesting { packet in
-                        if context != nil {
-                            if mutation == "duplicate-dispatch" {
-                                XCTAssertFalse(session.quietLedger.enterDeclarationBody(owner: owner, hostInvocationID: packet.invocationID))
-                            } else { await sibling.enterAndWait() }
-                            return
-                        }
-                        context = packet
-                        // Injected handler entry, before domain validation/resolution. No real self_noop.
-                        XCTAssertTrue(session.quietLedger.enterDeclarationBody(owner: owner, hostInvocationID: packet.invocationID))
-                        await flush()
-                        let accepted = session.quietLedger.acceptDeclarationBody(
-                            owner: owner,
-                            hostInvocationID: packet.invocationID,
-                            wakeID: wakeID,
-                            origin: origin,
-                            currentEndpoint: originEndpoint,
-                            currentRunID: session.runID
-                        )
-                        XCTAssertEqual(accepted, !["missing-key", "malformed-key", "wrong-thread", "heuristic-veto", "unknown-status", "malformed-start", "noncandidate"].contains(mutation) && (claude || mutation != "mismatch"), "\(claude ? "Claude" : "Codex") \(mutation)")
-                        if mutation == "reentry" { XCTAssertFalse(session.quietLedger.enterDeclarationBody(owner: owner, hostInvocationID: packet.invocationID)) }
-                    }
-                    await manager.debugSetBeforeToolCompletionObserversForTesting { id, name in
-                        if id == endpoint.connectionID, name == "read_file" { await outer.enterAndWait() }
-                    }
-                    if !["orphan", "host-first"].contains(mutation) { try await native(result: false) }
-                    if mutation == "duplicate-representation" { try await native(result: false, duplicate: true) }
-                    if mutation == "heuristic-veto" {
-                        codex.testSimulateRepoPromptToolCall(invocationID: nil, toolName: "read_file", args: [:], session: session)
-                    }
-                    let requestMeta: [String: Any] = claude
-                        ? (mutation == "missing-key" ? [:] : ["claudecode/toolUseId": mutation == "mismatch" ? "different-native-string" : raw])
-                        : (mutation == "missing-key" ? [:] : [
-                            "callId": mutation == "malformed-key" ? 7 : (mutation == "mismatch" ? "different-call" : raw),
-                            "threadId": mutation == "wrong-thread" ? "foreign-thread" : "w0-thread",
-                            "itemId": "originating-item-is-NOT-the-call-id", "sessionId": "fixture-session", "windowId": "fixture-window"
-                        ])
-                    requestTask = Task {
-                        let response = try await endpoint.client.request(method: "tools/call", params: [
-                            "name": "read_file", "arguments": ["path": fixture.contextA.fileURL.path],
-                            "_meta": requestMeta
-                        ])
-                        responseReturned = true
-                        return response
-                    }
-                    guard await outer.waitUntilEntered() else { throw CancellationError() }
-                    await flush()
-                    if mutation == "host-first" { try await native(result: false) }
-                    let hostID = try XCTUnwrap(context?.invocationID)
-                    XCTAssertTrue(nativeLocalIDs.allSatisfy { $0 != hostID }, "A native UUID/hash is never set equal to the real socket-generated host UUID")
-                    if !claude { XCTAssertEqual(context?.codexCallID, mutation == "missing-key" || mutation == "malformed-key" ? nil : (mutation == "mismatch" ? "different-call" : raw)) }
-                    XCTAssertFalse(server.hasActiveToolExecutions(runID: runID))
-                    XCTAssertTrue(manager.debugHasPendingToolCardObservations(windowID: fixture.contextA.window.windowID, runID: runID))
-                    XCTAssertFalse(responseReturned)
-                    session.test_observeQuietSealEligibility = { sealEligibility.append($0) }
-                    if !productionCut {
-                        session.test_flushQuietToolObservations = {
-                            flushEntered?.fulfill()
-                            // Native terminal alone, no-active, or an idle FIFO is insufficient.
-                            guard !server.hasActiveToolExecutions(runID: runID),
-                                  !manager.debugHasPendingToolCardObservations(windowID: fixture.contextA.window.windowID, runID: runID),
-                                  claude ? handler.hasExactNativeResult(hostInvocationID: hostID, owner: owner, session: session)
-                                  : session.quietLedger.codexAssociationHasNativeResult(owner: owner, hostID: hostID, runID: session.runID, threadID: session.codexConversationID)
-                            else { return false }
-                            await flush()
-                            return true
-                        }
-                        session.test_quietToolObservationsAreComplete = {
-                            let ids = session.items.filter { $0.kind == .toolCall || $0.kind == .toolResult }.compactMap(\.toolInvocationID)
-                            let identityComplete = claude
-                                ? handler.hasCompleteExactAssociation(hostInvocationID: hostID, owner: owner, session: session)
-                                : session.quietLedger.codexAssociationIsComplete(owner: owner, hostID: hostID, runID: session.runID, threadID: session.codexConversationID)
-                            return identityComplete && !server.hasActiveToolExecutions(runID: runID)
-                                && !manager.debugHasPendingToolCardObservations(windowID: fixture.contextA.window.windowID, runID: runID)
-                                && session.quietLedger.declarationMaySeal(owner: owner, canonicalInvocations: ids)
-                        }
-                    }
-                    if mutation == "premature" {
-                        terminalTask = startTerminal()
-                        await terminalTask?.value
-                        if let flushEntered { await fulfillment(of: [flushEntered], timeout: 5) }
-                        XCTAssertEqual(sealEligibility, [false], "Successful native terminal cannot cover an outer observer not yet returned")
-                        let settledFacts = session.quietLedger.facts
-                        outer.release()
-                        _ = try await requestTask?.value
-                        try await native(result: true)
-                        await flush()
-                        XCTAssertEqual(session.quietLedger.facts, settledFacts, "Late exact evidence cannot mutate a completed seal")
-                    } else {
-                        if claude { handler.enqueueEventDeliveryBarrierForTesting { await mailbox.enterAndWait() } }
-                        else { codex.testEnqueueCodexToolTrackingBarrier(for: session) { await mailbox.enterAndWait() } }
-                        guard await mailbox.waitUntilEntered() else { throw CancellationError() }
-                        outer.release()
-                        let response = try await XCTUnwrap(requestTask).value
-                        XCTAssertTrue(try Self.toolResultText(response).contains(fixture.contextA.sentinel))
-                        XCTAssertTrue(responseReturned)
-                        if mutation == "overlap" { try await native(result: false, callID: "another-call-with-identical-arguments") }
-                        if mutation == "duplicate-dispatch" {
-                            _ = try await endpoint.client.request(method: "tools/call", params: ["name": "read_file", "arguments": ["path": fixture.contextA.fileURL.path], "_meta": requestMeta])
-                        }
-                        try await native(result: true)
-                        if mutation == "duplicate-representation" { try await native(result: true, duplicate: true) }
-                        if !claude, ["none", "host-first", "successor", "duplicate-representation"].contains(mutation) {
-                            XCTAssertEqual(nativeLocalIDs.count, 2)
-                            XCTAssertEqual(nativeLocalIDs.first, nativeLocalIDs.last, "Started/completed are normal representations, not two dispatches")
-                            XCTAssertEqual(session.quietLedger.declarationBodyEntryCardinality(owner: owner), 1)
-                        }
-                        if mutation == "reentry" { XCTAssertEqual(session.quietLedger.declarationBodyEntryCardinality(owner: owner), 2) }
-                        if mutation == "trailing-metadata" {
-                            // Both outside-output variants trail the exact body/result and are
-                            // consumed by the real decoder/coordinator before normal terminal.
-                            await decoder.test_handleNotification(method: "turn/moderationMetadata", params: [
-                                "threadId": .string("w0-thread"), "turnId": .string(currentTurnID), "metadata": .null
-                            ])
-                            await decoder.test_handleNotification(method: "thread/settings/updated", params: CodexProtocolMetadataTestFixtures.settings(threadID: "w0-thread"))
-                        } else if mutation == "trailing-unknown" {
-                            await decoder.test_handleNotification(method: "thread/futureMetadata/updated", params: ["threadId": .string("w0-thread"), "metadata": .object([:])])
-                        }
-                        terminalTask = startTerminal()
-                        if let flushEntered { await fulfillment(of: [flushEntered], timeout: 5) }
-                        else {
-                            try await AsyncTestWait.waitUntil("production terminal awaits its existing mailbox before phase acquisition") {
-                                (claude ? handler.pendingEventDeliveryWaiterCountForTesting : codex.testCodexToolTrackingWaiterCount(for: session)) > 0
-                            }
-                        }
-                        if !["missing-key", "malformed-key", "mismatch", "wrong-thread", "native-wrong-thread", "wrong-turn", "orphan", "overlap", "unknown-status", "native-error"].contains(mutation) {
-                            XCTAssertTrue(sealEligibility.isEmpty, "Returned response only enqueues completion; terminal must await FIFO")
-                        }
-                        if mutation == "veto" { session.quietLedger.noteOccurrence(owner: owner) }
-                        if mutation == "drain" { session.bumpProviderTerminalDrainGeneration() }
-                        if mutation == "run" { session.installRunID(UUID()) }
-                        if mutation == "owner" { _ = session.endRunAttempt(ifCurrent: owner, source: "W0 stale terminal")
-                            let successor = session.beginRunAttempt(source: "W0 successor")
-                            session.quietLedger.markRoutineWake(owner: successor, wakeID: UUID())
-                        }
-                        if mutation == "active" || mutation == "outer" {
-                            if mutation == "outer" {
-                                await manager.debugSetBeforeToolCompletionObserversForTesting { _, _ in await lateOuter.enterAndWait() }
-                            }
-                            siblingTask = Task { try await endpoint.callTool(name: "read_file", arguments: ["path": fixture.contextA.fileURL.path]) }
-                            guard await sibling.waitUntilEntered() else { throw CancellationError() }
-                            if mutation == "outer" {
-                                sibling.release()
-                                guard await lateOuter.waitUntilEntered() else { throw CancellationError() }
-                                XCTAssertFalse(server.hasActiveToolExecutions(runID: runID))
-                                XCTAssertTrue(manager.debugHasPendingToolCardObservations(windowID: fixture.contextA.window.windowID, runID: runID))
-                            }
-                        }
-                        mailbox.release()
-                        await terminalTask?.value
-                        if mutation == "owner" || mutation == "drain" || mutation == "run" {
-                            XCTAssertTrue(sealEligibility.isEmpty, "SECOND ownership/provider-drain guard must abort rather than seal")
-                            XCTAssertNil(session.lastTerminalCommitRevision)
-                            if mutation == "owner" {
-                                let successor = try XCTUnwrap(session.activeRunOwnership)
-                                XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: successor), "Queued old-attempt completion cannot poison the fresh successor")
-                            }
-                        } else {
-                            XCTAssertEqual(sealEligibility, [mutation == "none" || mutation == "host-first" || mutation == "successor" || mutation == "duplicate-representation" || mutation == "trailing-metadata"], "\(claude ? "Claude" : "Codex") \(mutation)")
-                            XCTAssertNotNil(session.lastTerminalCommitRevision, "Actual runner successful terminal used the normal barrier")
-                        }
-                        if mutation == "reentry" {
-                            XCTAssertEqual(session.items.count(where: { $0.toolInvocationID == hostID }), 1)
-                        }
-                    }
-                    if mutation == "successor" {
-                        let previousOwner = owner
-                        currentTurnID = "w0-successor"
-                        session.installRunID(runID)
-                        session.runState = .running
-                        owner = session.beginRunAttempt(source: "W0 Codex same-run successor")
-                        wakeID = UUID()
-                        origin = AgentSelfMCPCallOrigin(endpoint: originEndpoint, runID: runID, runAttemptID: owner.attemptID)
-                        session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
-                        session.codexPendingTurnKind = .user
-                        await decoder.test_installThreadState(threadID: "w0-thread", authoritativeTurnID: currentTurnID, routingTurnID: currentTurnID)
-                        await decoder.test_handleNotification(method: "turn/started", params: ["threadId": .string("w0-thread"), "turn": .object(["id": .string(currentTurnID)])])
-                        await codex.testStartCodexToolTracking(for: session, runID: runID)
-                        context = nil
-                        let stale = try XCTUnwrap(originalNativeEvents.first)
-                        await codex.test_handleCodexNativeEvent(stale, session: session, sourceController: decoder)
-                        XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: owner), "Stale native origin cannot poison or qualify a successor")
-                        try await native(result: false)
-                        _ = try await endpoint.client.request(method: "tools/call", params: ["name": "read_file", "arguments": ["path": fixture.contextA.fileURL.path], "_meta": requestMeta])
-                        await flush()
-                        try await native(result: true)
-                        let successorH = try XCTUnwrap(context?.invocationID)
-                        XCTAssertNotEqual(successorH, hostID)
-                        XCTAssertTrue(session.quietLedger.codexAssociationIsComplete(owner: owner, hostID: successorH, runID: runID, threadID: "w0-thread"))
-                        XCTAssertFalse(session.quietLedger.codexAssociationIsComplete(owner: previousOwner, hostID: successorH, runID: runID, threadID: "w0-thread"))
-                        XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: owner))
-                    }
-                    try await cleanup()
-                } catch { try? await cleanup()
-                    throw error
-                }
-            }
-        }
-
-        /// Fixture metadata follows Helm's static client evidence. This does NOT verify that a
-        /// live client emits the key or that it equals the native stream ID.
-        func testW0CandidateClaudeNativeStringJoinsRealHostContextInBothOrdersAndDuplicateDispatchVetoes() async throws {
-            try await MCPSharedServerTestLease.shared.withLease { lease in
-                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
-                let endpoint = try fixture.endpointA()
-                let manager = fixture.networkManager
-                let server = fixture.contextA.window.mcpServer
-                let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
-                let session = harness.makeSession(agent: .claudeCode)
-                let runID = UUID()
-                session.installRunID(runID)
-                session.runState = .running
-                var owner = session.beginRunAttempt(source: "W0-candidate-native-metadata")
-                session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
-                let handler = harness.host.test_claudeCoordinator.testToolTrackingHandler(for: session)
-                var translator = ClaudeSDKNDJSONTranslator(isRepoPromptToolName: { MCPIntegrationHelper.isRepoPromptToolName($0) })
-                var contexts: [ToolInvocationContext] = []
-                let name = "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file"
-                let path = fixture.contextA.fileURL.path
-                session.test_quietDeclarationMembership = { $0.claudeToolUseID == "toolu_before" || $0.claudeToolUseID == "toolu_after" }
-                @MainActor
-                func native(_ raw: String, result: Bool = false) async throws -> UUID {
-                    let block: [String: Any] = result
-                        ? ["type": "tool_result", "tool_use_id": raw, "content": [["type": "text", "text": "contents"]]]
-                        : ["type": "tool_use", "id": raw, "name": name, "input": ["path": path]]
-                    let line = try JSONSerialization.data(withJSONObject: ["type": result ? "user" : "assistant", "message": ["content": [block]]])
-                    let stream = try XCTUnwrap(translator.parseNDJSONLine(line).first { $0.type == (result ? "tool_result" : "tool_call") })
-                    XCTAssertEqual(stream.claudeToolUseID, raw)
-                    await harness.host.test_handleStreamResult(stream, session: session, runID: runID, runAttemptID: owner.attemptID)
-                    return try XCTUnwrap(stream.toolInvocationID)
-                }
-                @MainActor
-                func cleanup() async throws {
-                    server.setBeforeDomainReadContextResolutionForTesting(nil)
-                    await handler.stopTracking(for: session)
-                    await manager.debugSetDomainPeerIdentityForTesting(connectionID: endpoint.connectionID, identity: nil)
-                    await fixture.cleanup()
-                    try await fixture.assertCleanedUp()
-                }
-                do {
-                    try await Self.prepareCanonicalReadFixture(fixture, endpoint: endpoint, context: fixture.contextA)
-                    await manager.debugSeedConnectionRunRouting(connectionID: endpoint.connectionID, runID: runID, windowID: fixture.contextA.window.windowID)
-                    await handler.startTracking(runID: runID, session: session, clientNameHint: nil)
-                    // The production runner registers tracking before sendClaudeNativeMessage resets the turn.
-                    handler.resetTurnState(for: session)
-                    server.setBeforeDomainReadContextResolutionForTesting { contexts.append($0) }
-                    var hostIDs: [UUID] = []
-                    for (index, raw) in ["toolu_before", "toolu_after"].enumerated() {
-                        let providerID = index == 0 ? try await native(raw) : nil
-                        let response = try await endpoint.client.request(method: "tools/call", params: [
-                            "name": "read_file", "arguments": ["path": path], "_meta": ["claudecode/toolUseId": raw]
-                        ])
-                        XCTAssertNotEqual(try Self.responseObject(from: response)["result"].flatMap { $0 as? [String: Any] }?["isError"] as? Bool, true)
-                        await handler.waitForPendingEventDeliveries()
-                        let context = try XCTUnwrap(contexts.last)
-                        XCTAssertEqual(context.claudeToolUseID, raw)
-                        XCTAssertEqual(context.metadata.invocationID, context.invocationID)
-                        let nativeID: UUID = if let providerID { providerID } else { try await native(raw) }
-                        XCTAssertNotEqual(nativeID, context.invocationID, "No crafted equal UUID; only the raw native string joins the two paths")
-                        _ = try await native(raw, result: true)
-                        XCTAssertTrue(handler.hasCompleteExactAssociation(hostInvocationID: context.invocationID, owner: owner, session: session))
-                        hostIDs.append(context.invocationID)
-                    }
-                    XCTAssertNotEqual(hostIDs[0], hostIDs[1])
-                    XCTAssertEqual(session.items.count, 2, "Identical name/arguments do not collapse distinct exact native strings")
-                    XCTAssertEqual(Set(session.items.compactMap(\.toolInvocationID)), Set(hostIDs))
-                    XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: owner), "Correlation-only injected candidate; no production quiet certification")
-                    let duplicate = try await endpoint.client.request(method: "tools/call", params: [
-                        "name": "read_file", "arguments": ["path": path], "_meta": ["claudecode/toolUseId": "toolu_before"]
-                    ])
-                    XCTAssertTrue(try Self.toolResultText(duplicate).contains(fixture.contextA.sentinel))
-                    await handler.waitForPendingEventDeliveries()
-                    XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner))
-                    XCTAssertFalse(handler.hasCompleteExactAssociation(hostInvocationID: hostIDs[0], owner: owner, session: session))
-                    let previousOwner = owner
-                    XCTAssertTrue(session.endRunAttempt(ifCurrent: owner, source: "W0 exact successor"))
-                    owner = session.beginRunAttempt(source: "W0 exact successor")
-                    session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
-                    handler.resetTurnState(for: session)
-                    // Same process/run, same raw native string; only a fresh attempt may join.
-                    await handler.startTracking(runID: runID, session: session, clientNameHint: nil)
-                    _ = try await native("toolu_before")
-                    _ = try await endpoint.client.request(method: "tools/call", params: [
-                        "name": "read_file", "arguments": ["path": path], "_meta": ["claudecode/toolUseId": "toolu_before"]
-                    ])
-                    await handler.waitForPendingEventDeliveries()
-                    _ = try await native("toolu_before", result: true)
-                    let successorID = try XCTUnwrap(contexts.last?.invocationID)
-                    XCTAssertFalse(hostIDs.contains(successorID))
-                    XCTAssertTrue(handler.hasCompleteExactAssociation(hostInvocationID: successorID, owner: owner, session: session))
-                    XCTAssertFalse(handler.hasCompleteExactAssociation(hostInvocationID: successorID, owner: previousOwner, session: session))
-                    XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: owner))
-                    try await cleanup()
-                } catch { try? await cleanup()
-                    throw error
-                }
-            }
-        }
-
         func testW0MissingMalformedAndUnrelatedMetadataDoNotChangeOtherClientExecutionOrResults() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
@@ -643,7 +114,7 @@ import XCTest
         }
 
         /// W0(a): exercises the real network handler, wrapper active set, context UUID, observer
-        /// delivery and tracker FIFO. No self_noop registration or provider process is involved.
+        /// delivery and tracker FIFO. No provider process is involved.
         func testW0WrapperCleanupAndMailboxIdleDoNotFenceFutureObserverAndResponseDoesNotDrainMailbox() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
@@ -1610,6 +1081,157 @@ import XCTest
             }
         }
 
+        /// A severed helper cannot reconnect as itself: its provider launches another process with
+        /// another token. That replacement must rejoin the same run and tab, exactly once.
+        func testHelperRelaunchedAfterWatchdogAbortRejoinsItsRunAndTabOnce() async throws {
+            for presentsTicket in [true, false] {
+                try await withReadyRunCatalogAgent { manager, agent, receipt, _ in
+                    let clientName = agent.endpoint.clientName
+                    await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: agent.runID, registration: receipt)
+                    func relaunch() async throws -> PersistentMCPTestEndpoint {
+                        try await PersistentMCPTestEndpoint.make(
+                            label: "watchdog-replacement", networkManager: manager, clientName: clientName,
+                            useProductionAgentAdmission: true, verifyHelper: true,
+                            runBindingTicket: presentsTicket ? receipt.runBindingTicket : nil,
+                            requiredToolNames: [MCPWindowToolName.manageSelection]
+                        )
+                    }
+                    await Self.abortForWatchdog(agent.endpoint.connectionID, manager: manager)
+                    let replacement = try await relaunch()
+                    let runID = await manager.runIDForConnection(replacement.connectionID)
+                    XCTAssertEqual(runID, agent.runID, "ticket=\(presentsTicket)")
+                    let tabID = await MainActor.run {
+                        agent.host.route.runRouteBindings.tabContextByConnectionID[replacement.connectionID]?.tabID
+                    }
+                    XCTAssertEqual(tabID, agent.context.tabID)
+                    let selection = try await Self.toolResultText(replacement.callTool(
+                        name: MCPWindowToolName.manageSelection, arguments: ["op": "get"]
+                    ))
+                    XCTAssertFalse(selection.contains("No tab context is bound"), selection)
+
+                    let remaining = await manager.pendingPoliciesByClient.values.joined().filter { $0.runID == agent.runID }
+                    XCTAssertTrue(remaining.isEmpty, "The replacement policy is single use")
+                    try await Self.assertNewHelperStaysUnbound(
+                        agent, manager: manager, ticket: presentsTicket ? receipt.runBindingTicket : nil, "second helper"
+                    )
+                    let owner = await manager.runIDForConnection(replacement.connectionID)
+                    XCTAssertEqual(owner, agent.runID, "A refused peer must not displace the replacement")
+                    await Self.cleanupEndpoint(replacement, manager: manager)
+                }
+            }
+        }
+
+        func testWatchdogReplacementIgnoresReportedPIDAndRollsBackIfProviderLeavesDuringCommit() async throws {
+            for presentsTicket in [true, false] {
+                try await withReadyRunCatalogAgent { manager, agent, receipt, _ in
+                    let client = agent.endpoint.clientName
+                    let ticket = presentsTicket ? try XCTUnwrap(receipt.runBindingTicket) : nil
+                    await manager.registerExpectedAgentPID(getpid(), for: client, runID: agent.runID, registration: receipt)
+                    await Self.abortForWatchdog(agent.endpoint.connectionID, manager: manager)
+
+                    // A matching handshake PID alone must neither select a purpose nor spend the policy.
+                    let claimed = UUID()
+                    await manager.debugSetBootstrapRunBindingTicketForTesting(ticket, connectionID: claimed)
+                    let purpose = await manager.purposeForNewBootstrapConnection(
+                        clientName: client, sessionToken: UUID().uuidString, runBindingTicket: ticket, observedKernelPeerPID: nil
+                    )
+                    XCTAssertEqual(purpose, .unknown)
+                    let attempt = await manager.debugApplyPendingPolicy(
+                        clientName: client, connectionID: claimed, clientPid: Int(getpid()), sessionKey: UUID().uuidString
+                    )
+                    XCTAssertEqual(attempt.outcome, presentsTicket ? "rejected:invalid_run_binding_ticket" : "fallback")
+                    XCTAssertNil(attempt.runID)
+                    await manager.removeConnection(claimed)
+
+                    // A kernel-identified helper reaches the actual route commit. Revoke the
+                    // provider while it waits, without retiring the run or changing its ticket.
+                    await manager.debugSuspendNextPendingPolicyCommit()
+                    let replacement = Task {
+                        try await Self.assertNewHelperStaysUnbound(agent, manager: manager, ticket: ticket, "provider revoked")
+                    }
+                    let suspended = await Self.waitUntil { await manager.debugIsPendingPolicyCommitSuspended() }
+                    await manager.clearExpectedAgentPID(getpid(), for: client, runID: agent.runID, registration: receipt)
+                    await manager.debugResumePendingPolicyCommit()
+                    try await replacement.value
+                    XCTAssertTrue(suspended)
+                    let policies = await manager.pendingPoliciesByClient.values.joined().filter { $0.runID == agent.runID }
+                    XCTAssertEqual(policies.count, 1)
+                    let pending = try XCTUnwrap(policies.first)
+                    XCTAssertTrue(pending.isWatchdogReplacement)
+                    XCTAssertNil(pending.reservationConnectionID)
+                }
+            }
+        }
+
+        func testWatchdogReplacementIsNeverIssuedWithoutLiveVerifiableOwnership() async throws {
+            enum Scenario: CaseIterable { case noRegisteredProcess, unrelatedProcess, endedRun, ordinaryRemoval, registeredAgain }
+            for scenario in Scenario.allCases {
+                try await withReadyRunCatalogAgent { manager, agent, receipt, _ in
+                    let clientName = agent.endpoint.clientName
+                    if scenario != .noRegisteredProcess {
+                        // No process has this PID, so it cannot be an ancestor of the peer.
+                        let pid = scenario == .unrelatedProcess ? pid_t.max - 1 : getpid()
+                        await manager.registerExpectedAgentPID(pid, for: clientName, runID: agent.runID, registration: receipt)
+                    }
+                    if scenario == .ordinaryRemoval {
+                        await manager.removeConnection(agent.endpoint.connectionID)
+                    } else {
+                        await Self.abortForWatchdog(agent.endpoint.connectionID, manager: manager)
+                    }
+                    if scenario == .endedRun { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+                    if scenario == .registeredAgain {
+                        // The same run moves to another window, with no route owner to fence it.
+                        _ = await manager.installClientConnectionPolicy(
+                            for: "another-client", windowID: agent.host.routeID + 1000, restrictedTools: [],
+                            runID: agent.runID, purpose: .agentModeRun, requiresExpectedAgentPID: true
+                        )
+                    }
+                    await manager.pruneExpiredPolicies(for: clientName)
+                    let queued = await manager.pendingPoliciesByClient.values.joined().contains {
+                        $0.runID == agent.runID && $0.isWatchdogReplacement
+                    }
+                    XCTAssertEqual(queued, scenario == .unrelatedProcess, "\(scenario)")
+                    if scenario == .unrelatedProcess {
+                        let mustWait = await manager.hasPIDGatedPendingPolicy(for: clientName)
+                        XCTAssertFalse(mustWait, "Recovery must not hold unrelated clients")
+                        let id = UUID()
+                        let attempted = await manager.debugApplyPendingPolicy(
+                            clientName: clientName, connectionID: id, clientPid: Int(getpid()), pidGateTimeout: 0
+                        )
+                        XCTAssertEqual(attempted.outcome, "fallback")
+                        await manager.removeConnection(id)
+                    }
+                    // The original ticket was spent at launch, so holding it proves nothing here.
+                    for ticket in [nil, receipt.runBindingTicket] {
+                        try await Self.assertNewHelperStaysUnbound(agent, manager: manager, ticket: ticket, "\(scenario)")
+                    }
+                }
+            }
+        }
+
+        /// Ordinary client approval can still admit an unknown helper. It must not acquire the run.
+        private static func assertNewHelperStaysUnbound(
+            _ agent: QueuedSessionAdminAgent, manager: ServerNetworkManager, ticket: String?, _ message: String
+        ) async throws {
+            let stranger = try await PersistentMCPTestEndpoint.make(
+                label: "watchdog-stranger", networkManager: manager, clientName: agent.endpoint.clientName,
+                runBindingTicket: ticket, requiredToolNames: []
+            )
+            let runID = await manager.runIDForConnection(stranger.connectionID)
+            XCTAssertNil(runID, message)
+            let context = await MainActor.run { agent.host.route.runRouteBindings.tabContextByConnectionID[stranger.connectionID] }
+            XCTAssertNil(context, message)
+            await cleanupEndpoint(stranger, manager: manager)
+        }
+
+        private static func abortForWatchdog(_ connectionID: UUID, manager: ServerNetworkManager) async {
+            await manager.abortConnectionForExecutionWatchdog(
+                connectionID, toolName: MCPWindowToolName.setStatus, invocationID: UUID(), elapsedMilliseconds: 36000,
+                handlerPhase: nil, handlerPhaseAgeMilliseconds: nil,
+                executionDeadlineMilliseconds: 30000, cleanupGraceMilliseconds: 5000
+            )
+        }
+
         func testAntigravityWarmLinkUsesFreshPolicyOnOriginalSocket() async throws {
             try await checkWarmLink(.verified)
         }
@@ -1685,6 +1307,30 @@ import XCTest
                 XCTAssertEqual(policyID, closeOrigin ? nil : receipt.policyID)
                 XCTAssertTrue(receipt.isConsumed)
                 XCTAssertNil(owner.runRouteBindings.connectionID(forRunID: agent.runID))
+            }
+        }
+
+        func testDeferredRouteRecoveryRequiresPhysicalSocketDisconnect() async throws {
+            try await withReadyRunCatalogAgent(antigravityVerification: true) { manager, agent, receipt, route in
+                let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
+                session.runState = .completed
+                XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred route recovery"))
+                await manager.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: true)
+                let retained = await manager.deferredTransports[agent.runID]
+                XCTAssertEqual(retained?.policyID, receipt.policyID)
+                XCTAssertNil(agent.host.route.runRouteBindings.connectionID(forRunID: agent.runID))
+                XCTAssertTrue(manager.hasLiveProviderInputConnection(route))
+                let warm = await ACPDeferredRouteRecovery.droppedTransport(runID: agent.runID, network: manager)
+                XCTAssertNil(warm)
+
+                agent.endpoint.client.close()
+                let disconnected = await Self.waitUntil { !manager.hasLiveProviderInputConnection(route) }
+                XCTAssertTrue(disconnected)
+                let dropped = await ACPDeferredRouteRecovery.droppedTransport(runID: agent.runID, network: manager)
+                XCTAssertEqual(dropped?.route, route)
+                XCTAssertEqual(dropped?.policyID, receipt.policyID)
+                XCTAssertEqual(dropped?.providerPID, getpid())
+                XCTAssertEqual(dropped?.writer, retained?.binding.writer)
             }
         }
 
@@ -2294,6 +1940,1134 @@ import XCTest
                     _ = try? await held.value
                     throw error
                 }
+            }
+        }
+
+        private final class IntegrationVirtualPacerClock: Sendable {
+            private struct Sleeper {
+                let id: UUID
+                let wakeAt: Duration
+                let continuation: CheckedContinuation<Void, Error>
+            }
+
+            private struct State {
+                var now: Duration = .zero
+                var sleepers: [Sleeper] = []
+                var registering = Set<UUID>()
+                var cancelledBeforeRegister = Set<UUID>()
+            }
+
+            private let state = OSAllocatedUnfairLock(initialState: State())
+
+            var pacerClock: MCPToolListAdmissionPacer.Clock {
+                MCPToolListAdmissionPacer.Clock(
+                    now: { self.currentTime() },
+                    sleep: { try await self.wait(for: $0) }
+                )
+            }
+
+            func currentTime() -> Duration {
+                state.withLock { $0.now }
+            }
+
+            func waitUntilSleeperCount(atLeast target: Int) async throws {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while state.withLock({ $0.sleepers.count }) < target {
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < deadline else {
+                        let count = state.withLock { $0.sleepers.count }
+                        throw PacerWaitTimeout(expected: target, actual: count)
+                    }
+                    await Task.yield()
+                }
+            }
+
+            func wait(for duration: Duration) async throws {
+                try Task.checkCancellation()
+                let id = UUID()
+                _ = state.withLock { $0.registering.insert(id) }
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        let cancelled = state.withLock { state -> Bool in
+                            state.registering.remove(id)
+                            if state.cancelledBeforeRegister.remove(id) != nil {
+                                return true
+                            }
+                            state.sleepers.append(
+                                Sleeper(id: id, wakeAt: state.now + duration, continuation: continuation)
+                            )
+                            return false
+                        }
+                        if cancelled {
+                            continuation.resume(throwing: CancellationError())
+                        }
+                    }
+                } onCancel: {
+                    let removed = state.withLock { state -> Sleeper? in
+                        if state.registering.contains(id) {
+                            state.cancelledBeforeRegister.insert(id)
+                            return nil
+                        }
+                        guard let index = state.sleepers.firstIndex(where: { $0.id == id }) else {
+                            return nil
+                        }
+                        return state.sleepers.remove(at: index)
+                    }
+                    removed?.continuation.resume(throwing: CancellationError())
+                }
+            }
+
+            func advance(by delta: Duration) {
+                let due = state.withLock { state -> [Sleeper] in
+                    state.now += delta
+                    let now = state.now
+                    var woken: [Sleeper] = []
+                    var pending: [Sleeper] = []
+                    for sleeper in state.sleepers {
+                        if sleeper.wakeAt <= now {
+                            woken.append(sleeper)
+                        } else {
+                            pending.append(sleeper)
+                        }
+                    }
+                    state.sleepers = pending
+                    return woken
+                }
+                for sleeper in due {
+                    sleeper.continuation.resume()
+                }
+            }
+        }
+
+        private struct PacerWaitTimeout: Error {
+            let expected: Int
+            let actual: Int
+        }
+
+        private func waitUntilPacerQueued(
+            _ pacer: MCPToolListAdmissionPacer,
+            equals expectedCount: Int
+        ) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while pacer.diagnostics().queuedWaiterCount != expectedCount {
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else {
+                    throw PacerWaitTimeout(expected: expectedCount, actual: pacer.diagnostics().queuedWaiterCount)
+                }
+                await Task.yield()
+            }
+        }
+
+        private func waitForDeliveries(_ manager: ServerNetworkManager, connectionID: UUID? = nil) async throws {
+            try await AsyncTestWait.waitUntil("Tool list notifications delivered", timeout: 5) {
+                await !(manager.debugHasToolListChangedDeliveriesForTesting(connectionID: connectionID))
+            }
+        }
+
+        func testScopedBroadcastLeavesUnrelatedWindowWatermarkAndNotificationsUntouchedWhileNotifyingUnboundClients() async throws {
+            let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
+            let connAID = UUID()
+            let connBID = UUID()
+            let connUnboundID = UUID()
+            let connRunWindowOverrideID = UUID()
+            let connA = TestMCPServerConnection()
+            let connB = TestMCPServerConnection()
+            let connUnbound = TestMCPServerConnection()
+            let connRunWindowOverride = TestMCPServerConnection()
+            let runA = UUID()
+            let runB = UUID()
+            let runOverride = UUID()
+
+            await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connAID, connection: connA, pendingClientID: "codex-mcp-client")
+            await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connBID, connection: connB, pendingClientID: "claude-code")
+            await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connUnboundID, connection: connUnbound, pendingClientID: "cursor")
+            await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connRunWindowOverrideID, connection: connRunWindowOverride, pendingClientID: "antigravity-client")
+
+            _ = await manager.installClientConnectionPolicy(
+                for: "codex-mcp-client", windowID: 101, restrictedTools: [],
+                runID: runA, purpose: .agentModeRun
+            )
+            _ = await manager.installClientConnectionPolicy(
+                for: "claude-code", windowID: 102, restrictedTools: [],
+                runID: runB, purpose: .agentModeRun
+            )
+            _ = await manager.installClientConnectionPolicy(
+                for: "antigravity-client", windowID: 102, restrictedTools: [],
+                runID: runOverride, purpose: .agentModeRun
+            )
+            await manager.setConnectionRunID(runA, for: connAID)
+            await manager.debugSetConnectionWindowForTesting(connectionID: connAID, windowID: 101)
+            await manager.setConnectionRunID(runB, for: connBID)
+            await manager.debugSetConnectionWindowForTesting(connectionID: connBID, windowID: 102)
+            // Run window (102) must take precedence over stale presentation window (101).
+            await manager.setConnectionRunID(runOverride, for: connRunWindowOverrideID)
+            await manager.debugSetConnectionWindowForTesting(connectionID: connRunWindowOverrideID, windowID: 101)
+
+            let initialWatermarkA = await manager.debugInitializeRunCatalogCausalWatermark(for: runA)
+            let initialWatermarkB = await manager.debugInitializeRunCatalogCausalWatermark(for: runB)
+            let initialWatermarkOverride = await manager.debugInitializeRunCatalogCausalWatermark(for: runOverride)
+
+            await manager.broadcastToolListChanged(affectedWindowIDs: [102])
+            try await waitForDeliveries(manager)
+
+            let watermarkAAfterScoped = await manager.debugRunCatalogCausalWatermark(for: runA)
+            let watermarkBAfterScoped = await manager.debugRunCatalogCausalWatermark(for: runB)
+            let watermarkOverrideAfterScoped = await manager.debugRunCatalogCausalWatermark(for: runOverride)
+            XCTAssertEqual(watermarkAAfterScoped, initialWatermarkA)
+            XCTAssertGreaterThan(try XCTUnwrap(watermarkBAfterScoped), initialWatermarkB)
+            XCTAssertGreaterThan(try XCTUnwrap(watermarkOverrideAfterScoped), initialWatermarkOverride)
+
+            let countA = await connA.notificationCount()
+            let countB = await connB.notificationCount()
+            let countUnbound = await connUnbound.notificationCount()
+            let countOverride = await connRunWindowOverride.notificationCount()
+            XCTAssertEqual(countA, 0)
+            XCTAssertEqual(countB, 1)
+            XCTAssertEqual(countUnbound, 1)
+            XCTAssertEqual(countOverride, 1)
+
+            // Global broadcast advances all watermarks and notifies every live client.
+            await manager.broadcastToolListChanged()
+            try await waitForDeliveries(manager)
+
+            let watermarkAAfterGlobal = await manager.debugRunCatalogCausalWatermark(for: runA)
+            let countAAfterGlobal = await connA.notificationCount()
+            let countBAfterGlobal = await connB.notificationCount()
+            let countUnboundAfterGlobal = await connUnbound.notificationCount()
+            XCTAssertGreaterThan(try XCTUnwrap(watermarkAAfterGlobal), initialWatermarkA)
+            XCTAssertEqual(countAAfterGlobal, 1)
+            XCTAssertEqual(countBAfterGlobal, 2)
+            XCTAssertEqual(countUnboundAfterGlobal, 2)
+
+            await manager.stop()
+        }
+
+        func testToolListChangedCoalescesUnsentOrdinaryNotificationsSchedulesOneDuringSendFollowUpAndPreservesForcedRelists() async throws {
+            let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
+            let connID = UUID()
+            let connection = TestMCPServerConnection()
+            await manager.debugInstallDirectAdmissionConnectionForTesting(
+                connectionID: connID,
+                connection: connection,
+                pendingClientID: "codex-mcp-client"
+            )
+
+            // 1. Pre-send merge: multiple ordinary notifications before delivery coalesce into one send.
+            await manager.debugBatchBroadcastToolListChangedForTesting(count: 4)
+            try await waitForDeliveries(manager, connectionID: connID)
+            let countAfterPreSendBatch = await connection.notificationCount()
+            XCTAssertEqual(countAfterPreSendBatch, 1)
+
+            // 2. During-send invalidations schedule exactly one follow-up after the in-flight send finishes.
+            let sendGate = TestReleaseFence(name: "In-flight tool list changed send")
+            defer { sendGate.release() }
+            await manager.debugSetBeforeToolListChangedSendForTesting { _ in
+                await sendGate.enterAndWait()
+            }
+            await manager.broadcastToolListChanged()
+            guard await sendGate.waitUntilEntered() else {
+                XCTFail("Expected first tool list changed send to enter gate")
+                await manager.stop()
+                return
+            }
+            await manager.debugSetBeforeToolListChangedSendForTesting(nil)
+            await manager.debugBatchBroadcastToolListChangedForTesting(count: 3)
+            sendGate.release()
+            try await waitForDeliveries(manager, connectionID: connID)
+            let countAfterDuringSendFollowUp = await connection.notificationCount()
+            XCTAssertEqual(countAfterDuringSendFollowUp, 3)
+
+            // 3. Forced relists are preserved and never coalesced away with ordinary notifications.
+            let forcedGate = TestReleaseFence(name: "Initial delivery")
+            let followUpGate = TestReleaseFence(name: "Forced relist delivery")
+            defer {
+                forcedGate.release()
+                followUpGate.release()
+            }
+            await manager.debugSetBeforeToolListChangedSendForTesting { _ in
+                await forcedGate.enterAndWait()
+            }
+            let initialComplete = OSAllocatedUnfairLock(initialState: false)
+            let initial = Task {
+                await manager.notifyToolListChanged(connectionID: connID)
+                initialComplete.withLock { $0 = true }
+            }
+            guard await forcedGate.waitUntilEntered() else { throw CancellationError() }
+            await manager.debugSetBeforeToolListChangedSendForTesting { _ in
+                await followUpGate.enterAndWait()
+            }
+            let forcedTask1 = Task { await manager.notifyToolListChanged(connectionID: connID, force: true) }
+            let forcedTask2 = Task { await manager.notifyToolListChanged(connectionID: connID, force: true) }
+            try await AsyncTestWait.waitUntil("Both forced notifications pending", timeout: 5) {
+                await manager.debugToolListChangedPendingForcedCount(for: connID) == 2
+            }
+            forcedGate.release()
+            guard await followUpGate.waitUntilEntered() else { throw CancellationError() }
+            try await AsyncTestWait.waitUntil("First caller completes before later sends", timeout: 5) {
+                initialComplete.withLock { $0 }
+            }
+            await manager.debugSetBeforeToolListChangedSendForTesting(nil)
+            followUpGate.release()
+            try await waitForDeliveries(manager, connectionID: connID)
+            await initial.value
+            await forcedTask1.value
+            await forcedTask2.value
+            let countAfterForced = await connection.notificationCount()
+            XCTAssertEqual(countAfterForced, 6)
+
+            await manager.stop()
+        }
+
+        func testScopedBroadcastForUnrelatedWindowDoesNotRejectHeldCatalogCommit() async throws {
+            try await withReadyRunCatalogAgent { manager, agent, _, _ in
+                await manager.setEnabled(false)
+                await manager.setEnabled(true)
+                let withdrawn = await manager.debugRunCatalogProjection(for: agent.runID)
+                XCTAssertFalse(try XCTUnwrap(withdrawn).isReady)
+                let gate = TestReleaseFence(name: "List staged before unrelated window broadcast")
+                await manager.debugSetBeforeCatalogResponseCommitForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                    await manager.broadcastToolListChanged(affectedWindowIDs: [agent.host.routeID + 999])
+                    gate.release()
+                    let response = try await held.value
+                    _ = try XCTUnwrap(Self.responseObject(from: response)["result"] as? [String: Any], response.rawJSON)
+                    let afterCommit = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertTrue(try XCTUnwrap(afterCommit).isReady)
+                } catch {
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
+        func testAntigravityIdentityVerificationAndExternalClientPacingBypass() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let manager = fixture.networkManager
+                let wasEnabled = await manager.isEnabledState
+                await manager.setEnabled(true)
+                var endpointsToCleanup: [PersistentMCPTestEndpoint] = []
+                var runIDsToCleanup: [(runID: UUID, windowID: Int)] = []
+                do {
+                    let context = fixture.contextA
+                    let window = context.window
+                    try await Self.activateWorkspace(for: context)
+
+                    // External clients (Codex, Claude, Cursor, external agy, and spoofed antigravity with bogus ticket)
+                    // must NOT be treated as verified Antigravity runs and must bypass pacing while still receiving notifications.
+                    let externalNames = ["codex-mcp-client", "claude-code", "cursor", "antigravity-client"]
+                    var externalEndpoints: [PersistentMCPTestEndpoint] = []
+                    for (idx, name) in externalNames.enumerated() {
+                        let endpoint = try await PersistentMCPTestEndpoint.make(
+                            label: "external-\(idx)",
+                            networkManager: manager,
+                            clientName: name,
+                            useProductionAgentAdmission: false,
+                            runBindingTicket: idx == 3 ? "spoofed-invalid-ticket-\(UUID().uuidString)" : nil,
+                            requiredToolNames: [MCPWindowToolName.readFile]
+                        )
+                        endpointsToCleanup.append(endpoint)
+                        externalEndpoints.append(endpoint)
+                    }
+
+                    // Auto-approve Antigravity run #1: verified via PID ancestry (verifyHelper: false simulates autoApproveAllClients).
+                    let pidRunID = UUID()
+                    let installedPIDReceipt = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: window.windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Auto-approve Antigravity PID proof",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: pidRunID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    )
+                    _ = try XCTUnwrap(installedPIDReceipt)
+                    runIDsToCleanup.append((pidRunID, window.windowID))
+                    await manager.registerExpectedAgentPID(getpid(), for: "antigravity-client", runID: pidRunID)
+                    let pidAntigravity = try await PersistentMCPTestEndpoint.make(
+                        label: "antigravity-autoapprove-pid",
+                        networkManager: manager,
+                        clientName: "antigravity-client",
+                        useProductionAgentAdmission: true,
+                        verifyHelper: false,
+                        requiredToolNames: [MCPWindowToolName.readFile]
+                    )
+                    endpointsToCleanup.append(pidAntigravity)
+
+                    // Auto-approve Antigravity run #2: verified via exact validated ticket ownership (NO expected PID registered).
+                    let ticketRunID = UUID()
+                    let installedTicketReceipt = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: window.windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Auto-approve Antigravity ticket proof",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: ticketRunID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: false
+                    )
+                    let ticketReceipt = try XCTUnwrap(installedTicketReceipt)
+                    runIDsToCleanup.append((ticketRunID, window.windowID))
+                    let issuedTicket = try XCTUnwrap(ticketReceipt.runBindingTicket)
+                    let ticketAntigravity = try await PersistentMCPTestEndpoint.make(
+                        label: "antigravity-autoapprove-ticket",
+                        networkManager: manager,
+                        clientName: "antigravity-client",
+                        useProductionAgentAdmission: true,
+                        verifyHelper: false,
+                        runBindingTicket: issuedTicket,
+                        requiredToolNames: [MCPWindowToolName.readFile]
+                    )
+                    endpointsToCleanup.append(ticketAntigravity)
+
+                    for external in externalEndpoints {
+                        let isVerified = await manager.debugIsVerifiedAntigravityListConnection(external.connectionID)
+                        XCTAssertFalse(isVerified, "External client \(external.clientName) must bypass Antigravity pacing")
+                    }
+                    let pidVerified = await manager.debugIsVerifiedAntigravityListConnection(pidAntigravity.connectionID)
+                    let ticketVerified = await manager.debugIsVerifiedAntigravityListConnection(ticketAntigravity.connectionID)
+                    XCTAssertTrue(pidVerified, "Auto-approve Antigravity with PID ancestry proof must be verified")
+                    XCTAssertTrue(ticketVerified, "Auto-approve Antigravity with validated ticket ownership must be verified")
+
+                    do {
+                        try await manager.debugResolveDuringPolicyApplication(connectionID: pidAntigravity.connectionID, runID: pidRunID)
+                        XCTFail("A verified but uncommitted route must refuse admission")
+                    } catch let MCPError.internalError(detail) {
+                        XCTAssertEqual(detail, "Policy pending")
+                    }
+
+                    // Install virtual-clock pacer and prove external clients bypass it while both Antigravity runs are paced.
+                    let clock = IntegrationVirtualPacerClock()
+                    let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+                    await manager.debugInstallAntigravityToolListPacerForTesting(pacer)
+
+                    // External clients still receive global notifications and bypass pacing completely.
+                    let expectedIDs = Set(externalEndpoints.map(\.connectionID))
+                    let notifiedIDs = OSAllocatedUnfairLock(initialState: Set<UUID>())
+                    for external in externalEndpoints {
+                        let id = external.connectionID
+                        external.client.observeNotifications { data in
+                            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                               object["method"] as? String == "notifications/tools/list_changed"
+                            {
+                                _ = notifiedIDs.withLock { $0.insert(id) }
+                            }
+                        }
+                    }
+                    await manager.broadcastToolListChanged()
+                    try await waitForDeliveries(manager)
+                    try await AsyncTestWait.waitUntil("Each external client received a list change", timeout: 5) {
+                        notifiedIDs.withLock { $0 == expectedIDs }
+                    }
+
+                    for external in externalEndpoints {
+                        let response = try await external.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                        _ = try XCTUnwrap(Self.responseObject(from: response)["result"] as? [String: Any], response.rawJSON)
+                    }
+                    XCTAssertEqual(pacer.diagnostics().immediateAdmissions, 0)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 0)
+
+                    // First verified Antigravity tools/list is immediate; second queues until virtual clock advances 100 ms.
+                    let firstList = try await pidAntigravity.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: firstList)["result"] as? [String: Any], firstList.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().immediateAdmissions, 1)
+
+                    let queuedTicketList = Task {
+                        try await ticketAntigravity.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    // External client still bypasses pacing immediately while Antigravity is queued!
+                    let bypassList = try await externalEndpoints[0].client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: bypassList)["result"] as? [String: Any], bypassList.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+
+                    clock.advance(by: .milliseconds(100))
+                    let secondList = try await queuedTicketList.value
+                    _ = try XCTUnwrap(Self.responseObject(from: secondList)["result"] as? [String: Any], secondList.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 1)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+                } catch {
+                    await manager.debugResetAntigravityToolListPacerForTesting()
+                    for entry in runIDsToCleanup {
+                        await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                    }
+                    await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                    for endpoint in endpointsToCleanup {
+                        await Self.cleanupEndpoint(endpoint, manager: manager)
+                    }
+                    await manager.setEnabled(wasEnabled)
+                    await fixture.cleanup()
+                    throw error
+                }
+                await manager.debugResetAntigravityToolListPacerForTesting()
+                for entry in runIDsToCleanup {
+                    await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                }
+                await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                for endpoint in endpointsToCleanup {
+                    await Self.cleanupEndpoint(endpoint, manager: manager)
+                }
+                await manager.setEnabled(wasEnabled)
+                await fixture.cleanup()
+            }
+        }
+
+        func testAntigravityQueuedToolsListSeesLatestCatalogAfterBroadcastAndHandlesTurnCancelAndPing() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let manager = fixture.networkManager
+                let wasEnabled = await manager.isEnabledState
+                await manager.setEnabled(true)
+                var endpointsToCleanup: [PersistentMCPTestEndpoint] = []
+                var runIDsToCleanup: [(runID: UUID, windowID: Int)] = []
+                do {
+                    let context = fixture.contextA
+                    let window = context.window
+                    let windowID = window.windowID
+                    try await Self.activateWorkspace(for: context)
+
+                    func makeAntigravityAgent(label: String) async throws -> (PersistentMCPTestEndpoint, UUID) {
+                        let runID = UUID()
+                        let installedReceipt = await manager.installClientConnectionPolicy(
+                            for: "antigravity-client",
+                            windowID: windowID,
+                            restrictedTools: [],
+                            oneShot: true,
+                            reason: "Antigravity pacing integration \(label)",
+                            ttl: 60,
+                            tabID: context.tabID,
+                            runID: runID,
+                            additionalTools: [],
+                            purpose: .agentModeRun,
+                            allowsAgentExternalControlTools: true,
+                            requiresExpectedAgentPID: true
+                        )
+                        let receipt = try XCTUnwrap(installedReceipt)
+                        let ticket = try XCTUnwrap(receipt.runBindingTicket)
+                        runIDsToCleanup.append((runID, windowID))
+                        await manager.registerExpectedAgentPID(getpid(), for: "antigravity-client", runID: runID)
+                        let endpoint = try await PersistentMCPTestEndpoint.make(
+                            label: label,
+                            networkManager: manager,
+                            clientName: "antigravity-client",
+                            useProductionAgentAdmission: true,
+                            verifyHelper: false,
+                            runBindingTicket: ticket,
+                            requiredToolNames: [MCPWindowToolName.readFile]
+                        )
+                        endpointsToCleanup.append(endpoint)
+                        return (endpoint, runID)
+                    }
+
+                    let (agent1, _) = try await makeAntigravityAgent(label: "ag-1")
+                    let (agent2, runID2) = try await makeAntigravityAgent(label: "ag-2")
+                    let (agent3, _) = try await makeAntigravityAgent(label: "ag-3")
+
+                    let clock = IntegrationVirtualPacerClock()
+                    let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+                    await manager.debugInstallAntigravityToolListPacerForTesting(pacer)
+
+                    // Consume immediate slot at t=0.
+                    let resp1 = try await agent1.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    let resp1Obj = try Self.responseObject(from: resp1)
+                    let resp1Tools = try XCTUnwrap((resp1Obj["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                    let resp1Names = Set(resp1Tools.compactMap { $0["name"] as? String })
+                    XCTAssertTrue(resp1Names.contains(MCPWindowToolName.readFile))
+                    XCTAssertTrue(resp1Names.contains(MCPWindowToolName.search))
+
+                    // Queue agent2 at t=0; verify same-socket ping succeeds concurrently while queued,
+                    // and catalog mutation + broadcast arriving while queued are reflected on release.
+                    let queuedAgent2 = Task {
+                        try await agent2.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    let sameSocketPing = try await agent2.client.request(method: "ping", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: sameSocketPing)["result"] as? [String: Any], sameSocketPing.rawJSON)
+
+                    // Mutate catalog and broadcast BEFORE agent2 enters listTools; on release it sees the latest catalog contents.
+                    await manager.addRestrictedTools(for: agent2.connectionID, names: [MCPWindowToolName.search])
+                    await manager.broadcastToolListChanged()
+                    clock.advance(by: .milliseconds(100))
+                    let resp2 = try await queuedAgent2.value
+                    let resp2Obj = try Self.responseObject(from: resp2)
+                    let resp2Tools = try XCTUnwrap((resp2Obj["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                    let resp2Names = Set(resp2Tools.compactMap { $0["name"] as? String })
+                    XCTAssertTrue(resp2Names.contains(MCPWindowToolName.readFile))
+                    XCTAssertFalse(resp2Names.contains(MCPWindowToolName.search), "Queued Antigravity tools/list must see post-broadcast catalog contents")
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 1)
+
+                    // Queue agent2 and agent3 at t=100 ms, then cancel/clean up agent2's run while queued.
+                    // agent2 must drop immediately without consuming the t=200 ms spacing slot, so agent3 gets t=200 ms.
+                    let turnCancelledList = Task {
+                        try await agent2.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    let survivorList = Task {
+                        try await agent3.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    await manager.cleanupRunRoutingState(for: runID2, windowID: window.windowID)
+                    let cancelledResp = try await turnCancelledList.value
+                    let cancelledObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(cancelledResp.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertNil(cancelledObj["result"])
+                    let cancelledError = try XCTUnwrap(cancelledObj["error"] as? [String: Any], cancelledResp.rawJSON)
+                    XCTAssertTrue((cancelledError["message"] as? String)?.contains("Please retry") == true)
+                    XCTAssertEqual(pacer.diagnostics().droppedWaiters, 1)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+
+                    // Advance exactly 100 ms (not 200 ms) — agent3 claims the slot without delay.
+                    clock.advance(by: .milliseconds(100))
+                    let survivorResp = try await survivorList.value
+                    _ = try XCTUnwrap(Self.responseObject(from: survivorResp)["result"] as? [String: Any], survivorResp.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 2)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+
+                    // Queue agent3 at t=200 ms, cancel ONLY that single queued request task via
+                    // notifications/cancelled (keeping the socket open), and verify agent1 claims
+                    // the freed t=300 ms slot without consuming a spacing slot.
+                    let cancelledRequestID = agent3.client.nextRequestIDForTesting()
+                    let singleCancelledList = Task {
+                        try? await agent3.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    let singleCancelSurvivor = Task {
+                        try await agent1.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    try agent3.client.sendNotification(
+                        method: "notifications/cancelled",
+                        params: ["requestId": cancelledRequestID, "reason": "test single request cancel"]
+                    )
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    singleCancelledList.cancel()
+                    _ = await singleCancelledList.value
+                    XCTAssertEqual(pacer.diagnostics().cancelledWaiters, 1)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+
+                    // Socket remains open and responsive after single-request cancellation.
+                    let postSingleCancelPing = try await agent3.client.request(method: "ping", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: postSingleCancelPing)["result"] as? [String: Any], postSingleCancelPing.rawJSON)
+
+                    clock.advance(by: .milliseconds(100))
+                    let singleCancelSurvivorResp = try await singleCancelSurvivor.value
+                    _ = try XCTUnwrap(
+                        Self.responseObject(from: singleCancelSurvivorResp)["result"] as? [String: Any],
+                        singleCancelSurvivorResp.rawJSON
+                    )
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 3)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+
+                    // Queue agent3 again at t=300 ms, close its socket via connection stop, and verify
+                    // agent1 claims the freed t=400 ms slot immediately without consuming a slot.
+                    let sameSocketCancelledList = Task {
+                        try? await agent3.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    let postCancelSurvivor = Task {
+                        try await agent1.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    await agent3.connectionManager.stop()
+                    _ = await sameSocketCancelledList.value
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+                    XCTAssertGreaterThanOrEqual(pacer.diagnostics().cancelledWaiters + pacer.diagnostics().droppedWaiters, 3)
+
+                    clock.advance(by: .milliseconds(100))
+                    let postCancelResp = try await postCancelSurvivor.value
+                    _ = try XCTUnwrap(Self.responseObject(from: postCancelResp)["result"] as? [String: Any], postCancelResp.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 4)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+                } catch {
+                    await manager.debugResetAntigravityToolListPacerForTesting()
+                    for entry in runIDsToCleanup {
+                        await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                    }
+                    await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                    for endpoint in endpointsToCleanup {
+                        await Self.cleanupEndpoint(endpoint, manager: manager)
+                    }
+                    await manager.setEnabled(wasEnabled)
+                    await fixture.cleanup()
+                    throw error
+                }
+                await manager.debugResetAntigravityToolListPacerForTesting()
+                for entry in runIDsToCleanup {
+                    await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                }
+                await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                for endpoint in endpointsToCleanup {
+                    await Self.cleanupEndpoint(endpoint, manager: manager)
+                }
+                await manager.setEnabled(wasEnabled)
+                await fixture.cleanup()
+            }
+        }
+
+        func testSynchronousWaiterDropOnDisconnectDisplacedMappingAndSameRunGenerationReplacement() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let manager = fixture.networkManager
+                let wasEnabled = await manager.isEnabledState
+                await manager.setEnabled(true)
+                let preWaitGate = TestReleaseFence(name: "Reserved waiter before wait(for:)")
+                let beforeTerminateGate = TestReleaseFence(name: "Before terminateConnection transport await")
+                var endpointsToCleanup: [PersistentMCPTestEndpoint] = []
+                var runIDsToCleanup: [(runID: UUID, windowID: Int)] = []
+                do {
+                    let context = fixture.contextA
+                    let window = context.window
+                    let windowID = window.windowID
+                    try await Self.activateWorkspace(for: context)
+
+                    func makeAntigravityAgent(label: String) async throws -> (PersistentMCPTestEndpoint, UUID) {
+                        let runID = UUID()
+                        let installedReceipt = await manager.installClientConnectionPolicy(
+                            for: "antigravity-client",
+                            windowID: windowID,
+                            restrictedTools: [],
+                            oneShot: true,
+                            reason: "Synchronous drop test \(label)",
+                            ttl: 60,
+                            tabID: context.tabID,
+                            runID: runID,
+                            additionalTools: [],
+                            purpose: .agentModeRun,
+                            allowsAgentExternalControlTools: true,
+                            requiresExpectedAgentPID: true
+                        )
+                        let receipt = try XCTUnwrap(installedReceipt)
+                        let ticket = try XCTUnwrap(receipt.runBindingTicket)
+                        runIDsToCleanup.append((runID, windowID))
+                        await manager.registerExpectedAgentPID(getpid(), for: "antigravity-client", runID: runID)
+                        let endpoint = try await PersistentMCPTestEndpoint.make(
+                            label: label,
+                            networkManager: manager,
+                            clientName: "antigravity-client",
+                            useProductionAgentAdmission: true,
+                            verifyHelper: false,
+                            runBindingTicket: ticket,
+                            requiredToolNames: [MCPWindowToolName.readFile]
+                        )
+                        endpointsToCleanup.append(endpoint)
+                        return (endpoint, runID)
+                    }
+
+                    let (anchor, anchorRunID) = try await makeAntigravityAgent(label: "sync-anchor")
+                    let (disconnectTarget, _) = try await makeAntigravityAgent(label: "sync-disconnect")
+                    let (displacedTarget, displacedRunID) = try await makeAntigravityAgent(label: "sync-displaced")
+                    let (genReplacedTarget, genReplacedRunID) = try await makeAntigravityAgent(label: "sync-genreplaced")
+                    let (survivor, _) = try await makeAntigravityAgent(label: "sync-survivor")
+
+                    let clock = IntegrationVirtualPacerClock()
+                    let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+                    await manager.debugInstallAntigravityToolListPacerForTesting(pacer)
+
+                    // Consume immediate slot at t=0.
+                    let anchorResp = try await anchor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: anchorResp)["result"] as? [String: Any], anchorResp.rawJSON)
+
+                    // 1. Pre-suspension disconnect: pause disconnectTarget between synchronous reserve() and wait(for:).
+                    //    Terminating the connection must synchronously drop the reserved waiter BEFORE wait(for:) runs.
+                    await manager.debugSetBeforeAntigravityPacerWaitForTesting { connID, _ in
+                        if connID == disconnectTarget.connectionID {
+                            await preWaitGate.enterAndWait()
+                        }
+                    }
+                    let disconnectList = Task {
+                        try? await disconnectTarget.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    guard await preWaitGate.waitUntilEntered() else {
+                        throw CancellationError()
+                    }
+                    await manager.debugSetBeforeAntigravityPacerWaitForTesting(nil)
+
+                    let survivorAfterDisconnect = Task {
+                        try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    let droppedBeforeTransportAwait = OSAllocatedUnfairLock<Int?>(initialState: nil)
+                    await manager.debugSetBeforeConnectionTerminateForTesting { connID in
+                        if connID == disconnectTarget.connectionID {
+                            droppedBeforeTransportAwait.withLock { $0 = pacer.diagnostics().droppedWaiters }
+                            await beforeTerminateGate.enterAndWait()
+                        }
+                    }
+                    let terminateTask = Task {
+                        await manager.terminateConnection(
+                            disconnectTarget.connectionID,
+                            reason: .userBootFromDashboard,
+                            message: "test pre-suspension disconnect"
+                        )
+                    }
+                    guard await beforeTerminateGate.waitUntilEntered() else {
+                        throw CancellationError()
+                    }
+                    // Waiter must ALREADY be dropped synchronously BEFORE connection.terminate's transport awaits run.
+                    XCTAssertEqual(droppedBeforeTransportAwait.withLock { $0 }, 1)
+                    XCTAssertEqual(pacer.diagnostics().droppedWaiters, 1)
+                    preWaitGate.release()
+                    _ = await disconnectList.value
+
+                    // Survivor claims the t=100 ms slot cleanly even before terminateConnection's transport awaits finish.
+                    clock.advance(by: .milliseconds(100))
+                    let survivorResp1 = try await survivorAfterDisconnect.value
+                    _ = try XCTUnwrap(Self.responseObject(from: survivorResp1)["result"] as? [String: Any], survivorResp1.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 1)
+
+                    await manager.debugSetBeforeConnectionTerminateForTesting(nil)
+                    beforeTerminateGate.release()
+                    await terminateTask.value
+
+                    // 2. Displaced mapping (schedulePendingPolicyConnectionReplacement): drops synchronously without consuming slot.
+                    let displacedList = Task {
+                        try await displacedTarget.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    let survivorAfterDisplaced = Task {
+                        try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    let displacementToken = MCPRunRouteBindings.PendingPolicyToken(
+                        id: UUID(),
+                        connectionID: UUID(),
+                        runID: displacedRunID,
+                        displacedConnectionID: displacedTarget.connectionID,
+                        displacedConnectionRunID: displacedRunID,
+                        displacedPendingPolicyTokenID: nil,
+                        previousRunID: nil,
+                        previousRunPrimaryConnectionID: nil,
+                        previousPendingPolicyTokenID: nil,
+                        previousWindowID: nil,
+                        previousCleanupOwnership: nil,
+                        displacedCleanupOwnership: nil
+                    )
+                    await manager.schedulePendingPolicyConnectionReplacement(displacementToken, windowID: windowID)
+                    let displacedResp = try await displacedList.value
+                    let displacedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(displacedResp.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertNil(displacedObj["result"])
+                    XCTAssertNotNil(displacedObj["error"])
+                    XCTAssertEqual(pacer.diagnostics().droppedWaiters, 2)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+
+                    clock.advance(by: .milliseconds(100))
+                    let survivorResp2 = try await survivorAfterDisplaced.value
+                    _ = try XCTUnwrap(Self.responseObject(from: survivorResp2)["result"] as? [String: Any], survivorResp2.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 2)
+
+                    // 3. Same-run generation replacement (installClientConnectionPolicy): drops synchronously without consuming slot.
+                    let genReplacedList = Task {
+                        try await genReplacedTarget.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    let survivorAfterGenReplace = Task {
+                        try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    _ = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Same-run generation replacement",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: genReplacedRunID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    )
+                    let genReplacedResp = try await genReplacedList.value
+                    let genReplacedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(genReplacedResp.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertNil(genReplacedObj["result"])
+                    XCTAssertNotNil(genReplacedObj["error"])
+                    XCTAssertEqual(pacer.diagnostics().droppedWaiters, 3)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+
+                    clock.advance(by: .milliseconds(100))
+                    let survivorResp3 = try await survivorAfterGenReplace.value
+                    _ = try XCTUnwrap(Self.responseObject(from: survivorResp3)["result"] as? [String: Any], survivorResp3.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 3)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+
+                    // Retiring a catalog observation for a previous socket must not consume
+                    // a successor's reservation. An actual admission change must drop it.
+                    let successor = Task {
+                        await pacer.acquire(connectionID: UUID(), runID: anchorRunID)
+                    }
+                    defer { successor.cancel() }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    await manager.terminateRunCatalogObservation(runID: anchorRunID)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+                    let nextList = Task {
+                        try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    await manager.debugChangeAdmissionWorkspace(for: anchorRunID)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+                    XCTAssertEqual(pacer.diagnostics().droppedWaiters, 4)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+                    clock.advance(by: .milliseconds(100))
+                    let response = try await nextList.value
+                    _ = try XCTUnwrap(Self.responseObject(from: response)["result"] as? [String: Any], response.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 4)
+                    let retired = await successor.value
+                    XCTAssertEqual(retired, .dropped)
+                } catch {
+                    preWaitGate.release()
+                    beforeTerminateGate.release()
+                    await manager.debugSetBeforeConnectionTerminateForTesting(nil)
+                    await manager.debugSetBeforeAntigravityPacerWaitForTesting(nil)
+                    await manager.debugResetAntigravityToolListPacerForTesting()
+                    for entry in runIDsToCleanup {
+                        await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                    }
+                    await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                    for endpoint in endpointsToCleanup {
+                        await Self.cleanupEndpoint(endpoint, manager: manager)
+                    }
+                    await manager.setEnabled(wasEnabled)
+                    await fixture.cleanup()
+                    throw error
+                }
+                await manager.debugSetBeforeConnectionTerminateForTesting(nil)
+                await manager.debugSetBeforeAntigravityPacerWaitForTesting(nil)
+                await manager.debugResetAntigravityToolListPacerForTesting()
+                for entry in runIDsToCleanup {
+                    await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                }
+                await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                for endpoint in endpointsToCleanup {
+                    await Self.cleanupEndpoint(endpoint, manager: manager)
+                }
+                await manager.setEnabled(wasEnabled)
+                await fixture.cleanup()
+            }
+        }
+
+        func testMappedWrongPIDTicketBypassesPacingAndRealAutoApproveAllClientsPacesVerifiedAntigravity() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let manager = fixture.networkManager
+                let wasEnabled = await manager.isEnabledState
+                await manager.setEnabled(true)
+                let suiteName = "antigravity-autoapprove-test-\(UUID().uuidString)"
+                let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+                let controller = ServerController(
+                    networkManager: manager,
+                    globalRegistrationOperation: {},
+                    beforeTransportActivationOperation: {},
+                    installNetworkCallbacks: false,
+                    approvalDefaults: defaults
+                )
+                await controller.setAutoApproveAllClients(true)
+                var endpointsToCleanup: [PersistentMCPTestEndpoint] = []
+                var runIDsToCleanup: [(runID: UUID, windowID: Int)] = []
+                do {
+                    let context = fixture.contextA
+                    let window = context.window
+                    let windowID = window.windowID
+                    try await Self.activateWorkspace(for: context)
+
+                    // 1. Ticket-admitted Antigravity run with no expected PID registered.
+                    let ticketRunID = UUID()
+                    let installedTicketReceipt = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Wrong-PID ticket bypass test",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: ticketRunID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: false
+                    )
+                    let ticketReceipt = try XCTUnwrap(installedTicketReceipt)
+                    let issuedTicket = try XCTUnwrap(ticketReceipt.runBindingTicket)
+                    runIDsToCleanup.append((ticketRunID, windowID))
+                    let wrongPIDTicketEndpoint = try await PersistentMCPTestEndpoint.make(
+                        label: "wrong-pid-ticket",
+                        networkManager: manager,
+                        clientName: "antigravity-client",
+                        useProductionAgentAdmission: true,
+                        verifyHelper: false,
+                        runBindingTicket: issuedTicket,
+                        requiredToolNames: [MCPWindowToolName.readFile]
+                    )
+                    endpointsToCleanup.append(wrongPIDTicketEndpoint)
+                    let verifiedBeforeMismatch = await manager.debugIsVerifiedAntigravityListConnection(wrongPIDTicketEndpoint.connectionID)
+                    XCTAssertTrue(verifiedBeforeMismatch)
+
+                    // Mutate observed peer PID so the mapped ticket owner no longer matches this socket's peer PID.
+                    await manager.debugSetObservedPeerPIDForTesting(Int(getpid()) + 1, connectionID: wrongPIDTicketEndpoint.connectionID)
+                    let verifiedAfterMismatch = await manager.debugIsVerifiedAntigravityListConnection(wrongPIDTicketEndpoint.connectionID)
+                    XCTAssertFalse(verifiedAfterMismatch, "Mapped ticket with mismatched helper PID must bypass Antigravity pacing")
+
+                    // 2. Real ServerController autoApproveAllClients=true (bypasses verifiedAgentHelper) + verified PID proof.
+                    let autoRunID = UUID()
+                    let installedAutoReceipt = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Real ServerController autoApproveAllClients PID proof",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: autoRunID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    )
+                    let autoReceipt = try XCTUnwrap(installedAutoReceipt)
+                    _ = autoReceipt
+                    runIDsToCleanup.append((autoRunID, windowID))
+                    await manager.registerExpectedAgentPID(getpid(), for: "antigravity-client", runID: autoRunID)
+                    let autoApproveEndpoint = try await PersistentMCPTestEndpoint.make(
+                        label: "real-autoapprove-pid",
+                        networkManager: manager,
+                        clientName: "antigravity-client",
+                        useProductionAgentAdmission: true,
+                        verifyHelper: false,
+                        autoApproveController: controller,
+                        requiredToolNames: [MCPWindowToolName.readFile]
+                    )
+                    endpointsToCleanup.append(autoApproveEndpoint)
+
+                    let autoRun2ID = UUID()
+                    let installedAuto2Receipt = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Real ServerController autoApproveAllClients PID proof 2",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: autoRun2ID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    )
+                    let auto2Receipt = try XCTUnwrap(installedAuto2Receipt)
+                    let auto2Ticket = try XCTUnwrap(auto2Receipt.runBindingTicket)
+                    runIDsToCleanup.append((autoRun2ID, windowID))
+                    await manager.registerExpectedAgentPID(getpid(), for: "antigravity-client", runID: autoRun2ID)
+                    let autoApproveEndpoint2 = try await PersistentMCPTestEndpoint.make(
+                        label: "real-autoapprove-pid-2",
+                        networkManager: manager,
+                        clientName: "antigravity-client",
+                        useProductionAgentAdmission: true,
+                        verifyHelper: false,
+                        runBindingTicket: auto2Ticket,
+                        autoApproveController: controller,
+                        requiredToolNames: [MCPWindowToolName.readFile]
+                    )
+                    endpointsToCleanup.append(autoApproveEndpoint2)
+                    // Clear bootstrap ticket after handshake so both real auto-approve endpoints are verified strictly via PID ancestry.
+                    await manager.debugSetBootstrapRunBindingTicketForTesting(nil, connectionID: autoApproveEndpoint2.connectionID)
+
+                    let autoVerified1 = await manager.debugIsVerifiedAntigravityListConnection(autoApproveEndpoint.connectionID)
+                    let autoVerified2 = await manager.debugIsVerifiedAntigravityListConnection(autoApproveEndpoint2.connectionID)
+                    XCTAssertTrue(autoVerified1, "Real autoApproveAllClients with verified PID proof must be verified")
+                    XCTAssertTrue(autoVerified2, "Second real autoApproveAllClients with verified PID proof must be verified")
+
+                    let clock = IntegrationVirtualPacerClock()
+                    let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+                    await manager.debugInstallAntigravityToolListPacerForTesting(pacer)
+
+                    // First auto-approve Antigravity consumes the immediate slot; second queues.
+                    let firstAutoResp = try await autoApproveEndpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: firstAutoResp)["result"] as? [String: Any], firstAutoResp.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().immediateAdmissions, 1)
+
+                    let queuedAuto2 = Task {
+                        try await autoApproveEndpoint2.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    // Mapped wrong-PID ticket bypasses pacing completely even while the gate is occupied.
+                    let wrongPIDResp = try await wrongPIDTicketEndpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: wrongPIDResp)["result"] as? [String: Any], wrongPIDResp.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 0)
+
+                    clock.advance(by: .milliseconds(100))
+                    let secondAutoResp = try await queuedAuto2.value
+                    _ = try XCTUnwrap(Self.responseObject(from: secondAutoResp)["result"] as? [String: Any], secondAutoResp.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 1)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+                } catch {
+                    await manager.debugResetAntigravityToolListPacerForTesting()
+                    for entry in runIDsToCleanup {
+                        await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                    }
+                    await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                    for endpoint in endpointsToCleanup {
+                        await Self.cleanupEndpoint(endpoint, manager: manager)
+                    }
+                    await manager.setEnabled(wasEnabled)
+                    defaults.removePersistentDomain(forName: suiteName)
+                    await fixture.cleanup()
+                    throw error
+                }
+                await manager.debugResetAntigravityToolListPacerForTesting()
+                for entry in runIDsToCleanup {
+                    await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                }
+                await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                for endpoint in endpointsToCleanup {
+                    await Self.cleanupEndpoint(endpoint, manager: manager)
+                }
+                await manager.setEnabled(wasEnabled)
+                defaults.removePersistentDomain(forName: suiteName)
+                await fixture.cleanup()
             }
         }
 
@@ -3447,6 +4221,76 @@ import XCTest
                     XCTAssertEqual(freshness["suggestion"] as? String, MCPMutationRetryableFailure.workspaceFreshnessUnavailable().suggestion)
 
                     pending.removeAll()
+                    await cleanUp()
+                    try await fixture.assertCleanedUp()
+                } catch {
+                    await cleanUp()
+                    throw error
+                }
+            }
+        }
+
+        /// The reported outage: a selection change stalled before its body, and the watchdog severed
+        /// the connection, so every later call on it failed with "Transport closed".
+        func testCallStalledBeforeItsBodyFailsAloneAndItsConnectionStaysUsable() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease)
+                let clock = MCPExportWatchdogManualClock()
+                let gate = MCPExecutionIgnoringCancellationGate()
+                let manager = fixture.networkManager
+                let host = AppDomainRuntimeComposition.shared.runtime.domainHost
+                var endpoint: PersistentMCPTestEndpoint?
+                func cleanUp() async {
+                    await host.debugSetBeforeProviderActivationForTesting(nil)
+                    await gate.release()
+                    await manager.debugResetToolExecutionWatchdogEnvironment()
+                    if let endpoint { await Self.cleanupEndpoint(endpoint, manager: manager) }
+                    await fixture.cleanup()
+                }
+                do {
+                    let connected = try await PersistentMCPTestEndpoint.make(
+                        label: "stalled-before-body", networkManager: manager,
+                        clientName: "stalled-before-body-\(UUID().uuidString)",
+                        requiredToolNames: [MCPWindowToolName.manageSelection]
+                    )
+                    endpoint = connected
+                    try await fixture.registerDomainWorkspace(fixture.contextA)
+                    try await Self.activateWorkspace(for: fixture.contextA)
+                    _ = try await connected.callTool(
+                        name: "bind_context", arguments: ["op": "bind", "context_id": fixture.contextA.tabID.uuidString]
+                    )
+                    let fileName = fixture.contextA.fileURL.lastPathComponent
+                    @Sendable func selection(_ arguments: [String: Any]) async throws -> String {
+                        try await Self.toolResultText(connected.callTool(name: MCPWindowToolName.manageSelection, arguments: arguments))
+                    }
+                    let selected = try await selection(["op": "set", "paths": [fixture.contextA.fileURL.path], "view": "files"])
+                    XCTAssertTrue(selected.contains(fileName), selected)
+
+                    await manager.debugSetToolExecutionWatchdogEnvironment(clock.environment)
+                    await host.debugSetBeforeProviderActivationForTesting { _, tool, _ in
+                        if tool == MCPWindowToolName.manageSelection { await gate.enterAndWait() }
+                    }
+                    let stalled = Task { try await selection(["op": "clear"]) }
+                    try await gate.waitUntilEntered(count: 1)
+                    await host.debugSetBeforeProviderActivationForTesting(nil)
+                    try await clock.waitForSleeperCount(1)
+                    try await clock.advanceNext(expected: MCPTimeoutPolicy.boundedToolExecutionDeadline)
+                    try await clock.waitForSleeperCount(1)
+                    try await clock.advanceNext(expected: MCPTimeoutPolicy.boundedToolCancellationCleanupGrace)
+
+                    let failure = try await stalled.value
+                    XCTAssertTrue(failure.contains("tool_execution_not_started"), failure)
+                    XCTAssertTrue(failure.contains("withdrawn before making any change"), failure)
+                    let isTerminal = await manager.debugIsExecutionWatchdogTerminal(connectionID: connected.connectionID)
+                    XCTAssertFalse(isTerminal)
+                    let whileUnwinding = try await selection(["op": "get", "view": "files"])
+                    XCTAssertTrue(whileUnwinding.contains(fileName), whileUnwinding)
+
+                    await gate.release()
+                    let didSettle = await Self.waitUntil { MCPWithdrawnCallLedger.shared.unsettledCount(connected.connectionID) == 0 }
+                    XCTAssertTrue(didSettle)
+                    let afterRelease = try await selection(["op": "get", "view": "files"])
+                    XCTAssertTrue(afterRelease.contains(fileName), "The withdrawn clear must never apply: \(afterRelease)")
                     await cleanUp()
                     try await fixture.assertCleanedUp()
                 } catch {
@@ -6956,6 +7800,8 @@ import XCTest
             useProductionAgentAdmission: Bool = false,
             verifyHelper: Bool = false,
             sessionToken overrideSessionToken: String? = nil,
+            runBindingTicket: String? = nil,
+            autoApproveController: ServerController? = nil,
             requiredToolNames: Set<String> = [
                 MCPWindowToolName.readFile,
                 MCPWindowToolName.search,
@@ -7010,6 +7856,12 @@ import XCTest
                 sessionToken: sessionToken,
                 bootstrapPeerPID: Int(getpid())
             )
+            if let runBindingTicket {
+                await networkManager.debugSetBootstrapRunBindingTicketForTesting(
+                    runBindingTicket,
+                    connectionID: connectionID
+                )
+            }
             let catalogChanges = AsyncStream<Void>.makeStream()
             defer { catalogChanges.continuation.finish() }
             if useProductionAgentAdmission {
@@ -7024,6 +7876,12 @@ import XCTest
             let startTask = Task {
                 try await manager.start { clientInfo in
                     guard clientInfo.name == clientName else { return false }
+                    if let autoApproveController {
+                        guard await autoApproveController.test_authorizeConnection(
+                            connectionID: connectionID,
+                            clientName: clientInfo.name
+                        ) else { return false }
+                    }
                     if useProductionAgentAdmission {
                         if verifyHelper {
                             guard await networkManager.authorizeAutomaticAppManagedAgentAdmission(
@@ -7556,6 +8414,89 @@ import XCTest
         case exactAbsoluteCatalogMiss
         case requiredToolsMissing([String])
         case routingServiceUnavailable
+    }
+
+    extension ServerNetworkManager {
+        func debugInstallAntigravityToolListPacerForTesting(_ pacer: MCPToolListAdmissionPacer) {
+            antigravityToolListPacer.dropAllWaiters()
+            antigravityToolListPacer = pacer
+        }
+
+        func debugResetAntigravityToolListPacerForTesting() {
+            antigravityToolListPacer.dropAllWaiters()
+            antigravityToolListPacer = MCPToolListAdmissionPacer()
+        }
+
+        func debugAntigravityToolListPacerDiagnostics() -> MCPToolListAdmissionPacer.Diagnostics {
+            antigravityToolListPacer.diagnostics()
+        }
+
+        func debugIsVerifiedAntigravityListConnection(_ connectionID: UUID) -> Bool {
+            guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { return false }
+            return (try? MCPAntigravityListAdmissionToken.resolve(incarnation, on: self, notReady: "Not ready")) != nil
+        }
+
+        func debugResolveDuringPolicyApplication(connectionID: UUID, runID: UUID) throws {
+            guard let socket = runCatalogSocketIncarnation(for: connectionID) else { return }
+            let prior = pendingPolicyApplicationIDByRunID.updateValue(UUID(), forKey: runID)
+            defer { pendingPolicyApplicationIDByRunID[runID] = prior }
+            _ = try MCPAntigravityListAdmissionToken.resolve(socket, on: self, notReady: "Policy pending")
+        }
+
+        func debugChangeAdmissionWorkspace(for runID: UUID) {
+            guard let state = runPolicyStateByRunID[runID] else { return }
+            seedRunPolicyState(
+                runID: runID,
+                windowID: state.windowID,
+                workspaceID: UUID(),
+                tabID: state.tabID,
+                restrictedTools: state.restrictedTools,
+                additionalTools: state.additionalTools,
+                purpose: state.purpose,
+                taskLabelKind: state.taskLabelKind,
+                allowsAgentExternalControlTools: state.allowsAgentExternalControlTools,
+                updatedAt: state.updatedAt.addingTimeInterval(1),
+                cleanupReceipt: state.cleanupReceipt
+            )
+        }
+
+        func debugRunCatalogCausalWatermark(for runID: UUID) -> UInt64? {
+            runCatalogCausalWatermarkByRunID[runID]
+        }
+
+        @discardableResult
+        func debugInitializeRunCatalogCausalWatermark(for runID: UUID) -> UInt64 {
+            currentOrInitializeRunCatalogCausalWatermark(for: runID)
+        }
+
+        func debugSetBeforeToolListChangedSendForTesting(_ hook: (@Sendable (UUID) async -> Void)?) {
+            toolListDebugHooks.beforeToolListChangedSend = hook
+        }
+
+        func debugSetBeforeAntigravityPacerWaitForTesting(_ hook: (@Sendable (UUID, UUID) async -> Void)?) {
+            toolListDebugHooks.beforeAntigravityPacerWait = hook
+        }
+
+        func debugSetBeforeConnectionTerminateForTesting(_ hook: (@Sendable (UUID) async -> Void)?) {
+            toolListDebugHooks.beforeConnectionTerminate = hook
+        }
+
+        func debugBatchBroadcastToolListChangedForTesting(
+            count: Int,
+            affectedWindowIDs: Set<Int>? = nil
+        ) async {
+            for _ in 0 ..< max(0, count) {
+                await broadcastToolListChanged(affectedWindowIDs: affectedWindowIDs)
+            }
+        }
+
+        func debugToolListChangedPendingForcedCount(for connectionID: UUID) -> Int {
+            toolListChangedDeliveries.pendingForcedCount(for: connectionID)
+        }
+
+        func debugHasToolListChangedDeliveriesForTesting(connectionID: UUID?) -> Bool {
+            toolListChangedDeliveries.hasDeliveries(for: connectionID)
+        }
     }
 
 #endif

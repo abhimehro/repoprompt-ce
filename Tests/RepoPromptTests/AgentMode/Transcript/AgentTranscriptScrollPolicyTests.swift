@@ -477,291 +477,6 @@ final class AgentTranscriptScrollPolicyTests: XCTestCase {
     }
 }
 
-final class TranscriptScrollAnchorModelTests: XCTestCase {
-    private let turnA = UUID()
-    private let turnB = UUID()
-    private let viewportHeight: CGFloat = 400
-
-    /// Rows stacked top to bottom with no gaps. Each spec is (blockID, turnID, height).
-    private func layout(_ specs: [(String, UUID?, CGFloat)]) -> TranscriptScrollAnchorLayout {
-        var y: CGFloat = 0
-        var rows: [TranscriptScrollAnchorRowFrame] = []
-        for (blockID, turnID, height) in specs {
-            rows.append(.init(blockID: blockID, turnID: turnID, minY: y, height: height))
-            y += height
-        }
-        return TranscriptScrollAnchorLayout(rows: rows, contentHeight: y, viewportHeight: viewportHeight)
-    }
-
-    /// 10 rows x 200pt = 2000pt content, max clip origin 1600.
-    private var baseSpecs: [(String, UUID?, CGFloat)] {
-        (0 ..< 10).map { index in ("b\(index)", index < 5 ? turnA : turnB, 200) }
-    }
-
-    // MARK: - Transitions and threshold
-
-    func testUserScrollWithinFollowThresholdFollowsAndBeyondItReadsTopVisibleRow() {
-        let base = layout(baseSpecs)
-        var model = TranscriptScrollAnchorModel()
-
-        model.userDidScroll(clipOriginY: base.maxClipOriginY - 24, layout: base)
-        XCTAssertEqual(model.mode, .following, "exactly at the 24pt threshold still follows")
-
-        model.userDidScroll(clipOriginY: base.maxClipOriginY - 25, layout: base)
-        // clip origin 1575 sits inside b7 (1400..<1600): its top is 175pt above the viewport.
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b7", offsetFromViewportTop: -175))
-
-        model.userDidScroll(clipOriginY: base.maxClipOriginY, layout: base)
-        XCTAssertTrue(model.isFollowing, "scrolling back to the bottom re-follows")
-    }
-
-    // MARK: - Compensation math
-
-    func testHeightChangeAboveAnchorShiftsClipOriginByTheDelta() {
-        let old = layout(baseSpecs)
-        var model = TranscriptScrollAnchorModel()
-        model.userDidScroll(clipOriginY: 900, layout: old) // inside b4, offset -100
-
-        var grown = baseSpecs
-        grown[1].2 = 350 // b1 (above the anchor) grows by 150
-        let adjustment = model.layoutDidChange(from: old, to: layout(grown), clipOriginY: 900)
-
-        XCTAssertEqual(adjustment, .setClipOrigin(1050))
-        XCTAssertEqual(adjustment.delta(from: 900), 150)
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b4", offsetFromViewportTop: -100))
-    }
-
-    func testHeightChangeBelowAnchorLeavesReadingViewportAlone() {
-        let old = layout(baseSpecs)
-        var model = TranscriptScrollAnchorModel()
-        model.userDidScroll(clipOriginY: 900, layout: old)
-
-        var grown = baseSpecs
-        grown[8].2 = 600
-        XCTAssertEqual(model.layoutDidChange(from: old, to: layout(grown), clipOriginY: 900), .none)
-    }
-
-    func testAppendWhileReadingDoesNotMoveAndAppendWhileFollowingPinsToNewBottom() {
-        let old = layout(baseSpecs)
-        let appended = layout(baseSpecs + [("b10", turnB, 300)])
-
-        var reading = TranscriptScrollAnchorModel()
-        reading.userDidScroll(clipOriginY: 600, layout: old)
-        XCTAssertEqual(reading.didAppend(from: old, to: appended, clipOriginY: 600), .none)
-        XCTAssertFalse(reading.isFollowing)
-
-        var following = TranscriptScrollAnchorModel()
-        XCTAssertEqual(
-            following.didAppend(from: old, to: appended, clipOriginY: old.maxClipOriginY),
-            .setClipOrigin(appended.maxClipOriginY)
-        )
-    }
-
-    func testStreamingGrowthDoesNotMoveReaderButPinsFollower() {
-        var streamingSpecs = baseSpecs
-        let old = layout(streamingSpecs)
-        streamingSpecs[9].2 = 640 // the last (streaming) row grows by 440
-        let grown = layout(streamingSpecs)
-
-        var reader = TranscriptScrollAnchorModel()
-        reader.userDidScroll(clipOriginY: 1000, layout: old)
-        XCTAssertEqual(reader.streamingDidGrow(from: old, to: grown, clipOriginY: 1000), .none)
-
-        // Anchored just above the streaming row: nothing above the anchor changed, so no move.
-        var nearStreamingRow = TranscriptScrollAnchorModel()
-        nearStreamingRow.userDidScroll(clipOriginY: 1500, layout: old)
-        XCTAssertEqual(nearStreamingRow.mode, .reading(anchorBlockID: "b7", offsetFromViewportTop: -100))
-        XCTAssertEqual(nearStreamingRow.streamingDidGrow(from: old, to: grown, clipOriginY: 1500), .none)
-
-        var follower = TranscriptScrollAnchorModel()
-        XCTAssertEqual(
-            follower.streamingDidGrow(from: old, to: grown, clipOriginY: old.maxClipOriginY),
-            .setClipOrigin(grown.maxClipOriginY)
-        )
-    }
-
-    func testWidthChangeKeepsTheSameFractionOfTheAnchorRowAtViewportTop() {
-        let old = layout(baseSpecs)
-        var model = TranscriptScrollAnchorModel()
-        model.userDidScroll(clipOriginY: 850, layout: old) // a quarter into b4 (800..<1000)
-
-        // Narrower viewport: every row reflows to 1.5x height.
-        let narrow = layout(baseSpecs.map { ($0.0, $0.1, $0.2 * 1.5) })
-        let adjustment = model.widthDidChange(from: old, to: narrow, clipOriginY: 850)
-
-        // b4 now spans 1200..<1500; a quarter into it (75pt) keeps the same reading position.
-        XCTAssertEqual(adjustment, .setClipOrigin(1275))
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b4", offsetFromViewportTop: -75))
-    }
-
-    func testWidthChangeKeepsNonNegativeOffsetsUnscaled() {
-        let old = layout(baseSpecs)
-        let narrow = layout(baseSpecs.map { ($0.0, $0.1, $0.2 * 1.5) }) // b4 moves to 1200..<1500
-
-        // Anchor row top exactly at the viewport top: stays exactly at the top.
-        var atTop = TranscriptScrollAnchorModel(mode: .reading(anchorBlockID: "b4", offsetFromViewportTop: 0))
-        XCTAssertEqual(atTop.widthDidChange(from: old, to: narrow, clipOriginY: 800), .setClipOrigin(1200))
-        XCTAssertEqual(atTop.mode, .reading(anchorBlockID: "b4", offsetFromViewportTop: 0))
-
-        // Anchor row top below the viewport top: the gap above it is kept in points, not scaled.
-        var belowTop = TranscriptScrollAnchorModel(mode: .reading(anchorBlockID: "b4", offsetFromViewportTop: 30))
-        XCTAssertEqual(belowTop.widthDidChange(from: old, to: narrow, clipOriginY: 770), .setClipOrigin(1170))
-        XCTAssertEqual(belowTop.mode, .reading(anchorBlockID: "b4", offsetFromViewportTop: 30))
-    }
-
-    func testAnchorTargetBeyondShrunkContentIsClampedAndKeepsReading() {
-        let old = layout(baseSpecs)
-        var model = TranscriptScrollAnchorModel()
-        model.userDidScroll(clipOriginY: 1500, layout: old) // inside b7, offset -100
-
-        // Rows below the anchor disappear, so the anchor's preferred position is past the new end.
-        let shrunk = layout(Array(baseSpecs.prefix(8)))
-        let adjustment = model.layoutDidChange(from: old, to: shrunk, clipOriginY: 1500)
-
-        XCTAssertEqual(adjustment, .setClipOrigin(shrunk.maxClipOriginY))
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b7", offsetFromViewportTop: 200))
-
-        // Appending below the anchor must not recover the old, now-unreachable offset.
-        let appended = layout(Array(baseSpecs.prefix(9)))
-        XCTAssertEqual(model.didAppend(from: shrunk, to: appended, clipOriginY: shrunk.maxClipOriginY), .none)
-        XCTAssertFalse(model.isFollowing)
-    }
-
-    func testClampedFallbackAnchorKeepsItsActualOffsetWhenContentAppends() {
-        let old = layout(baseSpecs)
-        var model = TranscriptScrollAnchorModel()
-        model.userDidScroll(clipOriginY: 1500, layout: old) // inside b7, turn B
-
-        // The lost anchor falls back to b6, but its former viewport offset cannot be kept.
-        let shrunk = layout(Array(baseSpecs.prefix(7)))
-        XCTAssertEqual(
-            model.layoutDidChange(from: old, to: shrunk, clipOriginY: 1500),
-            .setClipOrigin(shrunk.maxClipOriginY)
-        )
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b6", offsetFromViewportTop: 200))
-
-        let appended = layout(Array(baseSpecs.prefix(7)) + [("new", turnB, 200)])
-        XCTAssertEqual(model.didAppend(from: shrunk, to: appended, clipOriginY: shrunk.maxClipOriginY), .none)
-        XCTAssertFalse(model.isFollowing)
-    }
-
-    func testFoldAndUnfoldAboveAnchorRoundTripsToTheOriginalClipOrigin() {
-        let expanded = layout(baseSpecs)
-        var model = TranscriptScrollAnchorModel()
-        model.userDidScroll(clipOriginY: 1210, layout: expanded) // inside b6
-
-        var foldedSpecs = baseSpecs
-        foldedSpecs[2].2 = 40 // b2 folds from 200 to 40
-        let folded = layout(foldedSpecs)
-
-        let foldAdjustment = model.layoutDidChange(from: expanded, to: folded, clipOriginY: 1210)
-        XCTAssertEqual(foldAdjustment, .setClipOrigin(1050))
-        let unfoldAdjustment = model.layoutDidChange(from: folded, to: expanded, clipOriginY: 1050)
-        XCTAssertEqual(unfoldAdjustment, .setClipOrigin(1210))
-    }
-
-    // MARK: - Anchor fallback
-
-    func testRemovedAnchorFallsBackToNearestSurvivingRowInSameTurn() {
-        var specs = baseSpecs
-        specs[2].2 = 100 // b2: 400..<500, b3: 500..<700, b4: 700..<900
-        let old = layout(specs)
-        var model = TranscriptScrollAnchorModel()
-        model.userDidScroll(clipOriginY: 650, layout: old) // inside b3 (turn A)
-
-        // b3 disappears (e.g. merged away); turn A still has b2 (100 away) and b4 (200 away).
-        let new = layout(specs.filter { $0.0 != "b3" })
-        let adjustment = model.layoutDidChange(from: old, to: new, clipOriginY: 650)
-
-        // b2 was 250pt above the viewport top and stays exactly there.
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b2", offsetFromViewportTop: -250))
-        XCTAssertEqual(adjustment, .none)
-
-        // The fallback row is entirely above the viewport (height 100, offset -250), so
-        // width reflow must preserve its offset in points rather than scale a fraction.
-        var reflowedSpecs = specs.filter { $0.0 != "b3" }
-        reflowedSpecs[2].2 = 200
-        XCTAssertEqual(model.widthDidChange(from: new, to: layout(reflowedSpecs), clipOriginY: 650), .none)
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b2", offsetFromViewportTop: -250))
-    }
-
-    func testRemovedTurnKeepsViewportAndReadsFromNewTopVisibleRow() {
-        let old = layout(baseSpecs)
-        let withoutTurnA = layout(baseSpecs.filter { $0.1 != turnA }) // b5...b9 now at 0..<1000
-
-        // Clip origin still valid in the new content: nothing moves, reading continues from b6.
-        var inRange = TranscriptScrollAnchorModel()
-        inRange.userDidScroll(clipOriginY: 250, layout: old) // inside b1 (turn A)
-        XCTAssertEqual(inRange.layoutDidChange(from: old, to: withoutTurnA, clipOriginY: 250), .none)
-        XCTAssertEqual(inRange.mode, .reading(anchorBlockID: "b6", offsetFromViewportTop: -50))
-
-        // Clip origin past the new end: clamped, never thrown to following.
-        let withoutTurnB = layout(baseSpecs.filter { $0.1 != turnB }) // b0...b4 at 0..<1000
-        var pastEnd = TranscriptScrollAnchorModel()
-        pastEnd.userDidScroll(clipOriginY: 1500, layout: old) // inside b7 (turn B)
-        XCTAssertEqual(
-            pastEnd.layoutDidChange(from: old, to: withoutTurnB, clipOriginY: 1500),
-            .setClipOrigin(withoutTurnB.maxClipOriginY)
-        )
-        XCTAssertEqual(pastEnd.mode, .reading(anchorBlockID: "b3", offsetFromViewportTop: 0))
-    }
-
-    func testRemovedAnchorWithoutTurnKeepsViewportInsteadOfUsingSiblings() {
-        var specs = baseSpecs
-        specs[3].1 = nil // b3 (600..<800) has no turn
-        let old = layout(specs)
-        var model = TranscriptScrollAnchorModel()
-        model.userDidScroll(clipOriginY: 650, layout: old)
-
-        let new = layout(specs.filter { $0.0 != "b3" }) // b4 slides up to 600..<800
-        XCTAssertEqual(model.layoutDidChange(from: old, to: new, clipOriginY: 650), .none)
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b4", offsetFromViewportTop: -50))
-    }
-
-    // MARK: - Explicit jumps
-
-    func testJumpsToTopBlockAndBottom() {
-        let base = layout(baseSpecs)
-        var model = TranscriptScrollAnchorModel()
-
-        XCTAssertEqual(model.jump(to: .top, layout: base, clipOriginY: 1600), .setClipOrigin(0))
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b0", offsetFromViewportTop: 0))
-
-        XCTAssertEqual(model.jump(to: .block("b5"), layout: base, clipOriginY: 0), .setClipOrigin(1000))
-        XCTAssertEqual(model.mode, .reading(anchorBlockID: "b5", offsetFromViewportTop: 0))
-
-        // A block whose top cannot reach the viewport top lands at the bottom and follows.
-        XCTAssertEqual(model.jump(to: .block("b9"), layout: base, clipOriginY: 1000), .setClipOrigin(base.maxClipOriginY))
-        XCTAssertTrue(model.isFollowing)
-
-        XCTAssertEqual(model.jump(to: .block("missing"), layout: base, clipOriginY: base.maxClipOriginY), .none)
-
-        model.userDidScroll(clipOriginY: 200, layout: base)
-        XCTAssertEqual(model.jump(to: .bottom, layout: base, clipOriginY: 200), .setClipOrigin(base.maxClipOriginY))
-        XCTAssertTrue(model.isFollowing)
-    }
-
-    // MARK: - Persistence
-
-    /// Persisted reading positions must keep decoding after refactors: renaming a mode case, an
-    /// associated-value label or a stored property would silently drop saved positions.
-    func testPersistedJSONShapeIsStable() throws {
-        let readingJSON = #"{"followThreshold":32,"mode":{"reading":{"anchorBlockID":"turn-3:conclusion","offsetFromViewportTop":-42.5}}}"#
-        let followingJSON = #"{"followThreshold":24,"mode":{"following":{}}}"#
-
-        let reading = try JSONDecoder().decode(TranscriptScrollAnchorModel.self, from: Data(readingJSON.utf8))
-        XCTAssertEqual(reading.mode, .reading(anchorBlockID: "turn-3:conclusion", offsetFromViewportTop: -42.5))
-        XCTAssertEqual(reading.followThreshold, 32)
-        let following = try JSONDecoder().decode(TranscriptScrollAnchorModel.self, from: Data(followingJSON.utf8))
-        XCTAssertTrue(following.isFollowing)
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        XCTAssertEqual(try String(decoding: encoder.encode(reading), as: UTF8.self), readingJSON)
-        XCTAssertEqual(try String(decoding: encoder.encode(following), as: UTF8.self), followingJSON)
-    }
-}
-
 #if DEBUG
     /// Stress-harness reading telemetry: position shifts while reading and frame-interval percentiles.
     final class AgentChatStressReadingTelemetryTests: XCTestCase {
@@ -1008,7 +723,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
     }
 
     func testRestoreWaitsForRevealPassAndDoesNotReuseAnEstimatedRowAcrossRevisionsOrTargets() {
-        var layout = Reveal.RestoreLayout()
+        var layout = Reveal.RevealLayout()
         let id = UUID()
         let frame = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: CGRect(x: 0, y: 1, width: 20, height: 20))
         let row = Reveal.Event.row(frame, viewport: CGSize(width: 100, height: 100))
@@ -1023,7 +738,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertEqual(changed.resolve(.reveal, for: .reveal(UUID()), revision: 4), .reveal)
         XCTAssertEqual(changed.resolve(.reveal, for: .reveal(id), revision: 5), .reveal)
         XCTAssertEqual(layout.resolve(.reveal, for: .reveal(id), revision: 4), .finish)
-        var late = Reveal.RestoreLayout()
+        var late = Reveal.RevealLayout()
         XCTAssertEqual(late.resolve(.reveal, for: .reveal(id), revision: 4), .reveal)
         XCTAssertEqual(late.resolve(.finish, for: row, revision: 4), .finish)
     }
@@ -1031,25 +746,74 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
     func testRestoreKeepsOnePlacementUntilDeadlineAndCorrectsOnlyMissingOrDisplacedBottom() {
         let request = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
         let id = request.witnessID
-        var layout = Reveal.RestoreLayout()
+        var layout = Reveal.RevealLayout()
         let deadline = Reveal.Event.deadline(request.id)
         var neverMounted = layout
-        XCTAssertEqual(neverMounted.landing(for: deadline, witnessID: id, measuredAtBottom: true), .finish)
+        XCTAssertEqual(neverMounted.landing(for: deadline, witnessID: id, measuredAtBottom: true, restoring: true), .finish)
         let frame = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: .zero)
-        XCTAssertEqual(layout.landing(for: .reveal(id), witnessID: id, measuredAtBottom: true), .place)
-        XCTAssertEqual(layout.landing(for: .tail(frame), witnessID: id, measuredAtBottom: false), .wait)
+        XCTAssertEqual(layout.landing(for: .reveal(id), witnessID: id, measuredAtBottom: true, restoring: true), .place)
+        XCTAssertEqual(layout.landing(for: .tail(frame), witnessID: id, measuredAtBottom: false, restoring: true), .wait)
         XCTAssertEqual(request.action(for: deadline, scope: 1, entryID: 10, revision: 4, canScroll: false), .cancel)
         XCTAssertEqual(request.action(for: deadline, scope: 2, entryID: 10, revision: 4, canScroll: true), .cancel)
-        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: true), .finishInPlace)
-        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: false), .finish)
-        XCTAssertEqual(layout.landing(for: deadline, witnessID: UUID(), measuredAtBottom: true), .finish)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: true, restoring: true), .finishInPlace)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: false, restoring: true), .finish)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: UUID(), measuredAtBottom: true, restoring: true), .finish)
+    }
+
+    func testCancellingJumpAfterPlacementReleasesOnlyItsOwnFollowBlocker() throws {
+        let tab = UUID()
+        var state = BottomScrollOutcomeState()
+        state.prepareForNewPendingOutcome()
+        state.pendingOutcome = PendingBottomScrollOutcome(
+            tabID: tab, startedAt: .distantPast, baselineDistanceToBottom: 700, source: .explicitBottomAction
+        )
+        let generation = try XCTUnwrap(state.generation(for: tab, source: .explicitBottomAction))
+        XCTAssertNil(state.generation(for: UUID(), source: .explicitBottomAction))
+        XCTAssertNil(state.generation(for: tab, source: .pinnedFollowMaintenance))
+        XCTAssertNil(state.generation(for: tab, source: nil))
+        XCTAssertFalse(state.shouldCancelRevealOutcome(generation: generation, invalidated: false))
+        XCTAssertTrue(state.shouldCancelRevealOutcome(generation: generation, invalidated: true))
+        state.pendingOutcome?.didExecute = true
+        XCTAssertTrue(state.shouldCancelRevealOutcome(generation: generation, invalidated: false))
+        XCTAssertTrue(state.shouldCancelRevealOutcome(generation: generation, invalidated: true))
+        XCTAssertFalse(state.shouldCancelRevealOutcome(generation: nil, invalidated: true))
+        state.prepareForNewPendingOutcome()
+        state.pendingOutcome = PendingBottomScrollOutcome(
+            tabID: tab, startedAt: .distantPast, baselineDistanceToBottom: 57, source: .explicitBottomAction
+        )
+        XCTAssertFalse(state.shouldCancelRevealOutcome(generation: generation, invalidated: true))
+    }
+
+    func testOrdinaryJumpKeepsTheDeadlineOnlyAfterMovingToALazyRow() {
+        var request = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
+        var layout = Reveal.RevealLayout()
+        let id = request.witnessID
+        let frame = TranscriptBottomRevealFrame(
+            requestID: id, presentationRevision: 4, frame: CGRect(x: 0, y: 420, width: 100, height: 50)
+        )
+        let row = Reveal.Event.row(frame, viewport: Self.viewport)
+        let deadline = Reveal.Event.deadline(request.id)
+        // An already visible row has no competing scroll and can finish immediately.
+        XCTAssertEqual(layout.landing(for: row, witnessID: id, measuredAtBottom: false, restoring: false), .finish)
+        XCTAssertEqual(request.action(for: .reveal(id), scope: 1, entryID: 10, revision: 4, canScroll: true), .reveal)
+        layout.willMoveToRow(witnessID: id)
+        var missingRow = layout
+        XCTAssertEqual(missingRow.landing(for: deadline, witnessID: id, measuredAtBottom: false, restoring: false), .finish)
+        XCTAssertEqual(request.action(for: row, scope: 1, entryID: 10, revision: 4, canScroll: true), .finish)
+        XCTAssertEqual(layout.landing(for: row, witnessID: id, measuredAtBottom: false, restoring: false), .place)
+        XCTAssertEqual(layout.landing(for: row, witnessID: id, measuredAtBottom: false, restoring: false), .wait)
+        XCTAssertEqual(request.action(for: deadline, scope: 1, entryID: 10, revision: 4, canScroll: false), .cancel)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: true, restoring: false), .finishInPlace)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: false, restoring: false), .correct)
+        XCTAssertTrue(request.retarget(scope: 1, entryID: 11))
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: request.witnessID, measuredAtBottom: false, restoring: false), .finish)
     }
 
     func testUserScrollAfterFirstRestorePlacementCancelsDeadlineCorrection() {
         let request = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
         let id = request.witnessID
         let tail = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: .zero)
-        var layout = Reveal.RestoreLayout()
+        var layout = Reveal.RevealLayout()
         func resolve(_ event: Reveal.Event, userScrolling: Bool) -> Reveal.Action {
             let action = request.action(
                 for: event, scope: 1, entryID: 10, revision: 4, canScroll: !userScrolling
@@ -1058,7 +822,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         }
         XCTAssertEqual(resolve(.reveal(id), userScrolling: false), .reveal)
         XCTAssertEqual(resolve(.tail(tail), userScrolling: false), .finish)
-        XCTAssertEqual(layout.landing(for: .tail(tail), witnessID: id, measuredAtBottom: false), .place)
+        XCTAssertEqual(layout.landing(for: .tail(tail), witnessID: id, measuredAtBottom: false, restoring: true), .place)
         // A fresh geometry change after this point belongs to the user.
         XCTAssertEqual(resolve(.deadline(request.id), userScrolling: true), .cancel)
     }
@@ -1094,7 +858,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         _ = NSApplication.shared
         let feed = Feed(restoredEntries: [])
         let pane = MountedPane(feed: feed)
-        feed.restoringPane = pane
+        feed.isRestoring = true
         defer { pane.close() }
         feed.count = 1200
         try await waitForLayout([pane]) { feed.visibleFrameCount > 0 }
@@ -1125,7 +889,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         _ = NSApplication.shared
         let feed = Feed(restoredEntries: [])
         let pane = MountedPane(feed: feed)
-        if restore { feed.restoringPane = pane }
+        if restore { feed.isRestoring = true }
         defer { pane.close() }
         feed.count = 1200
         try await waitForLayout([pane]) { feed.visibleFrameCount > 0 }
@@ -1261,7 +1025,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         let pane = MountedPane(feed: feed)
         // Exercise the same two-stage landing as a restored transcript. The
         // preliminary move can expose the last row while hiding the footer.
-        feed.restoringPane = pane
+        feed.isRestoring = true
         defer { pane.close() }
 
         let viewport = CGRect(origin: .zero, size: Self.viewport)
@@ -1297,7 +1061,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 stablePasses = landed ? stablePasses + 1 : 0
                 return stablePasses == 3
             }
-            if feed.restoringPane != nil {
+            if feed.isRestoring {
                 XCTAssertNotNil(feed.deadlineFinish, "A restore must keep the deadline through the initial placement")
             }
             XCTAssertEqual(feed.completed, step + 1, "Unexpected scroll count at \(initialCount) rows, step \(step)")
@@ -1305,7 +1069,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             XCTAssertEqual(Set(feed.corrections).count, feed.corrections.count, "At most one correction per restore")
             XCTAssertEqual(feed.correctionsCompleted, feed.corrections.count)
             XCTAssertEqual(feed.correctionsSettled, feed.corrections.count)
-            if feed.restoringPane == nil {
+            if !feed.isRestoring {
                 XCTAssertFalse(feed.corrections.contains(commandID), "Ordinary jumps must land without a restore correction")
             }
             XCTAssertEqual(try XCTUnwrap(pane.scrollPosition).bottomGap, 16, accuracy: 2)
@@ -1385,7 +1149,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertEqual(feed.corrections, correctionsAtBottom)
         // A reader can jump back to the end after the detached updates.
         // This explicit command uses the ordinary path, without a restore token.
-        feed.restoringPane = nil
+        feed.isRestoring = false
         try await checkBottom(step: 3)
         XCTAssertFalse(pane.window.isVisible)
     }
@@ -1417,6 +1181,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             window = NSWindow(contentRect: CGRect(origin: .zero, size: viewport), styleMask: [.borderless], backing: .buffered, defer: true)
             window.isReleasedWhenClosed = false
             window.contentView = host
+            feed.mountedPane = self
         }
 
         var scrollPosition: ScrollPosition? {
@@ -1500,8 +1265,9 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         var heldDeadline: (() -> Void)?
         var firstHeldState: (inFlight: Bool, completed: Int)?
         var deadlineFinish: ContinuousClock.Instant?
-        weak var restoringPane: MountedPane?
-        var restoreLayout = Reveal.RestoreLayout()
+        weak var mountedPane: MountedPane?
+        var isRestoring = false
+        var revealLayout = Reveal.RevealLayout()
         var placements: [String] = []
         var completed = 0
         var settled = 0
@@ -1516,13 +1282,13 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             let scope = mount
             let key = AgentTranscriptRehydrateRetryKey(tabID: tabID, presentationRevision: revision, layoutPassToken: UInt64(scope))
             let intent = AgentTranscriptScrollIntent.bottom(animated: false, reason: .sessionSwitchRestore)
-            restoreLayout = .init()
-            gate.schedule(after: 0, settleAfter: restoringPane == nil ? 0 : intent.settleDelay, onSettled: { [weak self] in
+            revealLayout = .init()
+            gate.schedule(after: 0, settleAfter: isRestoring ? intent.settleDelay : 0, onSettled: { [weak self] in
                 guard let self, command == .bottom(commandID), mount == scope, revision == key.presentationRevision else { return }
                 if corrective { correctionsSettled += 1 } else { settled += 1 }
                 // The app measures again after the gate settles. The final row can
                 // first become visible as the deadline move takes effect.
-                guard let gap = restoringPane?.scrollPosition?.bottomGap,
+                guard isRestoring, let gap = mountedPane?.scrollPosition?.bottomGap,
                       gap > AgentModeChatDetailView.scrollButtonVisibilityThreshold,
                       restoreState.claimSettledBottomRetry(for: key, isStreaming: false) else { return }
                 corrections.append(commandID)
@@ -1608,7 +1374,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                     .padding()
                     .frame(maxWidth: .infinity, minHeight: AgentTranscriptBottomRevealTests.viewport.height, alignment: .topLeading)
                 }
-                .hostedRestoreAnchor(feed.restoringPane != nil && feed.pending != nil)
+                .hostedRestoreAnchor(feed.isRestoring && feed.pending != nil)
                 .id(feed.mount)
                 .coordinateSpace(name: TranscriptBottomRevealFrameKey.coordinateSpace)
                 .onChange(of: feed.mount) { _, _ in feed.cancelReveal() }
@@ -1669,36 +1435,36 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 for: event, scope: feed.mount, entryID: feed.count - 1,
                 revision: feed.revision, canScroll: feed.gate.isInFlight
             )
-            if feed.restoringPane != nil {
-                action = feed.restoreLayout.resolve(action, for: event, revision: feed.revision)
+            if feed.isRestoring {
+                action = feed.revealLayout.resolve(action, for: event, revision: feed.revision)
             }
             switch action {
             case .ignore: break
             case .cancel: feed.cancelReveal()
-            case .reveal: driver.revealBottomEntry(id: feed.mountedID(at: pending.entryID))
+            case .reveal:
+                feed.revealLayout.willMoveToRow(witnessID: pending.witnessID)
+                driver.revealBottomEntry(id: feed.mountedID(at: pending.entryID))
             case .finish:
                 guard let finish = feed.finish else { return }
-                let landing: Reveal.RestoreLayout.Landing
-                if let pane = feed.restoringPane {
-                    let atBottom = pane.scrollPosition.map { $0.bottomGap <= AgentModeChatDetailView.scrollButtonVisibilityThreshold } ?? false
-                    landing = feed.restoreLayout.landing(for: event, witnessID: pending.witnessID, measuredAtBottom: atBottom)
-                    if landing != .wait {
-                        feed.placements.append("\(landing) at \(String(describing: pane.scrollPosition?.bottomGap))")
-                    }
-                } else {
-                    landing = .finish
+                let gap = feed.mountedPane?.scrollPosition?.bottomGap
+                let atBottom = gap.map { $0 <= AgentModeChatDetailView.scrollButtonVisibilityThreshold } ?? false
+                let landing = feed.revealLayout.landing(
+                    for: event, witnessID: pending.witnessID, measuredAtBottom: atBottom, restoring: feed.isRestoring
+                )
+                if landing != .wait {
+                    feed.placements.append("\(landing) on \(event) at \(String(describing: gap))")
                 }
                 switch landing {
                 case .wait: return
                 case .place:
                     driver.scrollToBottom(animated: false)
                     return
-                case .finish, .finishInPlace: break
+                case .finish, .finishInPlace, .correct: break
                 }
                 if case .deadline = event { feed.deadlineFinish = .now }
                 feed.finish = nil
                 feed.pending = nil
-                if landing == .finish { driver.scrollToBottom(animated: false) }
+                if landing == .finish || landing == .correct { driver.scrollToBottom(animated: false) }
                 if pending.id == feed.admittedBottomCommandID {
                     feed.completed += 1
                 } else {
@@ -1712,6 +1478,29 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
 
 @MainActor
 final class AgentTranscriptRenderEntriesTests: XCTestCase {
+    func testUnchangedBlockStorageReusesEntriesButRecentAssistantMembershipRebuildsChunks() {
+        let text = String(repeating: "A full paragraph in a finalized reply.\n\n", count: 500)
+        let item = AgentChatItem.assistant(text, sequenceIndex: 1)
+        let blocks = [AgentTranscriptRenderBlock(
+            id: "reply", kind: .conclusion, turnID: UUID(), retentionTier: .full,
+            rows: [item], isArchived: false
+        )]
+        let initial = AgentTranscriptRenderEntries(blocks: blocks)
+        XCTAssertEqual(initial.entries.count, 1)
+        let same = AgentTranscriptRenderEntries(blocks: blocks, reusing: initial)
+        initial.entries.withUnsafeBufferPointer { old in
+            same.entries.withUnsafeBufferPointer { new in
+                XCTAssertEqual(old.baseAddress, new.baseAddress)
+            }
+        }
+        let recent = AgentTranscriptRenderEntries(blocks: blocks, recentAssistantItemIDs: [item.id], reusing: same)
+        let chunks = recent.entries.compactMap(\.assistantChunk)
+        XCTAssertGreaterThan(chunks.count, 1)
+        XCTAssertEqual(chunks.map(\.slice.text).joined(), text)
+        let settled = AgentTranscriptRenderEntries(blocks: blocks, reusing: recent)
+        XCTAssertEqual(settled.entries.map(\.id), initial.entries.map(\.id))
+    }
+
     func testLongAssistantMessagePromotesToChunkLeavesAndReusesPrefixIncrementally() {
         let turn1ID = UUID()
         let turn2ID = UUID()

@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptVCS
@@ -602,16 +603,6 @@ extension AgentRunMCPToolService {
         return sessionID
     }
 
-    /// Parses and resolves in one step, which is all `agent_run` ever needs: it has no ledger to
-    /// consult between the two halves, so nothing here may observe them apart.
-    func resolveWorkflow(args: [String: Value]) throws -> AgentWorkflowDefinition? {
-        guard let reference = try AgentWorkflowReference.parse(args: args) else { return nil }
-        guard let workflow = reference.resolved() else {
-            throw MCPError.invalidParams(reference.notFoundMessage)
-        }
-        return workflow
-    }
-
     func resolveMessage(_ value: Value?, name: String) throws -> String {
         let message = normalizedString(value) ?? ""
         guard !message.isEmpty else {
@@ -626,6 +617,12 @@ extension AgentRunMCPToolService {
         let hasStructuredObjects: Bool
         let valueShapes: [String: AgentModeViewModel.MCPInteractionResponsePayload.AnswerValueShape]
         let hasNormalizedFieldNames: Bool
+    }
+
+    static func parseRunResponse(_ args: [String: Value]) throws -> (AgentMCPInteractionResponsePayload, AgentRunPostActionWaitOptions) {
+        let options = try AgentRunPostActionWaitOptions.response(args, defaultWaitSeconds: capturedDefaultWaitTimeoutSeconds())
+        let payload = try parseResponsePayload(args: args.filter { $0.key != "wait" && $0.key != "timeout_seconds" })
+        return (payload, options)
     }
 
     /// Shared with `agent_session_link respond`, so both surfaces accept exactly the same answers.

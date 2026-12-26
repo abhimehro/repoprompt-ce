@@ -1,10 +1,8 @@
 import Foundation
 import RepoPromptDomainRuntime
 
-/// Owned composer draft, workflow, and pending-attachment state for an `AgentTabSession`.
-/// Kept explicitly separate from authoritative run/persistence/oversight state, and intentionally
-/// NOT `@Published` as a whole so `draftText` keystrokes do not emit `session.objectWillChange`.
-@MainActor
+/// Draft edits stay local to the composer. The session tracks attachment changes separately
+/// so typing does not invalidate observers of the transcript or attachment list.
 package struct AgentTabSessionComposerState {
     var hasDraft: Bool {
         !draftText.isEmpty || !pendingFileAttachments.isEmpty || !pendingTaggedFileAttachments.isEmpty || !recoveredQueue.isEmpty
@@ -40,7 +38,12 @@ package struct AgentTabSessionComposerState {
     package var userWorkflowSelectionMutationGeneration: UInt64 = 0
 
     /// Pending image and tagged-file attachments for the next user turn.
-    package var pendingFileAttachments: [AgentFileAttachment] = []
+    package var pendingFileAttachments: [AgentFileAttachment] = [] {
+        didSet {
+            if pendingFileAttachments != oldValue { updateRecoveredDraft() }
+        }
+    }
+
     package var attachmentNotice: (id: UUID, message: String, generation: UInt64)?
     package var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = [] {
         didSet {
@@ -52,11 +55,38 @@ package struct AgentTabSessionComposerState {
     /// that was never queued does not opt in to transcript persistence.
     private mutating func updateRecoveredDraft() {
         guard !isRetiring, !recoveredQueue.isEmpty else { return }
-        if draftText.isEmpty, pendingTaggedFileAttachments.isEmpty, selectedWorkflow == nil {
+        if draftText.isEmpty, pendingFileAttachments.isEmpty, pendingTaggedFileAttachments.isEmpty, selectedWorkflow == nil {
             recoveredQueue.removeAll()
         } else {
-            recoveredQueue = [.init(text: draftText, tags: pendingTaggedFileAttachments, workflow: selectedWorkflow)]
+            recoveredQueue = [.init(text: draftText, attachments: pendingFileAttachments, tags: pendingTaggedFileAttachments, workflow: selectedWorkflow)]
         }
+    }
+
+    /// Keep editable drafts in the save snapshot until the corresponding row takes ownership.
+    /// Sweep protection continues until the provider reserves its files.
+    struct DispatchingTurn {
+        let id: UUID
+        let instruction: AgentRunPendingInstruction
+        var published = false
+    }
+
+    private(set) var dispatchingTurns: [DispatchingTurn] = []
+    package var hasDispatchingTurns: Bool {
+        !dispatchingTurns.isEmpty
+    }
+
+    mutating func beginDispatch(_ instruction: AgentRunPendingInstruction) {
+        guard let id = instruction.queuedTurn?.id, !dispatchingTurns.contains(where: { $0.id == id }) else { return }
+        dispatchingTurns.append(.init(id: id, instruction: instruction))
+    }
+
+    mutating func publishDispatch(_ id: UUID) {
+        guard let index = dispatchingTurns.firstIndex(where: { $0.id == id }) else { return }
+        dispatchingTurns[index].published = true
+    }
+
+    mutating func finishDispatch(_ id: UUID) {
+        dispatchingTurns.removeAll { $0.id == id }
     }
 
     package var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
@@ -70,7 +100,6 @@ package struct AgentTabSessionComposerState {
     package var composerSubmissionToken = UUID()
 }
 
-@MainActor
 package extension AgentTabSession {
     /// Draft text for input field.
     var draftText: String {
@@ -96,32 +125,37 @@ package extension AgentTabSession {
     /// Transient import failures belong to the draft's binding, including when its tab is offscreen.
     var attachmentNotice: (id: UUID, message: String)? {
         get {
+            trackAttachmentStateAccess()
             guard let notice = composerState.attachmentNotice, notice.generation == bindingTransitionGeneration else { return nil }
             return (notice.id, notice.message)
         }
         set {
-            objectWillChange.send()
             composerState.attachmentNotice = newValue.map { ($0.id, $0.message, bindingTransitionGeneration) }
+            notifyAttachmentStateChanged()
         }
     }
 
     /// Pending image attachments for the next user turn.
-    /// Emits `objectWillChange` before mutation to preserve `@Published` `willSet` semantics.
     var pendingFileAttachments: [AgentFileAttachment] {
-        get { composerState.pendingFileAttachments }
+        get {
+            trackAttachmentStateAccess()
+            return composerState.pendingFileAttachments
+        }
         set {
-            objectWillChange.send()
             composerState.pendingFileAttachments = newValue
+            notifyAttachmentStateChanged()
         }
     }
 
     /// Pending tagged-file attachments for the next user turn.
-    /// Emits `objectWillChange` before mutation to preserve `@Published` `willSet` semantics.
     var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] {
-        get { composerState.pendingTaggedFileAttachments }
+        get {
+            trackAttachmentStateAccess()
+            return composerState.pendingTaggedFileAttachments
+        }
         set {
-            objectWillChange.send()
             composerState.pendingTaggedFileAttachments = newValue
+            notifyAttachmentStateChanged()
         }
     }
 

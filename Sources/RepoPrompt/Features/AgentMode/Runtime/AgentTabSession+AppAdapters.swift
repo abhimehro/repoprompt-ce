@@ -8,7 +8,7 @@ import RepoPromptInstrumentation
 @MainActor
 extension AgentTabSession {
     convenience init(tabID: UUID, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
-        self.init(tabID: tabID, perfRecorder: perfRecorder, reconcileContextWindow: AgentTabSession.reconcileAppContextWindow)
+        self.init(tabID: tabID, perfRecorder: perfRecorder, reconcileContextWindow: { AgentTabSession.reconcileAppContextWindow($0) })
     }
 
     static func reconcileAppContextWindow(_ session: AgentTabSession) {
@@ -26,8 +26,8 @@ extension AgentTabSession {
     }
 
     var codexController: (any CodexSessionControlling)? {
-        get { codexControllerStorage as? (any CodexSessionControlling) }
-        set { codexControllerStorage = newValue }
+        get { codexControllerHandle as? (any CodexSessionControlling) }
+        set { codexControllerHandle = newValue }
     }
 
     var permissionProfile: AgentProviderPermissionProfile {
@@ -41,28 +41,5 @@ extension AgentTabSession {
     var codexControllerPermissionProfile: AgentProviderPermissionProfile? {
         get { codexControllerPermissionProfileStorage?.base as? AgentProviderPermissionProfile }
         set { codexControllerPermissionProfileStorage = newValue.map(AnyHashable.init) }
-    }
-
-    var quietTranscriptDisplayCache: AgentQuietTranscriptDisplayCache? {
-        get { uiState.quietTranscriptDisplayCache }
-        set { uiState.quietTranscriptDisplayCache = newValue }
-    }
-
-    var quietTranscriptArchiveDisplayCache: AgentQuietTranscriptDisplayCache.Archive? {
-        get { uiState.quietTranscriptArchiveDisplayCache }
-        set { uiState.quietTranscriptArchiveDisplayCache = newValue }
-    }
-}
-
-@MainActor
-extension AgentTabSessionUIState {
-    var quietTranscriptDisplayCache: AgentQuietTranscriptDisplayCache? {
-        get { quietTranscriptDisplayCacheStorage as? AgentQuietTranscriptDisplayCache }
-        set { quietTranscriptDisplayCacheStorage = newValue }
-    }
-
-    var quietTranscriptArchiveDisplayCache: AgentQuietTranscriptDisplayCache.Archive? {
-        get { quietTranscriptArchiveDisplayCacheStorage as? AgentQuietTranscriptDisplayCache.Archive }
-        set { quietTranscriptArchiveDisplayCacheStorage = newValue }
     }
 }

@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -44,19 +43,22 @@ struct AgentModeSessionsSidebarView: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let rootsStore: AgentWorkspaceRootsSidebarStore
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
-    @ObservedObject var promptManager: PromptViewModel
+    let sidebarUI: AgentSessionSidebarUIStore
+    /// Plain `let` — collapse-all tab observation lives in `AgentSidebarCollapseAllToolbarButton`
+    /// so unrelated `PromptViewModel` publishes never invalidate the sidebar container.
+    let promptManager: PromptViewModel
     /// Plain `let` — this view only forwards the reference into the workspace
     /// roots section; it does not read any published state. Observing would
     /// invalidate the entire sessions sidebar on unrelated API settings
     /// changes (model lists, connection state, etc.).
     let apiSettingsVM: APISettingsViewModel
     let currentTabID: UUID?
+    let activeWorkspaceID: UUID?
     let onManageWorkspaces: () -> Void
     let onNewSession: () -> Void
     /// Remembered per window; mirrored into the sidebar store, which owns filtering.
     @SceneStorage("agentModeSidebarTab") private var storedSidebarTab = AgentSidebarTab.all.rawValue
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Worktree indicators for the active session, keyed by logical
     /// workspace-root path. Drives the `WT <label>` capsules on bound root
@@ -86,7 +88,7 @@ struct AgentModeSessionsSidebarView: View {
                 sidebarUI: sidebarUI,
                 promptManager: promptManager,
                 currentTabID: currentTabID,
-                activeWorkspaceID: agentModeVM.workspaceManager?.activeWorkspaceID
+                activeWorkspaceID: activeWorkspaceID
             )
             .equatable()
 
@@ -129,7 +131,7 @@ struct AgentModeSessionsSidebarView: View {
 
     /// Tabs choose the dataset; search, directly above the results, narrows it.
     private var sidebarHeader: some View {
-        let metrics = AgentSidebarMetrics(preset: fontScale.preset)
+        let metrics = AgentSidebarMetrics(preset: fontPreset)
         return VStack(spacing: metrics.controlSpacing) {
             AgentSidebarTabStrip(selection: sidebarUI.snapshot.sidebarTab, metrics: metrics) { selected in
                 storedSidebarTab = selected.rawValue
@@ -164,20 +166,43 @@ struct AgentModeSessionsSidebarView: View {
     @ToolbarContentBuilder
     private var titlebarActionsGroup: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            let searchText = sidebarUI.snapshot.searchText
-            AgentSidebarCollapseAllButton(
-                state: agentModeVM.sidebarCollapseAllState(
-                    for: promptManager.currentComposeTabs,
-                    currentTabID: currentTabID,
-                    searchText: searchText,
-                    diagnosticSource: "collapseAllButton.body"
-                ),
-                tab: sidebarUI.snapshot.sidebarTab,
-                isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                action: toggleAllThreads
+            AgentSidebarCollapseAllToolbarButton(
+                agentModeVM: agentModeVM,
+                sidebarUI: sidebarUI,
+                promptManager: promptManager,
+                currentTabID: currentTabID
             )
             AgentModeTitlebarNewSessionButton(action: onNewSession)
         }
+    }
+
+    #if DEBUG
+        private func recordBodyMetric() {
+            perfRecorder.increment("ui.body.agentSessionsSidebar")
+        }
+    #endif
+}
+
+@MainActor
+private struct AgentSidebarCollapseAllToolbarButton: View {
+    let agentModeVM: AgentModeViewModel
+    let sidebarUI: AgentSessionSidebarUIStore
+    let promptManager: PromptViewModel
+    let currentTabID: UUID?
+
+    var body: some View {
+        let searchText = sidebarUI.snapshot.searchText
+        AgentSidebarCollapseAllButton(
+            state: agentModeVM.sidebarCollapseAllState(
+                for: promptManager.currentComposeTabs,
+                currentTabID: currentTabID,
+                searchText: searchText,
+                diagnosticSource: "collapseAllButton.body"
+            ),
+            tab: sidebarUI.snapshot.sidebarTab,
+            isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            action: toggleAllThreads
+        )
     }
 
     private func toggleAllThreads() {
@@ -198,12 +223,6 @@ struct AgentModeSessionsSidebarView: View {
             }
         }
     }
-
-    #if DEBUG
-        private func recordBodyMetric() {
-            perfRecorder.increment("ui.body.agentSessionsSidebar")
-        }
-    #endif
 }
 
 // MARK: - Sessions List
@@ -222,10 +241,7 @@ private struct BulkActionChipLabel: View {
     var isDestructive = false
     var isHovered = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var cornerRadius: CGFloat {
         fontPreset.scaledClamped(8, max: 11)
@@ -308,7 +324,7 @@ private struct BulkActionChip: View {
 struct AgentModeSessionsListView: View, Equatable {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
+    let sidebarUI: AgentSessionSidebarUIStore
     /// Not observed: this list reads only `sidebarWorkspaceSnapshot`, mirrored below. Observing the
     /// whole prompt view model re-rendered the list on every unrelated publish (prompt text, presets,
     /// switching flags, dirty state), several times per session switch (#1373).
@@ -354,7 +370,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
     private func rowModel(
         for session: AgentModeViewModel.SidebarSession,
-        workspaceID: UUID?,
+        projection: AgentModeViewModel.SidebarListProjection,
         selectionState: AgentSidebarSelectionState,
         oversight: AgentSidebarRowOversightFacts
     ) -> AgentSidebarActiveRowModel {
@@ -362,9 +378,9 @@ struct AgentModeSessionsListView: View, Equatable {
         let hasAgentSession = session.sessionID != nil
         return AgentSidebarActiveRowModel(
             session: session,
-            workspaceID: workspaceID,
+            workspaceID: projection.workspaceID,
             isActive: session.tabID == currentTabID,
-            runState: hasAgentSession ? agentModeVM.runState(for: session.tabID) : .idle,
+            runState: agentModeVM.sidebarRunState(for: session, in: projection),
             attentionRunState: hasAgentSession ? sidebarUI.snapshot.attentionRunStateByTabID[session.tabID] : nil,
             oversight: oversight,
             isSelected: selectionState.selectedIdentities.contains(identity),
@@ -372,7 +388,7 @@ struct AgentModeSessionsListView: View, Equatable {
             isInteractionEnabled: !selectionState.isMutationInFlight,
             commandProgressKind: selectionState.commandRowProgressOperation(
                 for: identity,
-                workspaceID: workspaceID
+                workspaceID: projection.workspaceID
             )?.kind
         )
     }
@@ -408,10 +424,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
     @AppStorage(SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
     private var showComposeTabsWithoutAgentSessions = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var listRowSpacing: CGFloat {
         fontPreset.scaledClamped(2, max: 3)
@@ -605,7 +618,7 @@ struct AgentModeSessionsListView: View, Equatable {
                         AgentSidebarActiveRow(
                             model: rowModel(
                                 for: item.session,
-                                workspaceID: snapshot.workspaceID,
+                                projection: snapshot,
                                 selectionState: selectionState,
                                 oversight: oversightFactsByTabID[item.session.tabID] ?? .none
                             ),
@@ -616,7 +629,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
                     if snapshot.hasMoreSessions {
                         Button {
-                            agentModeVM.showMoreSidebarSessions()
+                            agentModeVM.showMoreSidebarSessions(after: snapshot.pagedSessions)
                         } label: {
                             Text("Show more (\(snapshot.remainingSessionCount))")
                                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
@@ -781,7 +794,7 @@ struct AgentModeSessionsListView: View, Equatable {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             dateSectionNow = AgentSidebarDayClock.now()
         }
-        .onReceive(promptManager.$sidebarWorkspaceSnapshot.removeDuplicates()) { next in
+        .onChange(of: promptManager.sidebarWorkspaceSnapshot, initial: true) { _, next in
             guard next != workspaceSnapshot else { return }
             workspaceSnapshot = next
         }
@@ -1034,10 +1047,7 @@ struct AgentModeSessionsListView: View, Equatable {
 private struct AgentSidebarDateSectionHeader: View {
     let title: String
     var isFirst: Bool = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var metrics: AgentSidebarMetrics {
         AgentSidebarMetrics(preset: fontPreset)
@@ -1077,7 +1087,7 @@ struct AgentSidebarActiveDateGroup: Identifiable {
 struct AgentSidebarActiveDateSection: Identifiable {
     let id: UUID
     let bucket: AgentSidebarDateSectionBucket
-    let groups: [AgentSidebarActiveDateGroup]
+    var groups: [AgentSidebarActiveDateGroup]
 }
 
 struct AgentSidebarArchivedDateRow: Identifiable {
@@ -1161,12 +1171,8 @@ enum AgentSidebarDateSectionBuilder {
         var sections: [AgentSidebarActiveDateSection] = []
         var ordinals: [AgentSidebarDateSectionBucket: Int] = [:]
         for group in groups {
-            if let lastSection = sections.last, lastSection.bucket == group.bucket {
-                sections[sections.count - 1] = AgentSidebarActiveDateSection(
-                    id: lastSection.id,
-                    bucket: lastSection.bucket,
-                    groups: lastSection.groups + [group]
-                )
+            if sections.last?.bucket == group.bucket {
+                sections[sections.count - 1].groups.append(group)
             } else {
                 let ordinal = ordinals[group.bucket, default: 0]
                 ordinals[group.bucket] = ordinal + 1
@@ -1199,8 +1205,8 @@ enum AgentSidebarDateSectionBuilder {
         var groups: [AgentSidebarActiveDateGroup] = []
         var currentRows: [AgentModeViewModel.SidebarSession] = []
 
-        func flushCurrentRows() {
-            guard let firstRow = currentRows.first else { return }
+        func bucket(for firstRow: AgentModeViewModel.SidebarSession) -> AgentSidebarDateSectionBucket {
+            if firstRow.isPinned { return .pinned }
             // Restoration rows carry captured buckets (freshest wins) so incremental live/index dates,
             // or a midnight/calendar change, cannot relabel headings before release (§5.4).
             let capturedBucket = currentRows
@@ -1209,16 +1215,20 @@ enum AgentSidebarDateSectionBuilder {
                     let order = AgentSidebarDateSectionBucket.allCases
                     return (order.firstIndex(of: lhs) ?? .max) < (order.firstIndex(of: rhs) ?? .max)
                 }
-            let bucket = capturedBucket ?? AgentSidebarDateSectionBucket.bucket(
+            return capturedBucket ?? AgentSidebarDateSectionBucket.bucket(
                 for: currentRows
                     .map { $0.threadActivityDate ?? $0.lastUserMessageAt ?? $0.activityDate }
                     .max() ?? firstRow.activityDate,
                 relativeTo: now,
                 calendar: calendar
             )
+        }
+
+        func flushCurrentRows() {
+            guard let firstRow = currentRows.first else { return }
             groups.append(AgentSidebarActiveDateGroup(
                 id: firstRow.id,
-                bucket: bucket,
+                bucket: bucket(for: firstRow),
                 rows: currentRows
             ))
             currentRows.removeAll(keepingCapacity: true)
@@ -1294,7 +1304,14 @@ enum AgentSidebarDateSectionBuilder {
         for sections: [AgentSidebarActiveDateSection]
     ) -> [AgentSidebarRenderedActiveRow] {
         var rendered: [AgentSidebarRenderedActiveRow] = []
-        var hasShownHeader = false
+        appendActiveRows(for: sections, to: &rendered)
+        return rendered
+    }
+
+    static func appendActiveRows(
+        for sections: [AgentSidebarActiveDateSection],
+        to rendered: inout [AgentSidebarRenderedActiveRow]
+    ) {
         for section in sections {
             var isFirstRowOfSection = true
             for group in section.groups {
@@ -1303,17 +1320,13 @@ enum AgentSidebarDateSectionBuilder {
                     rendered.append(AgentSidebarRenderedActiveRow(
                         session: session,
                         showsHeader: showsHeader,
-                        isFirstHeader: showsHeader && !hasShownHeader,
+                        isFirstHeader: rendered.isEmpty,
                         headerTitle: section.bucket.title
                     ))
-                    if showsHeader {
-                        hasShownHeader = true
-                        isFirstRowOfSection = false
-                    }
+                    isFirstRowOfSection = false
                 }
             }
         }
-        return rendered
     }
 
     static func renderedArchivedRows(
@@ -1355,12 +1368,8 @@ struct ArchivedSessionsList: View {
     let creatorDisplayNames: [UUID: String]
     /// Day anchor for Today/Yesterday buckets; owned by the list and refreshed at midnight.
     let dateSectionNow: Date
-    @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    let promptManager: PromptViewModel
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private func deleteArchived(_ stashed: StashedTab) {
         guard let workspaceID,

@@ -5,7 +5,7 @@ import RepoPromptDesignSystem
 import SwiftUI
 
 struct AIModelDropdown: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     @Binding var showSettingsPopover: Bool
     var windowID: Int?
     var useBorderlessStyle: Bool = true
@@ -17,11 +17,6 @@ struct AIModelDropdown: View {
     let destination: ModelDestination
 
     private let maxModelNameLength = 40
-
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     @State private var menuModelSnapshot: [AIModel]? = nil
     @State private var menuSnapshotReleaseTask: Task<Void, Never>? = nil

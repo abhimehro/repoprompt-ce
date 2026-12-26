@@ -415,17 +415,34 @@ final class AgentRepromptPresentationTests: XCTestCase {
 
     func testAcknowledgedPublicationResumesFinalDraftFlushing() {
         let tabID = UUID()
-        let update = AgentRepromptUIStore.DraftUpdate(operationID: UUID(), tabID: tabID, revision: 7, text: "brief")
-        var presentation = AgentRepromptUIStore.Presentation(id: update.operationID, sourceTabID: tabID, original: "original", modelName: "model")
+        let store = AgentRepromptUIStore()
+        let update = AgentRepromptUIStore.PublicationIdentity(operationID: UUID(), revision: 7)
+        store.draftPublications[tabID] = update
+        store.presentations[tabID] = .init(id: update.operationID, sourceTabID: tabID, original: "original", modelName: "model")
         func flush(_ acknowledged: AgentRepromptUIStore.PublicationIdentity?) -> Bool {
-            AgentRepromptUIStore.shouldFlushDraftOnDeparture(tabID: tabID, presentation: presentation, publication: update, acknowledged: acknowledged)
+            store.shouldFlushDraftOnDeparture(tabID: tabID, acknowledged: acknowledged)
         }
-        XCTAssertFalse(flush(update.identity), "Streaming owns the canonical draft even after an earlier chunk was acknowledged")
-        presentation.phase = .completed
+        XCTAssertFalse(flush(update), "Streaming owns the canonical draft even after an earlier chunk was acknowledged")
+        store.presentations[tabID]?.phase = .completed
         XCTAssertFalse(flush(nil), "An unconsumed publication must not be overwritten by stale editor text")
-        XCTAssertTrue(flush(update.identity), "A historical publication must not suppress the final edited keystroke")
+        XCTAssertTrue(flush(update), "A historical publication must not suppress the final edited keystroke")
         XCTAssertFalse(flush(.init(operationID: update.operationID, revision: 6)))
-        XCTAssertTrue(AgentRepromptUIStore.shouldFlushDraftOnDeparture(tabID: tabID, presentation: nil, publication: update, acknowledged: update.identity))
+        store.presentations[tabID] = nil
+        XCTAssertTrue(flush(update))
+    }
+
+    func testBackgroundRewriteCannotDisplacePendingVisibleDraftBeforeObservation() {
+        let store = AgentRepromptUIStore()
+        let visible = UUID(), background = UUID()
+        let final = AgentRepromptUIStore.PublicationIdentity(operationID: UUID(), revision: 2)
+        store.draftPublications[visible] = final
+        store.draftPublications[background] = .init(operationID: UUID(), revision: 1)
+        XCTAssertFalse(store.shouldFlushDraftOnDeparture(tabID: visible, acknowledged: .init(operationID: final.operationID, revision: 1)))
+        store.clearSubmittedDraft(store.submittedDraftSnapshot(tabID: background))
+        XCTAssertNil(store.draftPublications[background])
+        XCTAssertEqual(store.submittedDraftSnapshot(tabID: visible).publication, final)
+        XCTAssertFalse(store.shouldFlushDraftOnDeparture(tabID: visible, acknowledged: nil))
+        XCTAssertTrue(store.shouldFlushDraftOnDeparture(tabID: visible, acknowledged: final))
     }
 
     func testDisclosureIsPerRecipientAndDoesNotReuseOldConsultReceipt() throws {
@@ -1092,26 +1109,61 @@ final class AgentSessionActivationFocusTests: XCTestCase {
         XCTAssertNil(store.takePendingCardFocus(tabID: tabID))
     }
 
+    private func approval(_ requestID: Int) -> AgentApprovalRequest {
+        AgentApprovalRequest(
+            requestID: .codex(.fixture(.int(requestID))),
+            method: "item/commandExecution/requestApproval",
+            kind: .commandExecution,
+            threadID: "thread",
+            turnID: "turn",
+            itemID: "item",
+            reason: nil,
+            command: "ls",
+            cwd: nil,
+            details: []
+        )
+    }
+
+    func testPendingQuestionFocusSurvivesHydrationButNotAnInterveningApproval() {
+        let store = AgentRunInteractionUIStore()
+        let tabID = UUID()
+        store.requestPendingCardFocus(tabID: tabID)
+        var question = AgentRunInteractionUISnapshot.empty
+        question.currentTabID = tabID
+        question.pendingAskUser = .init(interaction: .init(questions: []))
+        store.update(question)
+        XCTAssertNotNil(store.takePendingCardFocus(tabID: tabID))
+        let generation = store.pendingCardFocusGeneration
+
+        question.runningStatusText = "Working"
+        store.update(question)
+        XCTAssertEqual(store.pendingCardFocusGeneration, generation)
+
+        var approvalOnTop = question
+        approvalOnTop.pendingApproval = approval(7)
+        store.update(approvalOnTop)
+        XCTAssertNil(store.snapshot.pendingQuestionFocusKey)
+        let approvalGeneration = store.pendingCardFocusGeneration
+        approvalOnTop.pendingAskUser = nil
+        store.update(approvalOnTop)
+        XCTAssertEqual(store.pendingCardFocusGeneration, approvalGeneration, "A change behind the visible card preserves its handoff")
+        store.update(question)
+        XCTAssertNotEqual(store.pendingCardFocusGeneration, generation, "Even a coalesced approval must invalidate deferred focus")
+
+        store.requestPendingCardFocus(tabID: tabID)
+        XCTAssertNotNil(store.takePendingCardFocus(tabID: tabID))
+        let nextGeneration = store.pendingCardFocusGeneration
+        question.currentTabID = UUID()
+        store.update(question)
+        XCTAssertNotEqual(store.pendingCardFocusGeneration, nextGeneration)
+    }
+
     func testOnlyQuestionsClaimFocusAndEachApprovalHasItsOwnKey() {
         XCTAssertNil(AgentRunInteractionUISnapshot.empty.pendingQuestionFocusKey)
         XCTAssertTrue(AgentRunInteractionUISnapshot.isQuestionFocusKey("askUser:1"))
         XCTAssertTrue(AgentRunInteractionUISnapshot.isQuestionFocusKey("input:1"))
         XCTAssertFalse(AgentRunInteractionUISnapshot.isQuestionFocusKey("approvalInput:1"))
         XCTAssertFalse(AgentRunInteractionUISnapshot.isQuestionFocusKey("approval:1"))
-        func approval(_ requestID: Int) -> AgentApprovalRequest {
-            AgentApprovalRequest(
-                requestID: .codex(.fixture(.int(requestID))),
-                method: "item/commandExecution/requestApproval",
-                kind: .commandExecution,
-                threadID: "thread",
-                turnID: "turn",
-                itemID: "item",
-                reason: nil,
-                command: "ls",
-                cwd: nil,
-                details: []
-            )
-        }
         var first = AgentRunInteractionUISnapshot.empty
         first.pendingApproval = approval(1)
         var second = AgentRunInteractionUISnapshot.empty

@@ -1,5 +1,7 @@
 import Combine
 import Foundation
+import Observation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodeMapCore
 import RepoPromptDesignSystem
@@ -11,17 +13,18 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 @MainActor
-class PromptViewModel: ObservableObject {
+@Observable
+final class PromptViewModel {
     static var debugLoggingEnabled = false
-    var sendPromptAction: (() -> Void)?
+    @ObservationIgnored var sendPromptAction: (() -> Void)?
 
     #if DEBUG
-        var automaticReviewGitDiffProviderOverrideForTesting: ((AutomaticReviewGitDiffRequest) async -> AutomaticReviewGitDiffResult)?
-        var agentAdmissionPersistenceReceiptHandlerForTesting:
+        @ObservationIgnored var automaticReviewGitDiffProviderOverrideForTesting: ((AutomaticReviewGitDiffRequest) async -> AutomaticReviewGitDiffResult)?
+        @ObservationIgnored var agentAdmissionPersistenceReceiptHandlerForTesting:
             (@MainActor (AgentProvisionalAdmissionIdentity, AgentAdmissionPersistenceReceipt) async -> Void)?
-        var agentAdmissionRecoveryCompletedHandlerForTesting:
+        @ObservationIgnored var agentAdmissionRecoveryCompletedHandlerForTesting:
             (@MainActor (AgentProvisionalAdmissionIdentity, AgentAdmissionRecoveryOutcome) async -> Void)?
-        var agentAdmissionRecoveryRetryHandlerForTesting:
+        @ObservationIgnored var agentAdmissionRecoveryRetryHandlerForTesting:
             (@MainActor (Int, AgentAdmissionRecoveryOutcome) async -> Void)?
 
         func setAutomaticReviewGitDiffProviderOverrideForTesting(
@@ -55,27 +58,44 @@ class PromptViewModel: ObservableObject {
 
     // MARK: - Core Properties
 
-    @Published private(set) var fileManager: WorkspaceFilesViewModel
+    private(set) var fileManager: WorkspaceFilesViewModel
     var workspaceFileContextStore: WorkspaceFileContextStore {
         fileManager.workspaceFileContextStore
     }
 
-    @Published private(set) var gitViewModel: GitViewModel
-    @Published private(set) var aiQueriesService: AIQueriesService?
+    private(set) var gitViewModel: GitViewModel
+    private(set) var aiQueriesService: AIQueriesService?
     let windowID: Int
-    var cancellables = Set<AnyCancellable>()
-    var isDirty: Bool = false
-    @Published private(set) var queryIdentifier = UUID()
-    weak var workspaceManager: WorkspaceManagerViewModel?
-    weak var selectionCoordinator: WorkspaceSelectionCoordinator?
+    @ObservationIgnored var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored var isDirty: Bool = false
+    private(set) var promptPackagingSettingsRevision: UInt64 = 0
+    @ObservationIgnored weak var workspaceManager: WorkspaceManagerViewModel?
+    @ObservationIgnored weak var selectionCoordinator: WorkspaceSelectionCoordinator?
+
+    @ObservationIgnored private let activeComposeTabIDSubject = CurrentValueSubject<UUID?, Never>(nil)
+    @ObservationIgnored private let promptTextSubject = CurrentValueSubject<String, Never>("")
+    @ObservationIgnored private let availableModelsSubject = CurrentValueSubject<[AIModel], Never>([])
+
+    var activeComposeTabIDChanges: AnyPublisher<UUID?, Never> {
+        activeComposeTabIDSubject.eraseToAnyPublisher()
+    }
+
+    var promptTextChanges: AnyPublisher<String, Never> {
+        promptTextSubject.eraseToAnyPublisher()
+    }
+
+    var availableModelsChanges: AnyPublisher<[AIModel], Never> {
+        availableModelsSubject.eraseToAnyPublisher()
+    }
 
     // MARK: - Compose Tabs
 
-    @Published private(set) var currentComposeTabs: [ComposeTabState] = []
-    @Published private(set) var sidebarWorkspaceSnapshot: SidebarWorkspaceSnapshot?
-    @Published private(set) var activeComposeTabID: UUID? {
+    private(set) var currentComposeTabs: [ComposeTabState] = []
+    private(set) var sidebarWorkspaceSnapshot: SidebarWorkspaceSnapshot?
+    private(set) var activeComposeTabID: UUID? {
         didSet {
             guard oldValue != activeComposeTabID else { return }
+            activeComposeTabIDSubject.send(activeComposeTabID)
             NotificationCenter.default.post(
                 name: .activeComposeTabChanged,
                 object: nil,
@@ -87,42 +107,47 @@ class PromptViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var dirtyTabIDs: Set<UUID> = []
-    @Published private(set) var isSwitchingComposeTab: Bool = false
-    var activeTabApplyTask: Task<Void, Never>?
-    var activeTabApplyTaskTabID: UUID?
-    var activeTabApplyTaskGeneration: UUID?
-    var isDirtyStateUpdateScheduled = false
+    private(set) var dirtyTabIDs: Set<UUID> = []
+    private(set) var isSwitchingComposeTab: Bool = false
+    @ObservationIgnored var activeTabApplyTask: Task<Void, Never>?
+    @ObservationIgnored var activeTabApplyTaskTabID: UUID?
+    @ObservationIgnored var activeTabApplyTaskGeneration: UUID?
+    @ObservationIgnored var isDirtyStateUpdateScheduled = false
 
     // MARK: - Tab Close Listeners
 
     // Async listeners that are called before tabs are closed, allowing cleanup of running tasks.
 
-    @Published private(set) var currentStashedTabs: [StashedTab] = []
+    private(set) var currentStashedTabs: [StashedTab] = []
 
-    var composeTabsWillCloseListeners: [UUID: ComposeTabsWillCloseListener] = [:]
-    var composeTabsDidRemoveListeners: [UUID: ComposeTabsDidRemoveListener] = [:]
+    @ObservationIgnored var composeTabsWillCloseListeners: [UUID: ComposeTabsWillCloseListener] = [:]
+    @ObservationIgnored var composeTabsDidRemoveListeners: [UUID: ComposeTabsDidRemoveListener] = [:]
     typealias ExactStashSettlement = @MainActor () async -> [ComposeTabPostRemovalIssue]
     typealias PrepareExactStashCleanup = @MainActor ([UUID: UUID?], UUID) -> ExactStashSettlement
 
-    var composeTabsRemovalPreflight: (token: UUID, hook: ComposeTabsRemovalHook, prepareExactStash: PrepareExactStashCleanup?)?
-    var hasActiveContextBuilderWorkForTab: (@MainActor (UUID) -> Bool)?
-    var composeTabCascadeResolver: ComposeTabCascadeResolver?
-    var stashedTabCascadeResolver: StashedTabCascadeResolver?
-    var agentSessionCascadeSnapshotResolver: AgentSessionCascadeSnapshotResolver?
+    @ObservationIgnored var composeTabsRemovalPreflight: (token: UUID, hook: ComposeTabsRemovalHook, prepareExactStash: PrepareExactStashCleanup?)?
+    @ObservationIgnored var hasActiveContextBuilderWorkForTab: (@MainActor (UUID) -> Bool)?
+    @ObservationIgnored var composeTabCascadeResolver: ComposeTabCascadeResolver?
+    @ObservationIgnored var stashedTabCascadeResolver: StashedTabCascadeResolver?
+    @ObservationIgnored var agentSessionCascadeSnapshotResolver: AgentSessionCascadeSnapshotResolver?
     /// Resolves a purge for the entire batch while the app window is registered.
-    var resolveClosedTabMCPContextPurge: (@MainActor () -> (@MainActor (_ tabID: UUID) -> Void)?)?
+    @ObservationIgnored var resolveClosedTabMCPContextPurge: (@MainActor () -> (@MainActor (_ tabID: UUID) -> Void)?)?
 
     // MARK: - UI State Properties
 
-    @Published var promptText: String = ""
-    @Published var aiResponse: String = ""
-    @Published private(set) var isQueryInProgress = false
-    @Published private(set) var isCancellable = false
-    @Published var instructionsHeight: CGFloat = 300
-    @Published private(set) var activeFilesTab: FilesTab = .selected
-    var filesTabSelection: FilesTabSelection = .followDefault
-    @Published var selectedFileForPreview: FileViewModel?
+    var promptText: String = "" {
+        didSet {
+            guard oldValue != promptText else { return }
+            promptTextSubject.send(promptText)
+        }
+    }
+
+    private(set) var isQueryInProgress = false
+    private(set) var isCancellable = false
+    var instructionsHeight: CGFloat = 300
+    private(set) var activeFilesTab: FilesTab = .selected
+    @ObservationIgnored var filesTabSelection: FilesTabSelection = .followDefault
+    var selectedFileForPreview: FileViewModel?
 
     // MARK: - Files Tab Selection
 
@@ -166,22 +191,27 @@ class PromptViewModel: ObservableObject {
         }
     }
 
+    private func readPackagingSetting<T>(_ read: () -> T) -> T {
+        _ = promptPackagingSettingsRevision
+        return read()
+    }
+
     /// Prompt Section Ordering State
     var promptSectionsOrderRaw: String {
-        get { settingsManager.promptSectionsOrderRaw() }
+        get { readPackagingSetting(packagingSettings.promptSectionsOrderRaw) }
         set {
             guard newValue != promptSectionsOrderRaw else { return }
-            settingsManager.setPromptSectionsOrderRaw(newValue, commit: true)
+            packagingSettings.setPromptSectionsOrderRaw(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
-    @Published var promptSectionsOrder: [PromptSection] = PromptAssemblyBuilder.defaultSectionOrder
+    var promptSectionsOrder: [PromptSection] = PromptAssemblyBuilder.defaultSectionOrder
     var duplicateUserInstructionsAtTop: Bool {
-        get { settingsManager.duplicateUserInstructionsAtTop() }
+        get { readPackagingSetting(packagingSettings.duplicateUserInstructionsAtTop) }
         set {
             guard newValue != duplicateUserInstructionsAtTop else { return }
-            settingsManager.setDuplicateUserInstructionsAtTop(newValue, commit: true)
+            packagingSettings.setDuplicateUserInstructionsAtTop(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
@@ -193,40 +223,40 @@ class PromptViewModel: ObservableObject {
     // MARK: - File Display Properties
 
     var filePathDisplayOption: FilePathDisplay {
-        get { FilePathDisplay(rawValue: settingsManager.filePathDisplayOptionRaw()) ?? .full }
+        get { FilePathDisplay(rawValue: readPackagingSetting(packagingSettings.filePathDisplayOptionRaw)) ?? .full }
         set {
             guard newValue != filePathDisplayOption else { return }
-            settingsManager.setFilePathDisplayOptionRaw(newValue.rawValue, commit: true)
+            packagingSettings.setFilePathDisplayOptionRaw(newValue.rawValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
     var selectedFilesSortMethod: SortMethod {
-        get { SortMethod(rawValue: settingsManager.selectedFilesSortMethodRaw()) ?? .nameAscending }
+        get { SortMethod(rawValue: readPackagingSetting(packagingSettings.selectedFilesSortMethodRaw)) ?? .nameAscending }
         set {
             guard newValue != selectedFilesSortMethod else { return }
-            settingsManager.setSelectedFilesSortMethodRaw(newValue.rawValue, commit: true)
+            packagingSettings.setSelectedFilesSortMethodRaw(newValue.rawValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
-    @AppStorage("onlyIncludeRootsWithSelectedFiles") var onlyIncludeRootsWithSelectedFiles: Bool = true
+    @ObservationIgnored @AppStorage("onlyIncludeRootsWithSelectedFiles") var onlyIncludeRootsWithSelectedFiles: Bool = true
 
     // MARK: - Model and Format Properties
 
     var fileEditFormat: FileEditFormat {
-        get { FileEditFormat(rawValue: settingsManager.fileEditFormatRaw()) ?? .diff }
+        get { FileEditFormat(rawValue: readPackagingSetting(packagingSettings.fileEditFormatRaw)) ?? .diff }
         set {
             guard newValue != fileEditFormat else { return }
-            settingsManager.setFileEditFormatRaw(newValue.rawValue, commit: true)
+            packagingSettings.setFileEditFormatRaw(newValue.rawValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
-    @Published var _preferredModel: String = ""
-    var sessionPreferredModelOverrideRaw: String?
-    @Published var _contextBuilderModel: String = "" // workspace-scoped (synced from ChatGlobalSettings)
-    @Published var _planningModel: String = ""
+    var _preferredModel: String = ""
+    @ObservationIgnored var sessionPreferredModelOverrideRaw: String?
+    var _contextBuilderModel: String = "" // workspace-scoped (synced from ChatGlobalSettings)
+    var _planningModel: String = ""
 
     /// Returns the chosen planning model as an `AIModel` (falls back to preferredAIModel).
     var planningModel: AIModel {
@@ -332,15 +362,20 @@ class PromptViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var availableModels: [AIModel] = []
-    @Published private(set) var apiSettingsViewModel: APISettingsViewModel?
-    var apiSettingsObserver: AnyCancellable?
-    var apiSettingsCancellables = Set<AnyCancellable>()
+    private(set) var availableModels: [AIModel] = [] {
+        didSet {
+            availableModelsSubject.send(availableModels)
+        }
+    }
 
-    @Published private(set) var availableAgentKinds: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
+    private(set) var apiSettingsViewModel: APISettingsViewModel?
+    @ObservationIgnored var apiSettingsObserver: AnyCancellable?
+    @ObservationIgnored var apiSettingsCancellables = Set<AnyCancellable>()
+
+    private(set) var availableAgentKinds: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
 
     /// Preferred context-builder agent from the effective Agent Models profile.
-    @Published var contextBuilderAgent: AgentProviderKind = .claudeCode {
+    var contextBuilderAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard oldValue != contextBuilderAgent else { return }
             if isSyncingSettings {
@@ -355,7 +390,7 @@ class PromptViewModel: ObservableObject {
     }
 
     /// Raw selected model for context builder agent.
-    @Published var contextBuilderAgentModelRaw: String = AgentModel.defaultModel.rawValue {
+    var contextBuilderAgentModelRaw: String = AgentModel.defaultModel.rawValue {
         didSet {
             let normalized = contextBuilderAgentModelRaw.trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveRaw = normalized.isEmpty ? defaultModelRaw(for: contextBuilderAgent) : normalized
@@ -419,7 +454,7 @@ class PromptViewModel: ObservableObject {
             persistedAgentRaw: agentRaw,
             persistedModelRaw: modelRaw,
             availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
-            enabledRecommendationProviders: settingsManager.globalRecommendationProviderFilter()
+            enabledRecommendationProviders: modelSettings.globalRecommendationProviderFilter()
         )
     }
 
@@ -465,10 +500,10 @@ class PromptViewModel: ObservableObject {
     }
 
     /// Temporary storage for customizations during preset transitions
-    var preservedCustomizations: CopyCustomizations?
+    @ObservationIgnored var preservedCustomizations: CopyCustomizations?
 
     /// Plan/Act mode persisted per workspace and mirrored into global chat settings.
-    @Published var planActMode: PlanActMode = .chat {
+    var planActMode: PlanActMode = .chat {
         didSet {
             guard oldValue != planActMode else { return }
             if isSyncingSettings {
@@ -486,9 +521,7 @@ class PromptViewModel: ObservableObject {
     }
 
     var preferredAIModel: AIModel {
-        // print("Preffered model: \(preferredModel)")
         AIModel.fromModelName(preferredModel) ?? .claude4Sonnet
-        // print("model=\(model)")
     }
 
     var preferredModel: String {
@@ -548,28 +581,28 @@ class PromptViewModel: ObservableObject {
     // MARK: - Model Settings
 
     var modelTemperature: Double {
-        get { settingsManager.modelTemperature() }
+        get { readPackagingSetting(planningSettings.modelTemperature) }
         set {
             guard newValue != modelTemperature else { return }
-            settingsManager.setModelTemperature(newValue, commit: true)
+            planningSettings.setModelTemperature(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
     var setModelTemperature: Bool {
-        get { settingsManager.shouldSetModelTemperature() }
+        get { readPackagingSetting(planningSettings.shouldSetModelTemperature) }
         set {
             guard newValue != setModelTemperature else { return }
-            settingsManager.setShouldSetModelTemperature(newValue, commit: true)
+            planningSettings.setShouldSetModelTemperature(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
     var customPlanningPrompt: String {
-        get { settingsManager.customPlanningPrompt() }
+        get { readPackagingSetting(planningSettings.customPlanningPrompt) }
         set {
             guard newValue != customPlanningPrompt else { return }
-            settingsManager.setCustomPlanningPrompt(newValue, commit: true)
+            planningSettings.setCustomPlanningPrompt(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
@@ -590,7 +623,7 @@ class PromptViewModel: ObservableObject {
 
     var currentAgentModelsEditingScope: AgentModelsEditingScope {
         guard let workspaceID = currentWorkspaceID,
-              settingsManager.workspaceAgentModelsSettings(for: workspaceID).inheritanceMode == .useWorkspaceOverrides
+              modelSettings.workspaceAgentModelsSettings(for: workspaceID).inheritanceMode == .useWorkspaceOverrides
         else {
             return .global
         }
@@ -598,22 +631,14 @@ class PromptViewModel: ObservableObject {
     }
 
     func currentAgentModelsProfile() -> AgentModelsSettingsProfile {
-        settingsManager.effectiveAgentModelsProfile(workspaceID: currentWorkspaceID)
+        modelSettings.effectiveAgentModelsProfile(workspaceID: currentWorkspaceID)
     }
 
     func persistCurrentAgentModelsProfile(
         _ profile: AgentModelsSettingsProfile,
         contextBuilderWriteIntent: ContextBuilderSettingsWriteIntent = .preserveExistingOwnership
     ) {
-        switch currentAgentModelsEditingScope {
-        case .global:
-            settingsManager.setGlobalAgentModelsProfile(
-                profile,
-                contextBuilderWriteIntent: contextBuilderWriteIntent
-            )
-        case let .workspace(workspaceID):
-            settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
-        }
+        modelSettings.setAgentModelsProfile(profile, scope: currentAgentModelsEditingScope, contextBuilderWriteIntent: contextBuilderWriteIntent)
     }
 
     func persistContextBuilderSelectionToEffectiveProfile(modelRaw: String? = nil) {
@@ -652,7 +677,7 @@ class PromptViewModel: ObservableObject {
                   providerID: providerID
               )
         else { return }
-        settingsManager.setAgentModelsContextBuilderModelParameter(
+        modelSettings.setAgentModelsContextBuilderModelParameter(
             selections,
             agentRaw: liveSelection.agent.rawValue,
             modelRaw: liveSelection.modelRaw,
@@ -685,7 +710,7 @@ class PromptViewModel: ObservableObject {
                       resolvedPersistedContextBuilderSelection() == expectedPersisted,
                       contextBuilderAgent == expectedAgent, contextBuilderAgentModelRaw == expectedModel else { return }
                 let existing = currentAgentModelsProfile().contextBuilderModelParametersByAgent?[AgentProviderKind.cursor.rawValue] ?? []
-                settingsManager.setAgentModelsContextBuilderModelParameter(
+                modelSettings.setAgentModelsContextBuilderModelParameter(
                     ACPModelParameterSelection.normalized(existing + [parameter]),
                     agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: option.rawValue, scope: expectedScope
                 )
@@ -695,7 +720,7 @@ class PromptViewModel: ObservableObject {
                       resolvedPersistedContextBuilderSelection() == expectedPersisted,
                       contextBuilderAgent == expectedAgent, contextBuilderAgentModelRaw == expectedModel else { return }
                 let existing = currentAgentModelsProfile().contextBuilderModelParametersByAgent?[AgentProviderKind.cursor.rawValue] ?? []
-                settingsManager.setAgentModelsContextBuilderModelParameter(
+                modelSettings.setAgentModelsContextBuilderModelParameter(
                     existing.filter { $0.identity != identity },
                     agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: option.rawValue, scope: expectedScope
                 )
@@ -717,13 +742,13 @@ class PromptViewModel: ObservableObject {
             )
     }
 
-    var isSyncingSettings = false
-    var suppressPromptPackagingSettingInvalidation = false
-    @Published private(set) var codeMapsGloballyDisabled: Bool = false
+    @ObservationIgnored var isSyncingSettings = false
+    @ObservationIgnored var suppressPromptPackagingSettingInvalidation = false
+    private(set) var codeMapsGloballyDisabled: Bool = false
 
     // MARK: - Copy Context Settings (used by Agent copy/export operations)
 
-    @Published var fileTreeOption: FileTreeOption = .auto {
+    var fileTreeOption: FileTreeOption = .auto {
         didSet {
             guard oldValue != fileTreeOption else { return }
             // Recompute file-tree tokens regardless of sync state
@@ -748,7 +773,7 @@ class PromptViewModel: ObservableObject {
         }
     }
 
-    @Published var codeMapUsage: CodeMapUsage = .auto {
+    var codeMapUsage: CodeMapUsage = .auto {
         didSet {
             guard oldValue != codeMapUsage else { return }
 
@@ -778,7 +803,7 @@ class PromptViewModel: ObservableObject {
         }
     }
 
-    @Published var gitDiffInclusionModeForCopy: GitDiffInclusionMode = .none {
+    var gitDiffInclusionModeForCopy: GitDiffInclusionMode = .none {
         didSet {
             guard oldValue != gitDiffInclusionModeForCopy else { return }
             let gitViewModelWillPublishChange = gitViewModel.gitDiffInclusionMode != gitDiffInclusionModeForCopy
@@ -806,7 +831,7 @@ class PromptViewModel: ObservableObject {
 
     // MARK: - Chat Context Settings (used in Chat views)
 
-    @Published var fileTreeOptionForChat: FileTreeOption = .auto {
+    var fileTreeOptionForChat: FileTreeOption = .auto {
         didSet {
             guard oldValue != fileTreeOptionForChat else { return }
             if isSyncingSettings {
@@ -829,7 +854,7 @@ class PromptViewModel: ObservableObject {
         }
     }
 
-    @Published var codeMapUsageForChat: CodeMapUsage = .auto {
+    var codeMapUsageForChat: CodeMapUsage = .auto {
         didSet {
             guard oldValue != codeMapUsageForChat else { return }
 
@@ -856,7 +881,7 @@ class PromptViewModel: ObservableObject {
         }
     }
 
-    @Published var gitDiffInclusionModeForChat: GitDiffInclusionMode = .none {
+    var gitDiffInclusionModeForChat: GitDiffInclusionMode = .none {
         didSet {
             guard oldValue != gitDiffInclusionModeForChat else { return }
             if isSyncingSettings {
@@ -1008,45 +1033,27 @@ class PromptViewModel: ObservableObject {
         syncModelSelectionFromSettingsManager()
     }
 
-    /// Updates fileTreeOption and auto-switches to Manual mode if needed
-    func updateFileTreeOption(_ newValue: FileTreeOption) {
-        // Check if we're in a non-manual preset
-        if let currentID = selectedCopyPresetID,
-           currentID != BuiltInCopyPresets.manual.id
-        {
-            // Switch to Manual without restoring prior manual overrides
+    private func ensureManualCopyPreset() {
+        if let currentID = selectedCopyPresetID, currentID != BuiltInCopyPresets.manual.id {
             selectCopyPreset(BuiltInCopyPresets.manual.id, applySettings: false, restoreManualSnapshot: false)
         }
+    }
 
-        // Now update the setting
+    /// Updates fileTreeOption and auto-switches to Manual mode if needed
+    func updateFileTreeOption(_ newValue: FileTreeOption) {
+        ensureManualCopyPreset()
         fileTreeOption = newValue
     }
 
     /// Updates codeMapUsage and auto-switches to Manual mode if needed
     func updateCodeMapUsage(_ newValue: CodeMapUsage) {
-        // Check if we're in a non-manual preset
-        if let currentID = selectedCopyPresetID,
-           currentID != BuiltInCopyPresets.manual.id
-        {
-            // Switch to Manual without restoring prior manual overrides
-            selectCopyPreset(BuiltInCopyPresets.manual.id, applySettings: false, restoreManualSnapshot: false)
-        }
-
-        // Now update the setting
+        ensureManualCopyPreset()
         codeMapUsage = newValue
     }
 
     /// Updates gitDiffInclusionModeForCopy and auto-switches to Manual mode if needed
     func updateGitInclusion(_ newValue: GitDiffInclusionMode) {
-        // Check if we're in a non-manual preset
-        if let currentID = selectedCopyPresetID,
-           currentID != BuiltInCopyPresets.manual.id
-        {
-            // Switch to Manual without restoring prior manual overrides
-            selectCopyPreset(BuiltInCopyPresets.manual.id, applySettings: false, restoreManualSnapshot: false)
-        }
-
-        // Now update the setting
+        ensureManualCopyPreset()
         gitDiffInclusionModeForCopy = newValue
     }
 
@@ -1074,35 +1081,34 @@ class PromptViewModel: ObservableObject {
 
     // MARK: - Clipboard Properties
 
-    @AppStorage("includeFolderDirectory") var _includeFolderDirectory: Bool = false
-    @AppStorage("includeFileTreeInAIQuery") var _includeFileTreeInAIQuery: Bool = true
-    @AppStorage("includeSavedPromptsInClipboard") var includeSavedPromptsInClipboard: Bool = true
-    @AppStorage("includeFilesInClipboard") var includeFilesInClipboard: Bool = true
-    @AppStorage("includeUserPromptInClipboard") var includeUserPromptInClipboard: Bool = true
+    @ObservationIgnored @AppStorage("includeSavedPromptsInClipboard") var includeSavedPromptsInClipboard: Bool = true
+    @ObservationIgnored @AppStorage("includeFilesInClipboard") var includeFilesInClipboard: Bool = true
+    @ObservationIgnored @AppStorage("includeUserPromptInClipboard") var includeUserPromptInClipboard: Bool = true
     var includeDatetimeInUserInstructions: Bool {
-        get { settingsManager.includeDatetimeInUserInstructions() }
+        get { readPackagingSetting(packagingSettings.includeDatetimeInUserInstructions) }
         set {
             guard newValue != includeDatetimeInUserInstructions else { return }
-            settingsManager.setIncludeDatetimeInUserInstructions(newValue, commit: true)
+            packagingSettings.setIncludeDatetimeInUserInstructions(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
-    @AppStorage("spellCheckInstructions") var spellCheckInstructions: Bool = false
-
-    var includeFolderDirectory: Bool {
-        get { _includeFolderDirectory }
+    @ObservationIgnored @AppStorage("spellCheckInstructions") private var spellCheckInstructionsStorage: Bool = false
+    var spellCheckInstructions: Bool {
+        get {
+            access(keyPath: \.spellCheckInstructions)
+            return spellCheckInstructionsStorage
+        }
         set {
-            if _includeFolderDirectory != newValue {
-                _includeFolderDirectory = newValue
-                isDirty = true
+            withMutation(keyPath: \.spellCheckInstructions) {
+                spellCheckInstructionsStorage = newValue
             }
         }
     }
 
     // MARK: - Token Counting
 
-    /// Keep token updates isolated from PromptViewModel's objectWillChange.
+    /// Token counts live on their own observable store.
     let tokenCountingViewModel = TokenCountingViewModel()
 
     /// Copy/Chat Preset Selection
@@ -1110,35 +1116,35 @@ class PromptViewModel: ObservableObject {
         BuiltInCopyPresets.standard.id
     }
 
-    @Published var selectedCopyPresetID: UUID? = BuiltInCopyPresets.standard.id
-    @Published var selectedChatPresetID: UUID? = ChatPreset.BuiltIn.chat.id
-    @Published var workingCopyCustomizations: CopyCustomizations = .init()
+    var selectedCopyPresetID: UUID? = BuiltInCopyPresets.standard.id
+    var selectedChatPresetID: UUID? = ChatPreset.BuiltIn.chat.id
+    var workingCopyCustomizations: CopyCustomizations = .init()
 
     /// Track last non-manual copy preset for undo functionality
-    @Published var lastNonManualCopyPresetID: UUID? = BuiltInCopyPresets.standard.id
+    var lastNonManualCopyPresetID: UUID? = BuiltInCopyPresets.standard.id
 
     // --- NEW: persisted, per-workspace last non-manual chat preset ---
-    @Published var lastNonManualChatPresetID: UUID? = nil
-    @Published var lastNonManualChatPresetName: String = ""
+    var lastNonManualChatPresetID: UUID?
+    var lastNonManualChatPresetName: String = ""
 
     // Manual-by-intent support
-    @Published var isApplyingPresetOverrides = false
-    var isApplyingChatPreset = false
+    var isApplyingPresetOverrides = false
+    @ObservationIgnored var isApplyingChatPreset = false
 
-    var chatPromptEntriesCache: (key: ChatPromptEntriesCacheKey, entries: [PromptFileEntry])?
-    var chatSelectionVersion: UInt64 = 0
-    var chatSlicesVersion: UInt64 = 0
-    var chatAutoCodemapVersion: UInt64 = 0
-    var chatCodemapAuthorityVersion: UInt64 = 0
-    var chatFileSystemDeltaVersion: UInt64 = 0
-    var chatContextTokenBaselineCache: ChatContextTokenBaselineCache?
+    @ObservationIgnored var chatPromptEntriesCache: (key: ChatPromptEntriesCacheKey, entries: [PromptFileEntry])?
+    @ObservationIgnored var chatSelectionVersion: UInt64 = 0
+    @ObservationIgnored var chatSlicesVersion: UInt64 = 0
+    @ObservationIgnored var chatAutoCodemapVersion: UInt64 = 0
+    @ObservationIgnored var chatCodemapAuthorityVersion: UInt64 = 0
+    @ObservationIgnored var chatFileSystemDeltaVersion: UInt64 = 0
+    @ObservationIgnored var chatContextTokenBaselineCache: ChatContextTokenBaselineCache?
 
     // MARK: - Prompt Management Properties
 
-    @Published var storedPrompts: [StoredPrompt] = []
-    @Published var metaInstructions: [MetaInstruction] = []
-    @Published var metaInstructionsForChat: [MetaInstruction] = []
-    @Published var selectedInstructionsText: String = "" {
+    var storedPrompts: [StoredPrompt] = []
+    var metaInstructions: [MetaInstruction] = []
+    var metaInstructionsForChat: [MetaInstruction] = []
+    var selectedInstructionsText: String = "" {
         didSet {
             // Any change to resolved instruction text should update totals
             if oldValue != selectedInstructionsText {
@@ -1147,7 +1153,7 @@ class PromptViewModel: ObservableObject {
         }
     }
 
-    @Published var selectedPromptIDs: Set<UUID> = [] {
+    var selectedPromptIDs: Set<UUID> = [] {
         didSet {
             // Maintain a stable ordering for persistence, reduce unnecessary diffs
             selectedPromptIDsArraySnapshot = selectedPromptIDs.sorted { $0.uuidString < $1.uuidString }
@@ -1158,26 +1164,29 @@ class PromptViewModel: ObservableObject {
         }
     }
 
-    @Published var selectedPromptIDsForChat: Set<UUID> = []
-    @Published private(set) var hasManualCopyPromptSelection = false
-    @Published private(set) var hasManualChatPromptSelection = false
+    var selectedPromptIDsForChat: Set<UUID> = []
+    private(set) var hasManualCopyPromptSelection = false
+    private(set) var hasManualChatPromptSelection = false
 
     /// Cached, stable-ordered snapshot to avoid Set→Array conversions on hot paths
-    var selectedPromptIDsArraySnapshot: [UUID] = []
+    @ObservationIgnored var selectedPromptIDsArraySnapshot: [UUID] = []
 
     // MARK: - Initialization
 
-    let settingsManager: SettingsManaging
+    let settingsManager: any WorkspaceOverlaySettingsManaging
+    private let packagingSettings: any PromptPackagingSettingsManaging
+    private let planningSettings: any OracleAndPlanningSettingsManaging
+    private let modelSettings: any AgentModelsSettingsManaging
     let storedPromptPersistence: any StoredPromptPersistenceServing
     let promptClipboardPasteboard: NSPasteboard
     let perfRecorder: any AgentModePerfRecording
 
     #if DEBUG
-        var clipboardContentBuilderOverrideForTesting: (() async -> String?)?
-        var clipboardCommitCompletionForTesting: ((Bool) -> Void)?
+        @ObservationIgnored var clipboardContentBuilderOverrideForTesting: (() async -> String?)?
+        @ObservationIgnored var clipboardCommitCompletionForTesting: ((Bool) -> Void)?
     #endif
 
-    var initialModelRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var initialModelRefreshTask: Task<Void, Never>?
 
     #if DEBUG
         private(set) static var constructionCountForTesting = 0
@@ -1188,7 +1197,7 @@ class PromptViewModel: ObservableObject {
         aiQueriesService: AIQueriesService? = nil,
         apiSettingsViewModel: APISettingsViewModel,
         windowID: Int,
-        settingsManager: SettingsManaging,
+        settingsManager: any WorkspaceOverlaySettingsManaging & PromptPackagingSettingsManaging & OracleAndPlanningSettingsManaging & AgentModelsSettingsManaging,
         storedPromptPersistence: (any StoredPromptPersistenceServing)? = nil,
         promptClipboardPasteboard: NSPasteboard = .general,
         refreshAvailableModelsOnInit: Bool = true,
@@ -1203,13 +1212,13 @@ class PromptViewModel: ObservableObject {
         self.apiSettingsViewModel = apiSettingsViewModel
         self.windowID = windowID
         self.settingsManager = settingsManager
+        packagingSettings = settingsManager
+        planningSettings = settingsManager
+        modelSettings = settingsManager
         self.storedPromptPersistence = storedPromptPersistence ?? StoredPromptPersistenceService()
         self.promptClipboardPasteboard = promptClipboardPasteboard
         self.perfRecorder = perfRecorder
         codeMapsGloballyDisabled = GlobalSettingsStore.shared.globalCodeMapsDisabled()
-
-        // Removed usage of workspaceManager to load an initial prompt
-        // self.promptText = workspaceManager.activeWorkspace?.currentPromptText ?? ""
 
         setupObservers()
         setupAPISettingsObserver()
@@ -1250,16 +1259,18 @@ class PromptViewModel: ObservableObject {
         // (Oracle model, Context Builder agent, role defaults, …), re-seed this window's
         // global-derived cache. Dispatched to the main queue to avoid synchronous re-entry
         // during our own write-back, and guarded by `isSyncingSettings` to prevent loops.
-        settingsManager.globalSettingsStore.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self, !self.isSyncingSettings else { return }
-                syncGlobalDerivedSettingsFromStore()
+        let settingsObservation = settingsManager.globalSettingsStore.observeChanges { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isSyncingSettings else { return }
+                    self.syncGlobalDerivedSettingsFromStore()
+                }
             }
-            .store(in: &cancellables)
+        }
+        AnyCancellable { settingsObservation.cancel() }.store(in: &cancellables)
 
         // Sync prompt text with workspace manager after debounce
-        $promptText
+        promptTextChanges
             .removeDuplicates()
             .dropFirst()
             .debounce(for: .seconds(0.4), scheduler: RunLoop.main)
@@ -1273,7 +1284,7 @@ class PromptViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        fileManager.$selectedFiles
+        fileManager.events.selectedFilesChanges
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -1287,53 +1298,33 @@ class PromptViewModel: ObservableObject {
             .store(in: &cancellables)
 
         fileManager.selectionClearedPublisher
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.workspaceManager?.markWorkspaceDirty()
                 self?.updateActiveTabDirtyState()
             }
             .store(in: &cancellables)
 
-        fileManager.$autoCodemapFiles
-            // Root/selection reconciliation can republish an unchanged list while a save is
-            // being prepared; only a real change may invalidate it. Dedupe before dropFirst
-            // so the initial value is the comparison baseline.
-            .map { $0.map(\.fullPath) }
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.workspaceManager?.markWorkspaceDirty()
-                self?.updateActiveTabDirtyState()
-                self?.bumpChatPromptEntriesAutoCodemapVersion()
-            }
-            .store(in: &cancellables)
+        // Dedupe before dropFirst so the initial value is the comparison baseline.
+        Publishers.Merge(
+            fileManager.events.autoCodemapFilesChanges.map { $0.map(\.fullPath) }.removeDuplicates().dropFirst(),
+            fileManager.events.manualCodemapFilesChanges.map { $0.map(\.fullPath) }.removeDuplicates().dropFirst()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            self?.workspaceManager?.markWorkspaceDirty()
+            self?.updateActiveTabDirtyState()
+            self?.bumpChatPromptEntriesAutoCodemapVersion()
+        }
+        .store(in: &cancellables)
 
-        fileManager.$manualCodemapFiles
-            // Root/selection reconciliation can republish an unchanged list while a save is
-            // being prepared; only a real change may invalidate it. Dedupe before dropFirst
-            // so the initial value is the comparison baseline.
-            .map { $0.map(\.fullPath) }
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.workspaceManager?.markWorkspaceDirty()
-                self?.updateActiveTabDirtyState()
-                self?.bumpChatPromptEntriesAutoCodemapVersion()
+        let codeMapsObservation = GlobalSettingsStore.shared.observeCodeMapsGloballyDisabledChanges { [weak self] disabled in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.handleCodeMapsGloballyDisabledChanged(disabled) }
             }
-            .store(in: &cancellables)
+        }
+        AnyCancellable { codeMapsObservation.cancel() }.store(in: &cancellables)
 
-        GlobalSettingsStore.shared.$codeMapsGloballyDisabled
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] disabled in
-                self?.handleCodeMapsGloballyDisabledChanged(disabled)
-            }
-            .store(in: &cancellables)
-
-        fileManager.$selectionSlicesByFileID
+        fileManager.events.selectionSlicesByFileIDChanges
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -1342,7 +1333,6 @@ class PromptViewModel: ObservableObject {
             .store(in: &cancellables)
 
         tokenCountingViewModel.tokenCalculationCompletedPublisher
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.bumpChatPromptEntriesCodemapAuthorityVersion()
             }
@@ -1351,7 +1341,6 @@ class PromptViewModel: ObservableObject {
         bumpChatPromptEntriesCodemapAuthorityVersion()
 
         fileManager.fileSystemDeltasAppliedPublisher
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 // File content changes alter full-file prompt blocks even when selection and topology are unchanged.
                 // Track them in the cache key so an in-flight cold rebuild cannot re-store stale content.
@@ -1362,7 +1351,7 @@ class PromptViewModel: ObservableObject {
             .store(in: &cancellables)
 
         // Update git view model when root folders change
-        fileManager.$rootFolders
+        fileManager.events.rootFoldersChanges
             .receive(on: DispatchQueue.main)
             .sink { [weak self] rootFolders in
                 let visibleRoots = rootFolders.filter { !$0.isSystemRoot }
@@ -1371,17 +1360,11 @@ class PromptViewModel: ObservableObject {
             .store(in: &cancellables)
 
         // Observe git diff inclusion mode changes
-        gitViewModel.$gitDiffInclusionMode
-            // Workspace settings sync can reassign the current mode while a save is
-            // being prepared. Only a changed mode may invalidate that capture.
-            // Keep the initial value as the comparison baseline before dropping it.
-            .removeDuplicates()
-            .dropFirst()
+        gitViewModel.gitDiffInclusionModeDidChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.isDirty = true
-                // ⬇️ Only git diff tokens change (light recalculation)
-                self?.tokenCountingViewModel.markGitDiffDirty()
+                // The token counter observes the same change through diffInputsDidChange.
                 self?.workspaceManager?.markWorkspaceDirty()
                 self?.updateActiveTabDirtyState()
             }
@@ -1529,6 +1512,10 @@ class PromptViewModel: ObservableObject {
         hasManualCopyPromptSelection = value
     }
 
+    func bumpPromptPackagingSettingsRevision() {
+        promptPackagingSettingsRevision &+= 1
+    }
+
     func setHasManualChatPromptSelection(_ value: Bool) {
         hasManualChatPromptSelection = value
     }
@@ -1541,10 +1528,5 @@ class PromptViewModel: ObservableObject {
         initialModelRefreshTask?.cancel()
         activeTabApplyTask?.cancel()
         cancellables.removeAll()
-        /*
-         // Stop any background timer/work owned by the token counter.
-         let counter = tokenCountingViewModel
-         Task { await counter.stopTokenCountUpdateTimer() }
-         */
     }
 }

@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import MCP
 import OSLog
@@ -59,6 +58,7 @@ extension AgentModeViewModel {
         text: String,
         target: AgentComposerSubmitTarget,
         draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
+        peerInput: (any AgentPeerComposerInput)? = nil,
         createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
         let attempt = AgentComposerSubmitAttempt(
@@ -70,6 +70,7 @@ extension AgentModeViewModel {
         )
         switch claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
         case let .claimed(claim):
+            if draftOrigin == .peerWindow { claim.cancellation.peerInput = peerInput }
             return await executeComposerSubmitAttempt(
                 text: text,
                 claim: claim,
@@ -137,6 +138,9 @@ extension AgentModeViewModel {
                     if claim.cancellation.isWithdrawn { return .blocked(message: "") }
                     return .blocked(message: (error as? LocalizedError)?.errorDescription ?? Self.staleComposerSubmitTargetMessage)
                 }
+            }
+            guard claim.cancellation.peerInput?.isCurrent(for: preparedSession) != false else {
+                return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             if let message = preparedSession.operationAdmissionFailureMessage {
                 return .blocked(message: message)
@@ -724,7 +728,7 @@ extension AgentModeViewModel {
         let usesSessionAttachments = isLocalComposerInput && codexAttemptID == nil && remoteAttachments == nil && draftOrigin.usesSessionAttachments
         let attachmentsToSend = usesSessionAttachments ? session.pendingFileAttachments : (remoteAttachments ?? [])
         let taggedFilesToSend = usesSessionAttachments ? session.pendingTaggedFileAttachments : []
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
+        if AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session) {
             return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
         }
         guard !trimmedText.isEmpty || !attachmentsToSend.isEmpty || !taggedFilesToSend.isEmpty else {
@@ -810,15 +814,12 @@ extension AgentModeViewModel {
                     workflow: activeWorkflow,
                     composerOrigin: isLocalComposerInput && codexAttemptID == nil ? composerOrigin : nil
                 )
-                Task { [weak self] in
+                Task { [weak self, bindingToken = session.currentRestorationBindingToken] in
                     guard let self else { return }
-                    if let codexAttemptID {
-                        guard await session.codexSteerAckTracker.awaitDispatchAuthorization(
-                            attemptID: codexAttemptID
-                        ) else { return }
-                    }
                     let result = await submitNativeSlashCommandAfterHydration(
-                        tabID: tabID,
+                        session: session,
+                        bindingToken: bindingToken,
+                        codexAttemptID: codexAttemptID,
                         invocation: nativeSlashCommand,
                         selectedWorkflowForGoal: activeWorkflow,
                         progressRestoreState: progressRestoreState

@@ -62,6 +62,7 @@ enum AgentModelsSettingsNotification {
     static let scopeKey = "scope"
     static let workspaceIDKey = "workspaceID"
     static let sourceWorkspaceIDKey = "sourceWorkspaceID"
+    static let deliveredStoreKey = "agentModelsSettingsDeliveredStore"
 
     enum Scope: String {
         case global
@@ -93,7 +94,7 @@ enum AgentModelsSettingsNotification {
 /// Runtime catalogs, UI projections, and application side effects remain app-owned.
 extension GlobalSettingsStore {
     func fileMentionPickerStyle() -> FileMentionPickerStyle {
-        FileMentionPickerStyle.normalized(rawValue: scalarPreferences.ui?.fileMentionPickerStyle)
+        FileMentionPickerStyle.normalized(rawValue: fileMentionPickerStyleRaw())
     }
 
     func fileMentionPickerConfiguration() -> FileMentionPickerConfiguration {
@@ -107,6 +108,7 @@ extension GlobalSettingsStore {
     }
 
     func historyIdleThresholdMinutes() -> Int {
+        trackExternalDefaultsAccess()
         let raw = (defaults.object(forKey: HistoryMCPToolService.idleThresholdSettingsKey) as? Int)
             ?? AgentSessionMetadataRecord.defaultIdleThresholdMinutes
         // Defense for out-of-band writes; the UI slider caps 0...60 but `defaults write`
@@ -117,7 +119,7 @@ extension GlobalSettingsStore {
     func setHistoryIdleThresholdMinutes(_ minutes: Int) {
         let clamped = min(max(0, minutes), 1440)
         defaults.set(clamped, forKey: HistoryMCPToolService.idleThresholdSettingsKey)
-        objectWillChange.send()
+        notifyExternalSettingDidChange()
     }
 
     func postFileSystemPreferencesDidChange(
@@ -425,10 +427,7 @@ extension GlobalSettingsStore {
     #endif
 
     func setTelemetryEnabled(_ enabled: Bool, commit: Bool = true) {
-        defaults.set(enabled, forKey: Self.telemetryEnabledDefaultsKey)
-        updateTelemetryScalar(commit: commit) { settings in
-            settings.enabled = enabled
-        }
+        setTelemetryPreference(enabled, commit: commit)
         if enabled {
             SentryTelemetryBootstrap.start()
         } else {
@@ -653,6 +652,9 @@ extension GlobalSettingsStore {
 
     static func installProcessApplicationEventBridge(notificationCenter: NotificationCenter = .default) {
         applicationEventHandler = applicationEventAdapter(notificationCenter: notificationCenter)
+        // Defaults migration and identity configuration have completed. Seed the
+        // process reader before any provider can request a model off the main actor.
+        _ = GlobalSettingsStore.shared
     }
 
     private static func applicationEventAdapter(

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -38,29 +39,35 @@ final class CommandCenterWindowOpener {
 
 /// Keep unrelated settings and shortcut edits out of the Window command group.
 @MainActor
-final class CommandCenterMenuItem: ObservableObject {
+@Observable
+final class CommandCenterMenuItem {
     static let shared = CommandCenterMenuItem(settings: .shared, display: GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay)
-    @Published private(set) var title: String?
-    private var observation: AnyCancellable?
+    private(set) var title: String?
+
+    @ObservationIgnored private var settingsObservation: SettingsSubscription?
+    @ObservationIgnored private var displayObservation: AnyCancellable?
 
     init(settings: GlobalSettingsStore, display: KeyboardShortcutBindingDisplay) {
         func currentTitle() -> String? {
             settings.experimentalCommandCenter() ? display.title("Command Center", for: .showCommandCenter) : nil
         }
         title = currentTitle()
-        observation = settings.objectWillChange
-            .merge(with: display.objectWillChange)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                let updated = currentTitle()
-                if self?.title != updated { self?.title = updated }
-            }
+        let refresh: @MainActor () -> Void = { [weak self] in
+            let updated = currentTitle()
+            if self?.title != updated { self?.title = updated }
+        }
+        settingsObservation = settings.observeChanges { _ in
+            RunLoop.main.perform { MainActor.assumeIsolated { refresh() } }
+        }
+        displayObservation = display.observeChanges {
+            RunLoop.main.perform { MainActor.assumeIsolated { refresh() } }
+        }
     }
 }
 
 struct WindowMenuCommands: Commands {
     @Environment(\.openWindow) private var openWindow
-    @ObservedObject private var commandCenter = CommandCenterMenuItem.shared
+    private let commandCenter = CommandCenterMenuItem.shared
 
     var body: some Commands {
         CommandGroup(before: .windowList) {
@@ -116,7 +123,7 @@ enum CommandCenterConversationHost {
         case .absent:
             break
         }
-        guard !manager.hasPreparedRuntime(row.sessionID) else {
+        guard !manager.sessionLinkHost.hasPreparedRuntime(row.sessionID) else {
             return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
         }
         // Browsing history must not materialize a runtime, even when its workspace is open.
@@ -165,7 +172,7 @@ enum CommandCenterConversationHost {
             case .absent:
                 break
             }
-            guard !WindowStatesManager.shared.hasPreparedRuntime(row.sessionID) else {
+            guard !WindowStatesManager.shared.sessionLinkHost.hasPreparedRuntime(row.sessionID) else {
                 return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
             }
             return .saved(session, isCurrent: {
@@ -176,7 +183,7 @@ enum CommandCenterConversationHost {
                 guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: row.sessionID) else {
                     return false
                 }
-                return !manager.hasPreparedRuntime(row.sessionID)
+                return !manager.sessionLinkHost.hasPreparedRuntime(row.sessionID)
                     && current.uniqueRuntimeOwners[row.sessionID] == nil
                     && current.agrees(sessionID: row.sessionID, workspaceID: row.workspaceID)
             })
@@ -205,7 +212,7 @@ enum CommandCenterConversationHost {
                 guard isCurrent(), !session.terminalCommitInProgress else { return nil }
                 let display = CommandCenterConversationRows.build(
                     transcript: session.transcript, working: session.items,
-                    hiddenIDs: session.quietLedger.hiddenSourceIDs, limit: limit
+                    limit: limit
                 )
                 return .init(
                     windowID: window.windowID, workspaceID: owner.location.workspaceID,
@@ -219,8 +226,7 @@ enum CommandCenterConversationHost {
                         || session.pendingWorktreeMergeReview != nil || session.pendingCodexHookReview != nil
                 )
             },
-            changes: session.objectWillChange.map { _ in () }
-                .merge(with: session.monitorReadinessChangePublisher).eraseToAnyPublisher()
+            observeChanges: { session.observeStateAndMonitorReadinessChanges($0) }
         )
     }
 
@@ -279,7 +285,7 @@ enum CommandCenterConversationHost {
                 guard isCurrent(), !session.terminalCommitInProgress else { return nil }
                 let display = CommandCenterConversationRows.build(
                     transcript: session.transcript, working: session.items,
-                    hiddenIDs: session.quietLedger.hiddenSourceIDs, limit: limit
+                    limit: limit
                 )
                 let title = AgentMCPCanonicalSessionResolver.displayName(for: writer, fallback: fallbackTitle)
                 return .init(
@@ -293,8 +299,7 @@ enum CommandCenterConversationHost {
                         || session.pendingWorktreeMergeReview != nil || session.pendingCodexHookReview != nil
                 )
             },
-            changes: session.objectWillChange.map { _ in () }
-                .merge(with: session.monitorReadinessChangePublisher).eraseToAnyPublisher()
+            observeChanges: { session.observeStateAndMonitorReadinessChanges($0) }
         )
     }
 }

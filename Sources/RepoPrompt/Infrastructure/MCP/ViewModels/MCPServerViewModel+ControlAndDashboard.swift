@@ -12,7 +12,6 @@ import RepoPromptWorkspaceContext
 //
 
 import AppKit
-import Combine
 import Foundation
 import JSONSchema
 import Logging
@@ -111,7 +110,7 @@ extension MCPServerViewModel {
         connectionID: UUID?,
         toolName: String,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-        cancel: @escaping () -> Void
+        cancel: @escaping @Sendable () -> Void
     ) {
         toolExecutionRuntime.registerToolExecution(executionID: executionID, runID: runID, connectionID: connectionID, toolName: toolName, lifecycleCorrelation: lifecycleCorrelation, cancel: cancel)
     }
@@ -241,7 +240,8 @@ extension MCPServerViewModel {
     private func resolveRunIDForExecution(
         route routeResources: MCPHostRouteResources,
         metadata: RequestMetadata,
-        resolvedContext: ResolvedTabContextSnapshot?
+        resolvedContext: ResolvedTabContextSnapshot?,
+        prefetchedRoutingSnapshot: MCPConnectionExecutionRoutingSnapshot? = nil
     ) async -> UUID? {
         if let connectionID = metadata.connectionID,
            let runID = routeResources.runRouteBindings.connectionIDToRunID[connectionID]
@@ -269,30 +269,20 @@ extension MCPServerViewModel {
         }
 
         let manager = ServerNetworkManager.shared
-        let managerWindowID = await manager.selectedWindow(for: connectionID)
-        guard managerRunIDFallbackIsCompatibleWithThisWindow(
-            route: routeResources,
-            connectionID: connectionID,
-            metadata: metadata,
-            managerWindowID: managerWindowID
-        ) else {
+        let snapshot = if let prefetchedRoutingSnapshot {
+            prefetchedRoutingSnapshot
+        } else {
+            await manager.connectionExecutionRoutingSnapshot(for: connectionID)
+        }
+        guard managerRunIDFallbackIsCompatibleWithThisWindow(route: routeResources, connectionID: connectionID, metadata: metadata, managerWindowID: snapshot.selectedWindowID) else {
             return nil
         }
-
-        guard let managerRunID = await manager.runIDForConnection(connectionID) else {
-            return nil
-        }
-
+        if let cachedRunID = snapshot.cachedRunID { return cachedRunID }
+        guard let managerRunID = await manager.runIDForConnection(connectionID) else { return nil }
         let resolvedManagerWindowID = await manager.selectedWindow(for: connectionID)
-        guard managerRunIDFallbackIsCompatibleWithThisWindow(
-            route: routeResources,
-            connectionID: connectionID,
-            metadata: metadata,
-            managerWindowID: resolvedManagerWindowID
-        ) else {
+        guard managerRunIDFallbackIsCompatibleWithThisWindow(route: routeResources, connectionID: connectionID, metadata: metadata, managerWindowID: resolvedManagerWindowID) else {
             return nil
         }
-
         return managerRunID
     }
 
@@ -302,7 +292,7 @@ extension MCPServerViewModel {
             metadata: RequestMetadata,
             resolvedContext: ResolvedTabContextSnapshot?,
             toolName: String = "test_tool",
-            cancel: @escaping () -> Void = {}
+            cancel: @escaping @Sendable () -> Void = {}
         ) async -> (executionID: UUID, runID: UUID?)? {
             guard let connectionID = metadata.connectionID else {
                 return nil
@@ -845,13 +835,6 @@ extension MCPServerViewModel {
 
     // ────────────────────────────────────────────────────────────────
 
-    @MainActor
-    private func shouldTrackActiveTool(for metadata: RequestMetadata) async -> Bool {
-        guard let connectionID = metadata.connectionID else { return true }
-        let purpose = await ServerNetworkManager.shared.runPurpose(for: connectionID)
-        return purpose != .agentModeRun
-    }
-
     private func shouldRegisterRunToolExecution(toolName: String) -> Bool {
         // Shared with independent Agent session routes; see the predicate's documentation.
         MCPToolCapabilities.registersRunOwnedToolExecution(toolName: toolName)
@@ -870,7 +853,7 @@ extension MCPServerViewModel {
     /// - Returns:     Whatever `body` returns.
     /// - Throws:      Rethrows any error from `body`.
     @inline(__always)
-    func runTool<T>(
+    func runTool<T: Sendable>(
         route routeResources: MCPHostRouteResources,
         _ name: String,
         freshnessPolicy: MCPToolFreshnessPolicy,
@@ -925,14 +908,12 @@ extension MCPServerViewModel {
             )
         }
 
-        let runToolSetupState = EditFlowPerf.begin(
-            EditFlowPerf.Stage.MCPToolCall.runToolSetup,
-            EditFlowPerf.Dimensions(toolName: name)
-        )
+        // Even non-tab-scoped tools can consume or transfer a binding here.
+        try MCPToolEffectAdmission.checkCurrent()
+        let setupStage = EditFlowPerf.Stage.MCPToolCall.runToolSetup
+        var setup = EditFlowPerf.begin(setupStage, .init(toolName: name))
+        defer { if let setup { EditFlowPerf.end(setupStage, setup) } }
 
-        // Eagerly attempt to bind any queued tab context for this connection
-        // This ensures non-tab-scoped tools (like get_file_tree, file_search) can
-        // trigger context binding, preventing "live mode" drift in parallel runs
         let metadata = invocationContext.metadata
         let modelRoute: ServerNetworkManager.CachedModelRunRoute?
         if modelOnly {
@@ -988,12 +969,13 @@ extension MCPServerViewModel {
                 wakeAdmission: .init(session: session)
             )
         } else { nil }
-        let shouldTrackActiveTool = await shouldTrackActiveTool(for: metadata)
-        let executionRunID = modelOnly ? modelRoute?.runID
-            : await resolveRunIDForExecution(route: routeResources, metadata: metadata, resolvedContext: resolvedContext)
-        let indexedRunID = shouldRegisterRunToolExecution(toolName: name)
-            ? executionRunID
-            : nil
+        let routingSnapshot: MCPConnectionExecutionRoutingSnapshot? = if let connectionID = metadata.connectionID {
+            await ServerNetworkManager.shared.connectionExecutionRoutingSnapshot(for: connectionID)
+        } else { nil }
+        try MCPToolEffectAdmission.checkCurrent()
+        let shouldTrackActiveTool = routingSnapshot.map { $0.purpose != .agentModeRun } ?? true
+        let executionRunID = modelOnly ? modelRoute?.runID : await resolveRunIDForExecution(route: routeResources, metadata: metadata, resolvedContext: resolvedContext, prefetchedRoutingSnapshot: routingSnapshot)
+        let indexedRunID = shouldRegisterRunToolExecution(toolName: name) ? executionRunID : nil
         // Capture the exact self caller at registration, before the tool body can suspend. Neither
         // request metadata nor a later live tab lookup may substitute a successor run attempt.
         // `manage_worktree` uses the same proof to defer a session's own worktree switch to the
@@ -1001,7 +983,6 @@ extension MCPServerViewModel {
         let selfCallOrigin: AgentSelfMCPCallOrigin? = if name == MCPWindowToolName.selfConfigureWake {
             wakeOrigin?.runID == indexedRunID ? wakeOrigin : nil
         } else if name == MCPWindowToolName.agentSelf
-            || name == MCPWindowToolName.selfNoop
             || name == MCPWindowToolName.manageWorktree,
             let context = resolvedContext?.snapshot,
             let runID = context.runID,
@@ -1017,30 +998,29 @@ extension MCPServerViewModel {
             nil
         }
 
-        EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.runToolSetup, runToolSetupState)
+        let presentation: MCPToolExecutionRuntime.Presentation? = shouldTrackActiveTool ? .init(
+            didStart: { [weak self] token, cancel in
+                guard let self else { return }
+                activeToolToken = token
+                activeToolConnectionID = metadata.connectionID
+                setActiveToolName(name)
+                cancelCurrentTool = cancel
+            },
+            finished: { [weak self] token in
+                guard let self, activeToolToken == token else { return }
+                clearActiveToolSlot()
+            }
+        ) : nil
+
+        EditFlowPerf.end(setupStage, setup)
+        setup = nil
         return try await routeResources.toolExecutionRuntime.execute(
             .init(toolName: name, windowID: routeResources.identity.routeID, context: invocationContext),
             ownerIdentity: routeResources.identity.kind == .independent ? ObjectIdentifier(routeResources) : ObjectIdentifier(self),
             indexedRunID: indexedRunID, owningRunID: executionRunID,
             waitCallOrigin: waitCallOrigin, selfCallOrigin: selfCallOrigin,
             lifecycleCorrelation: lifecycleCorrelation, validateInvocation: validateInvocation,
-            presentation: .init(
-                began: { [weak self] token in
-                    guard let self, shouldTrackActiveTool else { return }
-                    activeToolToken = token
-                    activeToolConnectionID = metadata.connectionID
-                    setActiveToolName(name)
-                    cancelCurrentTool = nil
-                },
-                registered: { [weak self] token, cancel in
-                    guard let self, shouldTrackActiveTool, activeToolToken == token else { return }
-                    cancelCurrentTool = cancel
-                },
-                finished: { [weak self] token in
-                    guard let self, shouldTrackActiveTool, activeToolToken == token else { return }
-                    clearActiveToolSlot()
-                }
-            ),
+            presentation: presentation,
             body: body
         )
     }

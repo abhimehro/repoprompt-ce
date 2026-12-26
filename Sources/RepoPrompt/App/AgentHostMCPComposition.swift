@@ -3,7 +3,21 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
+
+private extension MCPIndependentHostCapabilities.HostAgentManageOperation {
+    @MainActor
+    static func prepared(_ args: [String: Value]) async throws -> Self {
+        guard let raw = AgentMCPToolHelpers.normalizedString(args["op"]),
+              let operation = Self(rawValue: raw.lowercased())
+        else {
+            throw MCPError.invalidRequest("This independent Agent route requires agent_manage op list_agents or list_workflows")
+        }
+        if operation == .listWorkflows { try await AgentWorkflowReference.prepareCatalog() }
+        return operation
+    }
+}
 
 extension AgentSessionRuntimeHost {
     /// Install the route's catalog independently of session startup. An activation contributes
@@ -110,8 +124,6 @@ extension MCPHostRouteResources {
                     return try await host.executeHostAskUser(args, invocation: invocation)
                 case .agentSelf:
                     return try await host.executeHostSelf(args, invocation: invocation)
-                case .selfNoop:
-                    return await host.executeHostSelfNoop(args, invocation: invocation)
                 case .selfConfigureWake:
                     return try await host.executeHostSelfConfigureWake(args, invocation: invocation)
                 case .setStatus:
@@ -193,11 +205,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func executeHostAgentManage(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        guard let raw = AgentMCPToolHelpers.normalizedString(args["op"]),
-              let operation = MCPIndependentHostCapabilities.HostAgentManageOperation(rawValue: raw.lowercased())
-        else {
-            throw MCPError.invalidRequest("This independent Agent route requires agent_manage op list_agents or list_workflows")
-        }
+        let operation = try await MCPIndependentHostCapabilities.HostAgentManageOperation.prepared(args)
         guard let command = await hostInteractionCommand(invocation.metadata) else { throw MCPFileToolAuthorityFailure.superseded }
         switch operation {
         case .listWorkflows:
@@ -252,15 +260,6 @@ extension AgentSessionRuntimeHost {
               await ServerNetworkManager.shared.runPurpose(for: connectionID) == .agentModeRun,
               hostFileCommand(connection)?.identity == original.identity else { return nil }
         return original
-    }
-
-    func executeHostSelfNoop(_ args: [String: Value], invocation: ToolInvocationContext) async -> Value {
-        if let origin = AgentSelfMCPCallOrigin.current, let links = scope.linkExecution {
-            links.enterSelfNoopBody(origin: origin, invocationID: invocation.invocationID, argumentsAreEmpty: args.isEmpty)
-            let endpoint = await hostObserverEndpoint(invocation.metadata)
-            links.acceptSelfNoopBody(origin: origin, endpoint: endpoint, invocationID: invocation.invocationID)
-        }
-        return AgentSelfNoopTool.acknowledgement
     }
 
     func executeHostSelfConfigureWake(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
@@ -339,7 +338,7 @@ extension AgentSessionRuntimeHost {
             case let .applied(snapshot, name):
                 appliedName = name
                 if let snapshot {
-                    WindowStatesManager.shared.publishCanonicalOversightMetadata([snapshot])
+                    WindowStatesManager.shared.sessionLinkHost.publishCanonicalOversightMetadata([snapshot])
                 } else if let endpoint = scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID) {
                     AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged([endpoint])
                 }

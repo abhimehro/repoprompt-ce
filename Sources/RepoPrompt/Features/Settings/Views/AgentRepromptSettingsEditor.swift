@@ -2,9 +2,9 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 struct AgentRepromptSettingsEditor: View {
-    @ObservedObject var viewModel: AgentModelsSettingsViewModel
+    @Bindable var viewModel: AgentModelsSettingsViewModel
     @State private var showsGuidance = false
-    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     private var repromptHelp: String {
         let key = shortcutDisplay.localLabel(for: .repromptDraft)

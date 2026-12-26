@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -22,34 +21,29 @@ extension OracleViewModel {
         }
     }
 
-    /// Deletes the given session from disk and memory, mimicking the old logic.
-    /// 1) If it has a file URL, we remove the file from disk via `chatData`.
-    /// 2) Animate removal from `sessions`.
-    /// 3) If this was the current session, switch to another or create a new one.
+    /// Block new sends and finish outstanding work before deleting the session from disk and memory.
     @MainActor
     func deleteSession(_ session: ChatSession) async {
-        await OracleBackgroundInvocationRegistry.shared.drainSingle(chatID: session.id)
         let admission = OracleHistoryAdmission.shared
         guard admission.close(.session(session.workspaceID, session.id), workspace: workspaceForOracleAdmission(session.workspaceID)) else { return }
         defer { admission.reopen(.session(session.workspaceID, session.id)) }
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: session.workspaceID, sessionID: session.id)
+        // A terminal worker may still be settling after releasing its chat reservation.
+        // Fence both new and already prepared requests before yielding to that worker.
+        await OracleBackgroundInvocationRegistry.shared.drainSingle(chatID: session.id)
+        guard invalidateDeletedSnapshot.isCurrent() else { return }
         do {
             if try await deleteOracleGroupIfNeeded(containing: session) { return }
-        } catch {
-            setSessionOperationError(error.asFriendlyString())
-            return
-        }
-        setSessionOperationError(nil)
-        sessionSwitchGeneration += 1
-        if invalidateDeletedSnapshot.isCurrent(), isSessionStreaming(session.id) {
-            await cancelAIResponse(
-                in: session.id,
-                skipPartialParseAndSave: true,
-                cleanupOwnerIsCurrent: invalidateDeletedSnapshot.isCurrent
-            )
-        }
-        if invalidateDeletedSnapshot.isCurrent() { clearMCPSessionUIState(for: session.id) }
-        do {
+            setSessionOperationError(nil)
+            sessionSwitchGeneration += 1
+            if invalidateDeletedSnapshot.isCurrent(), isSessionStreaming(session.id) {
+                await cancelAIResponse(
+                    in: session.id,
+                    skipPartialParseAndSave: true,
+                    cleanupOwnerIsCurrent: invalidateDeletedSnapshot.isCurrent
+                )
+            }
+            if invalidateDeletedSnapshot.isCurrent() { clearMCPSessionUIState(for: session.id) }
             var target = session.fileURL
             if target == nil, let id = session.workspaceID, let workspace = workspaceManager.workspace(withID: id) {
                 target = try await chatData.oracleSession(id: session.id, workspace: workspace)?.fileURL
@@ -64,7 +58,6 @@ extension OracleViewModel {
         }
 
         OracleBackgroundInvocationRegistry.shared.removeSettledSingles(chatID: session.id)
-        // 2) Remove from in-memory list with animation on the main actor
         #if DEBUG
             await workspaceChatSessionDeletionBeforeCommitForTesting?(session.id)
         #endif
@@ -742,26 +735,16 @@ extension OracleViewModel {
 
     /// Forks the current chat session from the specified message ID.
     @MainActor
-    func forkChatSession(from messageId: UUID) async {
-        guard let originalSession = currentSession else {
-            print("Error: No current session to fork from.")
-            return
-        }
-
-        // Find the index of the message to fork from
-        let liveMessages = messageStore[originalSession.id] ?? messages
-        guard let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
-            print("Error: Could not find the message to fork from in the current session.")
-            return
-        }
-
-        // Ensure the original session is saved before forking
-        do {
-            try await autosaveSession(originalSession)
-        } catch {
-            print("Warning: Failed to save original session before forking: \(error)")
-            // Continue anyway, but log the warning
-        }
+    @discardableResult
+    func forkChatSession(from messageId: UUID, in sessionID: UUID) async -> UUID? {
+        let generation = sessionSwitchGeneration
+        let admission = OracleHistoryAdmission.shared
+        guard !Task.isCancelled, sessionSwitchInProgressID == nil,
+              let originalSession = currentSession, originalSession.id == sessionID,
+              let workspace = workspaceManager.activeWorkspace, originalSession.workspaceID == workspace.id,
+              let ticket = try? admission.capture(workspaceID: workspace.id), admission.isCurrent(ticket, sessionID: sessionID),
+              let liveMessages = messageStore[sessionID],
+              let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else { return nil }
 
         // Create the list of messages for the new session (up to and including the fork point)
         let messagesToCopy = Array(liveMessages.prefix(through: forkMessageIndex)).map { msg in
@@ -814,7 +797,7 @@ extension OracleViewModel {
         let newName = nextForkCount == 1 ? "\(baseName) (Forked)" : "\(baseName) (Forked \(nextForkCount))"
 
         // Create the new forked session
-        let newSession = ChatSession(
+        var newSession = ChatSession(
             id: UUID(), // New unique ID
             workspaceID: originalSession.workspaceID,
             composeTabID: originalSession.composeTabID,
@@ -829,12 +812,24 @@ extension OracleViewModel {
             oracleExecutionAuthority: originalSession.oracleExecutionAuthority
         )
 
-        // Add the new session to the list and switch to it
+        // Persist the new transcript before switching. An unchanged in-memory
+        // copy can otherwise pass autosave's no-change check without a first write.
+        do {
+            newSession.fileURL = try await autosaveSession(newSession)
+        } catch {
+            if currentSessionID == sessionID, sessionSwitchGeneration == generation, isActiveChatWorkspace(workspace) {
+                setSessionOperationError(error.asFriendlyString())
+            }
+            return nil
+        }
+        guard !Task.isCancelled, currentSessionID == sessionID, sessionSwitchGeneration == generation,
+              isActiveChatWorkspace(workspace), admission.isCurrent(ticket, sessionID: sessionID) else { return nil }
+        setSessionOperationError(nil)
         sessions.append(newSession)
         await switchToSession(newSession.id)
-
-        // Trigger an autosave for the newly created session
-        autosaveChatHistory() // This will save the *new* current session
+        guard !Task.isCancelled, currentSessionID == newSession.id, sessionSwitchGeneration == generation + 1,
+              sessionSwitchInProgressID == nil, isActiveChatWorkspace(workspace) else { return nil }
+        return newSession.id
     }
 
     @MainActor
@@ -1116,7 +1111,7 @@ extension OracleViewModel {
             }
         }
         // A reload can change the model label even when the message count is unchanged.
-        objectWillChange.send()
+        sessionMessageStructureRevision &+= 1
         ensureSessionStorage(sessionID)
         nextSequenceIndexBySession[sessionID] = (replacement.last?.sequenceIndex ?? -1) + 1
         messageStore[sessionID] = replacement
@@ -1133,13 +1128,6 @@ extension OracleViewModel {
 
         transcriptChanges.send(sessionID)
     }
-
-    /*
-     @MainActor
-     func refreshSavedHistoryList() {
-         _ = chatHistoryManager.listSavedHistories()
-     }
-     */
 
     /// Returns the newly saved file URL for a given session, if successful.
     /// If the session has no workspace assigned, fails.
@@ -1320,22 +1308,6 @@ extension OracleViewModel {
             lastMessageUnchanged &&
             !modelChanged && // ← NEW guard
             !presetChanged // ← NEW guard for preset
-
-        /*
-                 print("""
-         Change Detection:
-         - Message count changed: \(currentSession.messages.count != messages.count) (\(currentSession.messages.count) → \(messages.count))
-         - File paths changed: \(filePathsChanged)
-           - Current session files (\(currentSession.selectedFilePaths.count)): \(currentSession.selectedFilePaths)
-           - New selected files (\(selectedFilePaths.count)): \(selectedFilePaths)
-           - Added files: \(Set(selectedFilePaths).subtracting(Set(currentSession.selectedFilePaths)))
-           - Removed files: \(Set(currentSession.selectedFilePaths).subtracting(Set(selectedFilePaths)))
-         - Prompt IDs changed: \(promptIDsChanged)
-         - Last message changed: \(!lastMessageUnchanged)
-         - Model changed: \(modelChanged) (\(String(describing: currentSession.preferredAIModel)) → \(String(describing: promptViewModel.preferredModel)))
-         - Nothing changed: \(nothingChanged)
-         """)
-                 */
 
         if !force && !shouldSkipChangeCheck && nothingChanged {
             oracleViewModelDebugLog("autosaveChatHistory -> skipped (no meaningful changes)")

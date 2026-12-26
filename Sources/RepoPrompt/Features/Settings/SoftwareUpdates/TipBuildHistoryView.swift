@@ -2,8 +2,8 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct TipBuildHistoryView: View {
-    @ObservedObject var store: TipHistoryStore
-    @ObservedObject var manager: SparkleUpdaterManager
+    let store: TipHistoryStore
+    let manager: SparkleUpdaterManager
     @State private var expanded = false
 
     var body: some View {

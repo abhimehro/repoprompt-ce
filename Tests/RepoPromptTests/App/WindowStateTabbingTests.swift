@@ -1,5 +1,7 @@
 import AppKit
 import Combine
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
 import SwiftUI
@@ -51,17 +53,166 @@ final class WindowStateTabbingTests: XCTestCase {
         settings.setExperimentalCommandCenter(false, commit: false)
         let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
         let item = CommandCenterMenuItem(settings: settings, display: display)
-        var changes: [String?] = []
-        let observation = item.$title.sink { changes.append($0) }
-        defer { observation.cancel() }
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        func trackTitle() {
+            withObservationTracking {
+                _ = item.title
+            } onChange: {
+                changes.withLock { $0 += 1 }
+            }
+        }
+        XCTAssertNil(item.title)
+        trackTitle()
         settings.setMCPAutoStart(!settings.mcpAutoStart(), commit: false)
         await nextMenuTurn()
-        XCTAssertEqual(changes, [nil])
+        XCTAssertEqual(changes.withLock { $0 }, 0)
         settings.setExperimentalCommandCenter(true, commit: false)
         await nextMenuTurn()
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertEqual(item.title, display.title("Command Center", for: .showCommandCenter))
+        trackTitle()
         settings.setExperimentalCommandCenter(false, commit: false)
         await nextMenuTurn()
-        XCTAssertEqual(changes, [nil, display.title("Command Center", for: .showCommandCenter), nil])
+        XCTAssertEqual(changes.withLock { $0 }, 2)
+        XCTAssertNil(item.title)
+    }
+
+    func testVersionManagerAndShortcutDisplayTrackPropertiesIndependently() async {
+        let versionManager = VersionManager()
+        let popupInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = versionManager.shouldShowVersionPopup
+        } onChange: {
+            popupInvalidations.withLock { $0 += 1 }
+        }
+        versionManager.shouldShowVersionButton.toggle()
+        versionManager.shouldShowWelcomeView.toggle()
+        XCTAssertEqual(popupInvalidations.withLock { $0 }, 0)
+        versionManager.shouldShowVersionPopup.toggle()
+        XCTAssertEqual(popupInvalidations.withLock { $0 }, 1)
+
+        let display = KeyboardShortcutBindingDisplay()
+        let labelInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        let observerCalls = OSAllocatedUnfairLock(initialState: 0)
+        let subscription = display.observeChanges {
+            observerCalls.withLock { $0 += 1 }
+        }
+        defer { subscription.cancel() }
+        withObservationTracking {
+            _ = display.labels
+        } onChange: {
+            labelInvalidations.withLock { $0 += 1 }
+        }
+        let unrelatedKey = "KeyboardShortcutBindingDisplay.UnrelatedProbe.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: unrelatedKey) }
+        UserDefaults.standard.set("probe", forKey: unrelatedKey)
+        await nextMenuTurn()
+        XCTAssertEqual(labelInvalidations.withLock { $0 }, 0)
+        XCTAssertEqual(observerCalls.withLock { $0 }, 0)
+    }
+
+    func testNavigationHUDTracksQueryFlagsWithoutInvalidatingPresentation() {
+        let hud = AgentNavigationHUDViewModel()
+        let presentedInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = hud.isPresented
+        } onChange: {
+            presentedInvalidations.withLock { $0 += 1 }
+        }
+        // Typing a query or filtering inside the HUD must not invalidate a shell
+        // observer that only reads `isPresented`.
+        let emptyChanges = OSAllocatedUnfairLock(initialState: 0)
+        let termChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = hud.queryIsEmpty
+        } onChange: {
+            emptyChanges.withLock { $0 += 1 }
+        }
+        hud.query = "\"\""
+        XCTAssertFalse(hud.queryIsEmpty)
+        XCTAssertFalse(hud.hasSearchTerms)
+        XCTAssertEqual(emptyChanges.withLock { $0 }, 1)
+        withObservationTracking {
+            _ = hud.hasSearchTerms
+        } onChange: {
+            termChanges.withLock { $0 += 1 }
+        }
+        hud.query = "overseer"
+        XCTAssertTrue(hud.hasSearchTerms)
+        XCTAssertTrue(hud.filteredItems.isEmpty)
+        XCTAssertEqual(termChanges.withLock { $0 }, 1)
+        hud.setRoleFilter(.overseers)
+        XCTAssertEqual(presentedInvalidations.withLock { $0 }, 0)
+        hud.present(mode: .currentWindow) { mode, _ in
+            AgentNavigationHUDSnapshot(mode: mode, title: mode.title, items: [])
+        }
+        XCTAssertEqual(presentedInvalidations.withLock { $0 }, 1)
+        hud.dismiss()
+    }
+
+    func testMCPApprovalTracksReplacementInSameWindowIndependentlyOfRoutes() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Approval-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+        let window = WindowState(
+            windowStatesManager: manager,
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
+        )
+        let server = window.mcpServer
+        server.stopServiceObservation()
+        manager.setMCPApprovalHostForTesting(window.windowID)
+        var snapshot = MCPService.Snapshot(
+            isRunning: true,
+            pendingClientID: "client",
+            pendingApprovalGeneration: 1,
+            pendingApprovalExecutablePath: "/first",
+            diagnostics: server.diagnostics
+        )
+        await server.apply(snapshot)
+        let contentVM = ContentViewModel(state: window)
+        let approvalInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = contentVM.isMCPApprovalPresentedHere
+        } onChange: {
+            approvalInvalidations.withLock { $0 += 1 }
+        }
+        contentVM.workspaceEntryTab = .setupGuide
+        contentVM.rootRoute = .workspaceEntry
+        XCTAssertEqual(approvalInvalidations.withLock { $0 }, 0)
+        XCTAssertTrue(contentVM.isMCPApprovalPresentedHere)
+        XCTAssertEqual(contentVM.mcpApproval?.generation, 1)
+
+        // A queued client can reuse the same name without a rendered idle frame.
+        snapshot.pendingApprovalGeneration = 2
+        snapshot.pendingApprovalExecutablePath = "/second"
+        await server.apply(snapshot)
+        XCTAssertEqual(approvalInvalidations.withLock { $0 }, 1)
+        XCTAssertEqual(contentVM.mcpApproval?.generation, 2)
+        XCTAssertEqual(contentVM.mcpApproval?.executablePath, "/second")
+
+        snapshot.pendingClientID = nil
+        await server.apply(snapshot)
+        XCTAssertFalse(contentVM.isMCPApprovalPresentedHere)
+        snapshot.pendingClientID = "next"
+        snapshot.pendingApprovalGeneration = 3
+        await server.apply(snapshot)
+        XCTAssertEqual(contentVM.mcpApproval?.id, "next")
+        XCTAssertEqual(contentVM.mcpApproval?.generation, 3)
+        manager.setMCPApprovalHostForTesting(nil)
+        XCTAssertFalse(contentVM.isMCPApprovalPresentedHere)
+        let hostInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = contentVM.isMCPApprovalPresentedHere
+        } onChange: {
+            hostInvalidations.withLock { $0 += 1 }
+        }
+        manager.setMCPApprovalHostForTesting(window.windowID)
+        XCTAssertEqual(hostInvalidations.withLock { $0 }, 1)
+        XCTAssertTrue(contentVM.isMCPApprovalPresentedHere)
+        window.beginClose()
+        XCTAssertFalse(contentVM.isMCPApprovalPresentedHere)
+        await window.tearDown()
     }
 
     private func nextMenuTurn() async {
@@ -112,25 +263,159 @@ final class WindowStateTabbingTests: XCTestCase {
 
 /// Guards the observation scope of the process-wide `WindowStatesManager`.
 ///
-/// Every `objectWillChange` from the manager invalidates each view that observes it. Window roots
-/// and menu commands only need the manager inside callbacks/actions, so observing it made every
-/// window open/close re-evaluate all ~W window roots and the App commands.
+/// `WindowStatesManager` is `@Observable` rather than `ObservableObject`, so views only re-render
+/// for the specific tracked properties they read and `registryWillChange` publishes once per
+/// registry mutation.
 @MainActor
 final class WindowStatesManagerObservationScopeTests: XCTestCase {
-    func testObservingWrapperDetectionFindsManagerSubscriptions() {
-        // Positive control so the structural assertions below cannot pass vacuously.
-        let probe = ObservingProbe(manager: WindowStatesManager.shared)
-        XCTAssertEqual(observingManagerWrapperLabels(in: probe), ["_manager"])
-    }
+    #if DEBUG
+        func testObservationTracksPropertiesIndependently() {
+            let tempSessionURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("observation-isolation-\(UUID().uuidString).json")
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: tempSessionURL,
+                startupRestorePolicy: .workspaceChooser
+            )
+            defer { try? FileManager.default.removeItem(at: tempSessionURL) }
 
-    func testWindowRootDoesNotObserveWindowStatesManager() {
-        XCTAssertEqual(observingManagerWrapperLabels(in: WindowContentView()), [])
-    }
+            let allWindowsHits = OSAllocatedUnfairLock(initialState: 0)
+            let pendingURLsHits = OSAllocatedUnfairLock(initialState: 0)
+            let approvalSessionHits = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                _ = manager.allWindows.count
+            } onChange: {
+                allWindowsHits.withLock { $0 += 1 }
+            }
+            withObservationTracking {
+                _ = manager.pendingURLs.count
+            } onChange: {
+                pendingURLsHits.withLock { $0 += 1 }
+            }
+            withObservationTracking {
+                _ = manager.mcpApprovalSessionOnlyGeneration
+            } onChange: {
+                approvalSessionHits.withLock { $0 += 1 }
+            }
 
-    func testWorkspaceCommandsDoNotObserveWindowStatesManager() {
-        let commands = WorkspaceCommands(windowStatesManager: WindowStatesManager.shared)
-        XCTAssertEqual(observingManagerWrapperLabels(in: commands), [])
-    }
+            let registryEmissions = EmissionCounter()
+            let subscription = manager.registryWillChange.sink { _ in registryEmissions.count += 1 }
+            defer { subscription.cancel() }
+
+            manager.setMCPApprovalHostForTesting(42)
+            manager.setMCPApprovalAlwaysAllow(false, generation: 7)
+            XCTAssertEqual(allWindowsHits.withLock { $0 }, 0)
+            XCTAssertEqual(pendingURLsHits.withLock { $0 }, 0)
+            XCTAssertEqual(approvalSessionHits.withLock { $0 }, 1)
+            XCTAssertEqual(registryEmissions.count, 0)
+
+            manager.startupRestorePolicy = .allSavedWindows
+            XCTAssertEqual(allWindowsHits.withLock { $0 }, 0)
+            XCTAssertEqual(pendingURLsHits.withLock { $0 }, 0)
+            XCTAssertEqual(registryEmissions.count, 1)
+
+            // Setting the same policy again does not republish registry changes.
+            manager.startupRestorePolicy = .allSavedWindows
+            XCTAssertEqual(registryEmissions.count, 1)
+
+            manager.autoRestoreWorkspacesEnabled = false
+            XCTAssertEqual(manager.startupRestorePolicy, .workspaceChooser)
+            XCTAssertEqual(registryEmissions.count, 2)
+        }
+
+        func testPendingURLInvalidatesItsReadersWithoutBroadcastingARegistryChange() {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Pending-\(UUID()).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+            let hits = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                _ = manager.pendingURLs.count
+            } onChange: {
+                hits.withLock { $0 += 1 }
+            }
+            let registry = EmissionCounter()
+            let subscription = manager.registryWillChange.sink { _ in registry.count += 1 }
+            defer { subscription.cancel() }
+
+            manager.pendingURLs.append(url)
+            XCTAssertEqual(hits.withLock { $0 }, 1)
+            XCTAssertEqual(manager.pendingURLs, [url])
+            XCTAssertEqual(registry.count, 0)
+        }
+
+        func testCarrierSubscriptionUsesCurrentWindowsAndDetachesRemovedWindows() async {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Carriers-\(UUID()).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+            let window = WindowState(
+                windowStatesManager: manager,
+                loadStoredAPISettingsDataOnInit: false,
+                automaticProviderModelDiscoveryEnabled: false
+            )
+            await window.workspaceManager.awaitInitialized()
+            manager.allWindows = [window]
+
+            /// Wait for the preceding carrier events on the main queue.
+            func drainCarriers() async {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+            }
+
+            let events = EmissionCounter()
+            let subscription = manager.sessionCarrierChanges.sink { _ in events.count += 1 }
+            await drainCarriers()
+            XCTAssertEqual(events.count, 1)
+            window.workspaceManager.workspaces = [WorkspaceModel(name: "Carrier", repoPaths: [])]
+            await drainCarriers()
+            XCTAssertEqual(events.count, 2)
+
+            manager.allWindows = []
+            await drainCarriers()
+            XCTAssertEqual(events.count, 3)
+            window.workspaceManager.workspaces = []
+            await drainCarriers()
+            XCTAssertEqual(events.count, 3)
+            subscription.cancel()
+            window.beginClose()
+            await window.tearDown()
+        }
+
+        func testRegistryObserverCanChangeTheRestorePreferenceDuringDelivery() {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Policy-\(UUID()).json")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: url,
+                startupRestorePolicy: .workspaceChooser
+            )
+            let picker = WorkspaceWindowRegistryState(registry: manager)
+            var policies: [WindowStartupRestorePolicy] = []
+            let subscription = manager.registryWillChange.sink { _ in
+                policies.append(picker.startupRestorePolicy)
+                if policies.count == 1 {
+                    XCTAssertTrue(picker.autoRestoreWorkspacesEnabled)
+                    picker.autoRestoreWorkspacesEnabled = false
+                }
+            }
+            defer { subscription.cancel() }
+            picker.startupRestorePolicy = .lastActiveWindow
+            XCTAssertEqual(policies, [.lastActiveWindow, .workspaceChooser])
+            XCTAssertEqual(picker.startupRestorePolicy, .workspaceChooser)
+            XCTAssertFalse(picker.autoRestoreWorkspacesEnabled)
+
+            let hits = OSAllocatedUnfairLock(initialState: 0)
+            withObservationTracking {
+                _ = picker.startupRestorePolicy
+            } onChange: {
+                hits.withLock { $0 += 1 }
+            }
+            picker.autoRestoreWorkspacesEnabled = false
+            XCTAssertEqual(hits.withLock { $0 }, 0)
+            XCTAssertEqual(policies.count, 2)
+            picker.autoRestoreWorkspacesEnabled = true
+            XCTAssertEqual(hits.withLock { $0 }, 1)
+            XCTAssertEqual(policies, [.lastActiveWindow, .workspaceChooser, .allSavedWindows])
+        }
+    #endif
 
     func testWindowNotificationRouterDeliversTargetedNotificationsAndCleansUpOnUninstall() async {
         let tempSessionURL = FileManager.default.temporaryDirectory
@@ -208,7 +493,19 @@ final class WindowStatesManagerObservationScopeTests: XCTestCase {
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
         let window = WindowState()
         let emissions = EmissionCounter()
-        let subscription = manager.objectWillChange.sink { _ in emissions.count += 1 }
+        let subscription = manager.registryWillChange.sink { _ in emissions.count += 1 }
+        let allWindowsHits = OSAllocatedUnfairLock(initialState: 0)
+        let pendingURLsHits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = manager.allWindows.count
+        } onChange: {
+            allWindowsHits.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = manager.pendingURLs.count
+        } onChange: {
+            pendingURLsHits.withLock { $0 += 1 }
+        }
 
         manager.registerWindowState(window)
 
@@ -217,27 +514,18 @@ final class WindowStatesManagerObservationScopeTests: XCTestCase {
         XCTAssertEqual(
             emissions.count,
             1,
-            "Registering one window should publish exactly one manager change (the allWindows append)"
+            "Registering one window should publish exactly one registry change (the allWindows append)"
+        )
+        XCTAssertEqual(allWindowsHits.withLock { $0 }, 1)
+        XCTAssertEqual(
+            pendingURLsHits.withLock { $0 },
+            0,
+            "Empty pendingURLs should not notify pendingURLs observers during registration"
         )
 
         window.beginClose()
         await window.tearDown()
         manager.unregisterWindowState(window)
-    }
-
-    private func observingManagerWrapperLabels(in subject: Any) -> [String] {
-        let observingPrefixes = ["SwiftUI.EnvironmentObject<", "SwiftUI.ObservedObject<", "SwiftUI.StateObject<"]
-        return Mirror(reflecting: subject).children.compactMap { child in
-            let typeName = String(reflecting: type(of: child.value))
-            guard observingPrefixes.contains(where: { typeName.hasPrefix($0) }),
-                  typeName.contains("WindowStatesManager")
-            else { return nil }
-            return child.label ?? typeName
-        }
-    }
-
-    private struct ObservingProbe {
-        @ObservedObject var manager: WindowStatesManager
     }
 
     private final class EmissionCounter {

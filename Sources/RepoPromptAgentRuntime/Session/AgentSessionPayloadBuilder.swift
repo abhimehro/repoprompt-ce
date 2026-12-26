@@ -18,8 +18,19 @@ package enum AgentSessionPayloadBuilder {
         }
     }
 
-    package static func queuedDrafts(_ session: AgentTabSession) -> [AgentQueuedDraft]? {
-        let entries = session.composerState.recoveredQueue + session.pendingInstructions.compactMap { instruction -> AgentQueuedDraft? in
+    package static func queuedDrafts(_ session: AgentTabSession, includingDispatches: Bool = true) -> [AgentQueuedDraft]? {
+        // Retirement parks waiting turns only. A dispatch must still settle or recover its own head.
+        var entries = session.composerState.recoveredQueue
+        if includingDispatches {
+            for dispatch in session.composerState.dispatchingTurns where !dispatch.published {
+                if let fence = dispatch.instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity,
+                   let draft = AgentQueuedDraft(dispatch.instruction)
+                {
+                    entries.append(draft)
+                }
+            }
+        }
+        entries += session.pendingInstructions.compactMap { instruction -> AgentQueuedDraft? in
             guard let fence = instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity else { return nil }
             return AgentQueuedDraft(instruction)
         }
@@ -101,7 +112,7 @@ package enum AgentSessionPayloadBuilder {
     /// Freeze the actual initial payload. Write bookkeeping is excluded; unordered UUID targets
     /// are normalized. The receipt pins this payload; post-write checks separately cover runtime
     /// configuration and the existing transcript/persistence source revisions.
-    package static func creationConfigurationStamp(for payload: AgentSession) throws -> Data {
+    package nonisolated static func creationConfigurationStamp(for payload: AgentSession) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard var object = try JSONSerialization.jsonObject(with: encoder.encode(payload)) as? [String: Any] else {
@@ -116,6 +127,19 @@ package enum AgentSessionPayloadBuilder {
         return Data(SHA256.hash(data: canonical))
     }
 
+    @concurrent
+    package nonisolated static func creationConfigurationStampOffMain(for payload: AgentSession) async throws -> Data {
+        try creationConfigurationStamp(for: payload)
+    }
+
+    /// Re-read mutable configuration at the write and acknowledgment boundaries without
+    /// yielding the actor. The transcript and item arrays share the frozen payload's storage.
+    static func creationConfigurationMatches(_ payload: AgentSession, session: AgentTabSession, name: String) -> Bool {
+        var current = payload
+        refreshCreationConfiguration(from: session, name: name, payload: &current)
+        return current == payload
+    }
+
     /// Source revision fences protect the transcript. Explicitly reread persisted configuration
     /// after the writer awaits, since ordinary UI property setters do not all advance that revision.
     package static func refreshCreationConfiguration(from session: AgentTabSession, name: String, payload: inout AgentSession) {
@@ -126,11 +150,11 @@ package enum AgentSessionPayloadBuilder {
         payload.acpModelParameterSelections = ACPModelParameterSelection.normalized(session.acpModelParameterSelections)
         payload.lastRunState = session.runState.rawValue
         payload.providerSessionID = session.providerSessionID
-        payload.providerCleanupHandle = ProviderConversationCleanupHandle.resolved(
-            provider: session.selectedAgent.rawValue, explicit: session.providerCleanupHandle,
-            providerSessionID: session.providerSessionID, codexConversationID: session.codexConversationID,
-            codexRolloutPath: session.codexRolloutPath
-        )
+        payload.subscriptionAccountBinding = session.subscriptionAccountBinding
+        payload.providerTokenUsageByTurn = session.providerTokenUsageByTurn
+        payload.automationTurnAudit = AgentAutomationTurnAudit.retain(session.automationTurnAudit)
+        payload.selfCompactState = session.selfCompactState.active == nil && session.selfCompactState.latest == nil
+            ? nil : session.selfCompactState
         payload.autoEditEnabled = persistedAutoEditEnabled(session)
         payload.autoWakeOnOversightUpdates = session.oversight.autoWakeOnUpdates
         payload.agentSessionLinkAutoWakeTargetSessionIDs = session.oversight.autoWakeTargetSessionIDs
@@ -177,6 +201,8 @@ package enum AgentSessionPayloadBuilder {
         )
         agentSession.codexModel = session.codexModel
         agentSession.codexReasoningEffort = session.codexReasoningEffort
+        agentSession.codexContextWindowSelection = session.codexContextWindowSelectionRaw
+        agentSession.codexWindowResumeThreadID = session.codexWindowResumeThreadID
         agentSession.codexContextWindow = session.codexContextUsage?.modelContextWindow
         agentSession.contextWindowCapacity = session.contextWindowCapacity
         agentSession.claudeWakeCompactionSpentConversation = session.claudeWakeCompactionSpentConversation

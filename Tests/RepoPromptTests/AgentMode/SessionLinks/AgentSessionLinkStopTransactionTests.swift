@@ -95,8 +95,6 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
                 observerEndpointIsLive: true, targetEndpointIsLive: true,
                 targetWindowIsClosing: false
             ) },
-            queueHasCommittedDrain: { false },
-            withdrawInbound: { true },
             commitAuthorization: commitAuthorization,
             teardownDeadlineSeconds: teardownDeadlineSeconds,
             auditDeadlineSeconds: auditDeadlineSeconds,
@@ -292,7 +290,7 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
     func testManagedStopGateSuppressesPublishedSendReadiness() throws {
         let fixture = try makeFixture()
         func snapshot() -> DomainAgentSessionObservationSnapshot {
-            AgentModeViewModel.observationSnapshot(
+            AgentSessionLinkObservationProjection.observationSnapshot(
                 for: fixture.session, candidate: fixture.candidate, subagentCounts: (running: 0, finished: 0)
             )
         }
@@ -647,9 +645,9 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         }
         XCTAssertNil(fixture.session.stopState.activeManagedStopBinding)
         XCTAssertTrue(AgentRunStartStopFence(session: fixture.session).permitsStart(of: fixture.session))
-        XCTAssertTrue(AgentModeViewModel.sendBlockers(AgentModeViewModel.sendReadinessInputs(
+        XCTAssertTrue(AgentSessionLinkObservationProjection.sendBlockers(AgentSessionLinkObservationProjection.sendReadinessInputs(
             session: fixture.session, candidate: fixture.candidate,
-            status: AgentModeViewModel.linkStatus(for: fixture.session, pendingInteraction: nil)
+            status: AgentSessionLinkObservationProjection.linkStatus(for: fixture.session, pendingInteraction: nil)
         )).isEmpty)
 
         fixture.session.mcpFollowUpRunPending = true

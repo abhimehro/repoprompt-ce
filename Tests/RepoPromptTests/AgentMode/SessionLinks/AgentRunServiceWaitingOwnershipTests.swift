@@ -43,8 +43,7 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
             await scope.installedInteractions?.teardownApprovalSync(for: session, cleanupScope: false)
             let waitID = UUID()
             let installed = expectation(description: "timeout wait installed")
-            let attachment = scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                 binding: { _ in if session.instructionWaitID == waitID { installed.fulfill() } }
             ))
             let committing = mode == "terminalInProgress" ? nil : expectation(description: "timeout owns terminal cancellation")
@@ -153,7 +152,6 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                 _ = try await harness.composition.startRun(tabID: tabID, session: session, origin: harness.startCommand(for: session), initialUserMessage: "turn \(turn)", initialMessageForRun: "turn \(turn)", attachments: [])
                 let owner = try XCTUnwrap(session.activeRunOwnership, "\(agent) turn \(turn)")
                 XCTAssertTrue(session.isCurrentRunAttemptForCurrentBinding(owner))
-                XCTAssertTrue(session.quietLedger.isOpen(owner: owner))
                 if agent == .claudeCode {
                     try await AsyncTestWait.waitUntil("Claude sends through the real runner") { await claude.sentCount == turn }
                     XCTAssertEqual(session.providerSessionID, "monitor-native-session")
@@ -189,11 +187,10 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                         XCTAssertEqual(host.agentSessionLinkManagedSteerRoute(for: session), .waitingInstruction)
                     }
                     XCTAssertTrue(session.isCurrentRunAttemptForCurrentBinding(owner))
-                    XCTAssertTrue(session.quietLedger.isOpen(owner: owner))
                     let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(host, tabID: tabID)
                     let sink = AgentSessionLinkManagedSteerSink()
                     let metadata = AgentExternalInputMetadata(origin: .externalClient, context: "<reference>")
-                    let frame = AgentModeViewModel.externalClientMessageFrame("next instruction", context: metadata.context)
+                    let frame = AgentSessionMCPRuntime.externalClientMessageFrame("next instruction", context: metadata.context)
                     let input = AgentNoncomposerTurn(endpoint: endpoint, providerText: frame, externalInputMetadata: metadata, sink: sink)
                     XCTAssertTrue(host.submitNoncomposerSteer(tabID: tabID, session: session, displayText: "next instruction", turn: input, route: .waitingInstruction))
                     let outcome = await sink.awaitOutcome(timeoutSeconds: 10)

@@ -27,10 +27,10 @@ extension AgentSessionLinkExecutionRuntime {
         guard commands.isAvailable(), owner.sessions[session.tabID] === session else { return .failure(.targetStopped) }
         guard let delivery = session.pendingHandoff.providerSwitchDelivery else { return .success(nil) }
         guard delivery == .ready else {
-            guard Self.providerSwitchHasOwnedCarryingAttempt(session) else { return .failure(.providerSwitchUnconfirmed) }
-            return .failure(Self.providerSwitchNeedsReview(session) ? .providerHandoverNeedsReview : .targetNotIdle)
+            guard AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session) else { return .failure(.providerSwitchUnconfirmed) }
+            return .failure(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session) ? .providerHandoverNeedsReview : .targetNotIdle)
         }
-        guard !Self.providerSwitchNeedsReview(session) else { return .failure(.providerHandoverNeedsReview) }
+        guard !AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session) else { return .failure(.providerHandoverNeedsReview) }
         guard !session.runState.isActive, session.activeRunOwnership == nil else { return .failure(.targetNotIdle) }
         guard let command = try? owner.admit(session: session) else { return .failure(.targetStopped) }
         let resourceWorkspaceID = commands.workspaceID(session)
@@ -93,7 +93,7 @@ extension AgentSessionLinkExecutionRuntime {
               session.pendingHandoff == handoff,
               session.selectedAgent == agent, session.selectedModelRaw == model,
               session.isCodexComputerUseArmed == computerUseArmed,
-              !Self.providerSwitchNeedsReview(session)
+              !AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session)
         else { return .failure(.providerHandoverNeedsReview) }
         guard providerSwitchCatalogWindow(agent: agent, model: model) == catalogWindow,
               providerSwitchHistoryToolAllowed(session) == historyAllowed,
@@ -314,7 +314,7 @@ extension AgentSessionLinkExecutionRuntime {
             && providerSwitchCatalogWindow(agent: preparation.agent, model: preparation.model) == preparation.catalogWindow
             && providerSwitchHistoryToolAllowed(session) == preparation.historyToolAllowed
             && session.isCodexComputerUseArmed == preparation.computerUseArmed
-            && !Self.providerSwitchNeedsReview(session, excluding: preparation.acceptedInputID)
+            && !AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session, excluding: preparation.acceptedInputID)
             && providerSwitchInstructionStrings(
                 session,
                 includeSupplement: !preparation.inputAlreadyIncludesSupplement,
@@ -443,7 +443,7 @@ extension AgentSessionLinkExecutionRuntime {
               staged.stopFence.permitsStart(of: session),
               let ownership = staged.runOwnership, let runID = session.runID,
               session.isCurrentRunAttempt(ownership, expectedRunID: staged.runID),
-              !Self.providerSwitchNeedsReview(session, excluding: staged.acceptedInputID),
+              !AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session, excluding: staged.acceptedInputID),
               staged.admission.agent == session.selectedAgent, staged.admission.model == session.selectedModelRaw,
               staged.admission.catalogWindow == providerSwitchCatalogWindow(agent: session.selectedAgent, model: session.selectedModelRaw),
               staged.admission.computerUseArmed == session.isCodexComputerUseArmed,
@@ -545,12 +545,6 @@ extension AgentSessionLinkExecutionRuntime {
         guard let session = agentSessionLinkLiveSession(matching: candidate) else {
             return .blocked(.endpointSession)
         }
-        // A queued send is withdrawn only by an explicit Stop since it was queued; internal
-        // lifecycle cancellations must not drop it. The transaction's own start fence is taken
-        // now, so a cancellation during the drain still downgrades dispatch to persisted-only.
-        if let queuedFence = request.startStopFence, !queuedFence.permitsQueuedDelivery(to: session) {
-            return .blocked(.targetStopped)
-        }
         let stopFence = AgentRunStartStopFence(session: session)
         guard stopFence.permitsStart(of: session) else { return .blocked(.targetStopped) }
         let admissionLiveness = liveness()
@@ -562,7 +556,7 @@ extension AgentSessionLinkExecutionRuntime {
 
         // 2. Pure readiness admission.
         if let failure = AgentSessionLinkDeliveryReadiness.failure(
-            snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
+            snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: session,
                 endpointMatchesGrant: admissionLiveness.targetEndpointIsLive,
                 isClosing: admissionLiveness.targetWindowIsClosing
@@ -643,7 +637,7 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(.endpointClaim)
         }
         if let failure = AgentSessionLinkDeliveryReadiness.failure(
-            snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
+            snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: liveSession,
                 endpointMatchesGrant: postCommitLiveness.targetEndpointIsLive,
                 isClosing: postCommitLiveness.targetWindowIsClosing,
@@ -678,7 +672,7 @@ extension AgentSessionLinkExecutionRuntime {
                   self.commands.workspaceID(liveSession) == candidate.workspaceID
             else { return false }
             return AgentSessionLinkDeliveryReadiness.failure(
-                snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
+                snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                     session: liveSession,
                     endpointMatchesGrant: dispatchLiveness.targetEndpointIsLive,
                     isClosing: dispatchLiveness.targetWindowIsClosing,
@@ -713,7 +707,7 @@ extension AgentSessionLinkExecutionRuntime {
         directStartOptions: AgentDirectRunStartOptions? = nil,
         audit: (@MainActor (AgentChatItem) -> AgentAutomationTurnAudit)? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
-        prePersistIsCurrent: (@MainActor () -> Bool)? = nil,
+        prePersistIsCurrent: AgentDispatchCondition? = nil,
         noteAppended: (@MainActor (UUID) -> Void)? = nil,
         startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
@@ -791,7 +785,6 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.workflowUnavailable)
         }
-        liveSession.noteAcceptedTaskInput()
         // 6. Durable acceptance. The bubble keeps raw words; the exact provider payload is metadata.
         var userItem = AgentChatItem.user(
             displayText,
@@ -894,12 +887,12 @@ extension AgentSessionLinkExecutionRuntime {
               owner.sessions[tabID] === liveSession, commands.isAvailable()
         else {
             releaseComposerSubmitClaim(claim)
-            return .delivered(persistedOnly)
+            return .delivered(persistedOnly.withholdingStart(.ownerUnavailable))
         }
         defer { withExtendedLifetime(owner) {} }
         if Task.isCancelled {
             releaseComposerSubmitClaim(claim)
-            return .delivered(persistedOnly)
+            return .delivered(persistedOnly.withholdingStart(.requestCancelled))
         }
 
         // A canonical external session start must re-read its originating carrier after the
@@ -909,7 +902,9 @@ extension AgentSessionLinkExecutionRuntime {
             try Task.checkCancellation()
         } catch {
             releaseComposerSubmitClaim(claim)
-            return .delivered(persistedOnly)
+            return .delivered(persistedOnly.withholdingStart(
+                error is CancellationError ? .requestCancelled : .admissionRevoked(error.localizedDescription)
+            ))
         }
 
         // The flush awaited, so every admission fact must be re-proven before a provider is started.
@@ -934,7 +929,7 @@ extension AgentSessionLinkExecutionRuntime {
               managedStart?.isRevoked != true, dispatchIsCurrent()
         else {
             releaseComposerSubmitClaim(claim)
-            return .delivered(persistedOnly)
+            return .delivered(persistedOnly.withholdingStart(.targetChanged))
         }
 
         // 8. Provider dispatch. `startAgentRun` is used directly rather than `submitUserTurn` so the
@@ -994,7 +989,9 @@ extension AgentSessionLinkExecutionRuntime {
             scheduleSave(for: tabID)
         }
 
-        if managedStart?.isRevoked == true, managedStart?.ownership == nil { return .delivered(persistedOnly) }
+        if managedStart?.isRevoked == true, managedStart?.ownership == nil {
+            return .delivered(persistedOnly.withholdingStart(.linkRevoked))
+        }
         let physicalDispatch: AgentRunDispatchObservation.Outcome?
         if externalInputFence == nil {
             physicalDispatch = nil

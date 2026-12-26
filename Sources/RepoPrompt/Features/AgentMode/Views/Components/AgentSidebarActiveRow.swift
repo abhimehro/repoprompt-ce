@@ -193,9 +193,11 @@ final class AgentSidebarActiveRowActions {
         guard let agentModeVM, let promptManager else { return }
         Task {
             guard let workspace = agentModeVM.workspaceManager?.activeWorkspace, workspace.id == model.workspaceID else { return }
-            if agentModeVM.presentRunningSessionTranscript(
-                tabID: model.session.tabID, expectedSessionID: model.session.sessionID, in: workspace
-            ) { return }
+            if !AgentWindowSessionProjection.canPresent(agentModeVM, tabID: model.session.tabID, expectedSessionID: model.session.sessionID),
+               agentModeVM.presentRunningSessionTranscript(
+                   tabID: model.session.tabID, expectedSessionID: model.session.sessionID, in: workspace
+               )
+            { return }
             await promptManager.switchComposeTab(model.session.tabID)
         }
     }
@@ -276,12 +278,7 @@ struct AgentSidebarActiveRow: View, Equatable {
         let copySessionIDAction: (() -> Bool)? = model.oversight.copySessionIDTarget.map { target in
             { actions.agentModeVM?.copyAgentSessionID(target: target) ?? false }
         }
-        // Resolvers stay lazy: menus and endpoint revalidation read fresh state at activation.
-        // `model.oversight.summary`/`targetEndpoint` resolve through the same VM calls; they are in
-        // the model so a change re-renders this row, which then re-reads them here.
-        let resolveSummary: (@MainActor () -> AgentSidebarOversightSummary?)? = session.sessionID.map { sessionID in
-            { @MainActor in actions.agentModeVM?.agentSidebarOversightSummary(tabID: session.tabID, expectedSessionID: sessionID) }
-        }
+        // Render the projected facts. Only menu activation and actions need live ownership checks.
         let resolveMenu: (@MainActor () -> AgentSidebarOversightMenuProps?)? = session.sessionID.map { sessionID in
             { @MainActor in actions.agentModeVM?.agentSidebarOversightMenuProps(tabID: session.tabID, expectedSessionID: sessionID) }
         }
@@ -379,7 +376,15 @@ struct AgentSidebarActiveRow: View, Equatable {
                 }
                 : nil,
             onCopySessionID: copySessionIDAction,
-            resolveSidebarOversightSummary: resolveSummary,
+            resolveReconnect: {
+                guard let workspaceID = model.workspaceID, let sessionID = session.sessionID,
+                      let vm = actions.agentModeVM else { return nil }
+                return AgentReconnectAction.resolve(in: vm, tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID) { [weak vm] in
+                    vm?.canPerformDirectSidebarCommand(workspaceID: workspaceID) == true
+                }
+            },
+            sidebarOversightSummary: model.oversight.summary,
+            sidebarOversightTargetEndpoint: model.oversight.targetEndpoint,
             resolveSidebarOversightMenu: resolveMenu,
             prepareSidebarOversightMenu: { actions.prepareOversight(model) },
             sidebarOversightUnavailableReason: session.sessionID == nil

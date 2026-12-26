@@ -1,13 +1,15 @@
 import AppKit
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
 /// The single attachment drop owner for an Agent Mode pane, including its native text editor.
 @MainActor
-final class AgentAttachmentDropController: ObservableObject {
-    @Published private(set) var isPaneHighlighted = false
-    @Published private(set) var isTextViewAttachmentDragActive = false
-    private(set) var tracker = AgentAttachmentDropTracker()
+@Observable
+final class AgentAttachmentDropController {
+    private(set) var isPaneHighlighted = false
+    private(set) var isTextViewAttachmentDragActive = false
+    @ObservationIgnored private(set) var tracker = AgentAttachmentDropTracker()
 
     var isOverlayVisible: Bool {
         isPaneHighlighted || isTextViewAttachmentDragActive
@@ -95,8 +97,10 @@ struct AgentAttachmentPaneDropDelegate: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
+        // itemProviders(for:) starts file-promise receipt, which AppKit only allows at perform time.
+        let conforms = info.hasItemsConforming(to: Self.acceptedTypes)
         controller.paneDragEntered(
-            typeIdentifiers: info.itemProviders(for: Self.acceptedTypes).flatMap(\.registeredTypeIdentifiers),
+            typeIdentifiers: conforms ? Self.acceptedTypes.map(\.identifier) : [],
             currentTabID: currentTabID()
         )
     }
@@ -150,7 +154,7 @@ struct AgentAttachmentPaneDropDelegate: DropDelegate {
 
 /// The pane's only drop affordance; it never intercepts mouse or drag hit testing.
 struct AgentAttachmentDropOverlay: View {
-    @ObservedObject var controller: AgentAttachmentDropController
+    let controller: AgentAttachmentDropController
 
     var body: some View {
         ZStack {

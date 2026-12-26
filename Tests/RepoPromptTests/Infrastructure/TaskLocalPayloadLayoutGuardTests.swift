@@ -47,6 +47,7 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
         "Sources/RepoPromptWorkspaceContext/Search/WorkspaceFileSearchDebugTiming.swift#coldStartCollector":
             "final class",
         "Sources/RepoPromptWorkspaceContext/Git/GitService+WorktreeReceipts.swift#currentReceiptParentLookupTrace": "final class",
+        "Sources/RepoPromptInstrumentation/MCPToolCallTiming.swift#current": "optional final class reference (MCPToolCallTiming)",
         "Sources/RepoPromptInstrumentation/MCPToolExecutionPhaseInstrumentation.swift#recorder": "existential container",
         "Sources/RepoPromptFileSystem/FileSystemRuntimeHooks.swift#currentContext":
             "struct of closures and an existential only; no Foundation or resilient fields",
@@ -56,6 +57,7 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
             "Bool (DEBUG-only publication fence marker)",
         "Sources/RepoPromptDomainRuntime/MCPDomainProtectedMutationToolProvider.swift#observer": "closure",
         "Sources/RepoPromptDomainRuntime/MCPDomainMutationCall.swift#current": "optional final-class reference",
+        "Sources/RepoPromptDomainRuntime/MCPToolEffectAdmission.swift#current": "optional final class reference (MCPToolEffectAdmission)",
         "Sources/RepoPromptProcess/ProcessTermination.swift#reaperPollObserverForTesting":
             "closure (optional @Sendable function; DEBUG-only poll observer)",
         "Sources/RepoPromptShared/ProviderProcessLaunchPolicy.swift#allowsLaunchForTesting": "Bool"

@@ -11,16 +11,14 @@ import RepoPromptFileSystem
 import SwiftUI
 
 struct WorkspaceSetupView: View {
-    @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(WorkspaceManagerViewModel.self) var workspaceManager
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     let onClose: () -> Void
     let onWorkspaceCreated: (WorkspaceModel) -> Void
 
     var body: some View {
+        @Bindable var workspaceManager = workspaceManager
         VStack(spacing: 16) {
             Text("Configure Workspace")
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 20, weight: .semibold))

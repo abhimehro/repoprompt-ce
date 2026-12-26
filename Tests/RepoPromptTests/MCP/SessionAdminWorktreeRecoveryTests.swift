@@ -1,5 +1,7 @@
 import Foundation
 import MCP
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -58,10 +60,10 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 let manager = WindowStatesManager.shared
                 let rootGate = WorkspaceAuthorityRootTestFixture.Gate()
                 let rootEntered = XCTestExpectation(description: "canonical root reconciliation held before filesystem probe")
-                let originalCheckpoint = manager.test_savedHostRootProbeCheckpoint
+                let originalCheckpoint = manager.sessionLinkHost.test_savedHostRootProbeCheckpoint
                 let originalMode = try FileManager.default.attributesOfItem(atPath: fixture.repository.path)[.posixPermissions]
                 if holdingRootReconciliation {
-                    manager.test_savedHostRootProbeCheckpoint = { event in
+                    manager.sessionLinkHost.test_savedHostRootProbeCheckpoint = { event in
                         guard event.phase == .beforeFileSystem else { return }
                         rootEntered.fulfill()
                         await rootGate.wait()
@@ -69,18 +71,18 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 }
                 defer {
                     rootGate.release()
-                    manager.test_savedHostRootProbeCheckpoint = originalCheckpoint
+                    manager.sessionLinkHost.test_savedHostRootProbeCheckpoint = originalCheckpoint
                     if let originalMode { try? FileManager.default.setAttributes([.posixPermissions: originalMode], ofItemAtPath: fixture.repository.path) }
                 }
                 // Keep the same canonical writer across the commands and their durable reads.
-                manager.beginPreparedOversightPreparation(fixture.sessionID)
+                manager.sessionLinkHost.beginPreparedOversightPreparation(fixture.sessionID)
                 @MainActor func cleanupPreparedOwner() async {
                     let files: WorkspaceFileContextStore? = if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: fixture.sessionID) {
                         writer.scope.executableHost?.workspaceActivation?.catalogFileLease?.resources.files
                     } else { nil }
-                    manager.endPreparedOversightPreparation(fixture.sessionID)
+                    manager.sessionLinkHost.endPreparedOversightPreparation(fixture.sessionID)
                     if let files {
-                        let released = await manager.releasePreparedOversightOwnerForVisit(sessionID: fixture.sessionID)
+                        let released = await manager.sessionLinkHost.releasePreparedOversightOwnerForVisit(sessionID: fixture.sessionID)
                         XCTAssertTrue(released)
                         let remainingRoots = await files.rootRefs()
                         XCTAssertTrue(remainingRoots.isEmpty, "Retirement releases the exact independently owned roots")
@@ -143,12 +145,12 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                             XCTAssertEqual(owner.workspaceActivation?.catalogFileLease?.snapshot.document.metadata.repoPaths, [])
                         }
                         await cleanupPreparedOwner()
-                        XCTAssertNil(manager.preparedOversightPreparationInFlight[fixture.sessionID])
+                        XCTAssertNil(manager.sessionLinkHost.preparedOversightPreparationInFlight[fixture.sessionID])
                         fixture.assertForegroundUnchanged()
                         return
                     }
                     let created = try await creating.value
-                    XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
+                    XCTAssertEqual(manager.sessionLinkHost.preparedOversightPreparationInFlight[fixture.sessionID], 1)
                     let sourcePath = URL(fileURLWithPath: created.path)
                     try fixture.git.write("cold merge\n", to: "cold-merge.txt", at: sourcePath)
                     try fixture.git.stage("cold-merge.txt", at: sourcePath)
@@ -161,7 +163,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     XCTAssertEqual(published, [created.worktreeID])
                     let bound = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: canonicalWorkspace)
                     XCTAssertEqual(bound?.worktreeBindings.map(\.worktreeID), [created.worktreeID])
-                    XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
+                    XCTAssertEqual(manager.sessionLinkHost.preparedOversightPreparationInFlight[fixture.sessionID], 1)
                     _ = try await host.previewMerge(sessionID: fixture.sessionID, repoRoot: nil, mergeTarget: "@main", isStillAuthorized: { true })
                     let mergeCommand = try XCTUnwrap(SessionAdminWindows.command(for: fixture.sessionID))
                     let mergeOperation = try mergeCommand.writer.scope.worktrees.statusMerge(command: mergeCommand, operationID: nil)
@@ -209,14 +211,14 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     XCTAssertGreaterThan(commits, 0, "Admin root composition must forward the outer journal")
                     XCTAssertGreaterThan(physicalChecks, 0, "Admin root composition must retain outer physical policy")
                     XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.repository.appendingPathComponent("cold-merge.txt").path))
-                    XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
+                    XCTAssertEqual(manager.sessionLinkHost.preparedOversightPreparationInFlight[fixture.sessionID], 1)
                     let removed = try await host.unbindWorktrees(
                         sessionID: fixture.sessionID, worktreeID: nil, isStillAuthorized: { true }, bindingsRemoved: { _ in }
                     )
                     XCTAssertEqual(removed, [created.worktreeID])
                     let unbound = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: canonicalWorkspace)
                     XCTAssertEqual(unbound?.worktreeBindings, [])
-                    XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
+                    XCTAssertEqual(manager.sessionLinkHost.preparedOversightPreparationInFlight[fixture.sessionID], 1)
                     fixture.assertForegroundUnchanged()
                 } catch {
                     rootGate.release()
@@ -224,7 +226,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     throw error
                 }
                 await cleanupPreparedOwner()
-                XCTAssertNil(manager.preparedOversightPreparationInFlight[fixture.sessionID])
+                XCTAssertNil(manager.sessionLinkHost.preparedOversightPreparationInFlight[fixture.sessionID])
             }
         }
     }
@@ -1837,6 +1839,49 @@ private actor DiscoveryHold {
 
 @MainActor
 final class DelegationScopeEndingTests: XCTestCase {
+    func testApprovalCardsTrackFirstRequestAndScopeProjectionsFollowGrantAndRevocation() throws {
+        let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, windows: { [] }, notifyCatalogChanged: { _ in })
+        runtime.isGlobalAutoApproveEnabled = { false }
+        defer { runtime.freezeForTermination() }
+        let tab = UUID()
+        let session = UUID()
+        let inserted = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(runtime.pendingRequests(forTab: tab, sessionID: session).isEmpty)
+        } onChange: {
+            inserted.withLock { $0 = true }
+        }
+        let request = try runtime.requestScope(
+            requesterSessionID: session, requesterTabID: tab, kind: .session(targetSessionID: UUID()),
+            capabilities: [.observe], guardrails: .init(), reason: nil, idempotencyKey: nil
+        ).get()
+        XCTAssertTrue(inserted.withLock { $0 })
+        XCTAssertEqual(runtime.pendingRequests(forTab: tab, sessionID: session).map(\.id), [request.id])
+        XCTAssertTrue(runtime.pendingRequests(forTab: tab, sessionID: UUID()).isEmpty)
+
+        let activated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(runtime.allLiveScopes().isEmpty)
+        } onChange: {
+            activated.withLock { $0 = true }
+        }
+        let granted = try runtime.approve(requestID: request.id).get()
+        XCTAssertTrue(activated.withLock { $0 })
+        XCTAssertEqual(runtime.allLiveScopes().map(\.id), [granted.id])
+        XCTAssertTrue(runtime.pendingRequests(forTab: tab, sessionID: session).isEmpty)
+
+        let ended = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(runtime.recentScopeEndings.isEmpty)
+        } onChange: {
+            ended.withLock { $0 = true }
+        }
+        _ = runtime.revoke(scopeID: granted.id)
+        XCTAssertTrue(ended.withLock { $0 })
+        XCTAssertTrue(runtime.allLiveScopes().isEmpty)
+        XCTAssertEqual(runtime.recentScopeEndings.map(\.id), [granted.id])
+    }
+
     func testEndingsRetainReasonTimeAndOwnerAcrossRestart() async throws {
         for reason: OverseerScopeEnding.Reason in [.userRevoked, .granteeReleased, .sessionDeleted, .expired] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

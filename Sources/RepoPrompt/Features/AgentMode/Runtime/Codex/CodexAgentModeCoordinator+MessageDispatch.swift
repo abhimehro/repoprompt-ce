@@ -102,7 +102,7 @@ extension CodexAgentModeCoordinator {
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
-        recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)? = nil,
+        recoverRejectedCodexStart: (@MainActor @Sendable (AgentRunOwnership, String) async -> Void)? = nil,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
@@ -237,8 +237,12 @@ extension CodexAgentModeCoordinator {
                 return .preDispatchRejected(message: message)
             }
         }
-        if hasCodexStartupClaim(for: session) {
-            let message = "Codex did not send because thread routing is still being confirmed."
+        let pendingWindowChange = !wasRunAlreadyActive && session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults)
+            && hasPendingCodexInteraction(for: session)
+        if pendingWindowChange || hasCodexStartupClaim(for: session) {
+            let message = pendingWindowChange
+                ? "Resolve the pending Codex request before changing the context window."
+                : "Codex did not send because thread routing is still being confirmed."
             attachmentRuntime?.finalizeAttachmentsForTurn(
                 for: session,
                 reservationID: attachmentReservationID,
@@ -246,7 +250,7 @@ extension CodexAgentModeCoordinator {
             )
             return .preDispatchRejected(message: message)
         }
-        let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(session.items)
+        let hadResumeEligibleCodexHistoryBeforeSend = session.hasResumeEligibleCodexHistory
         session.waitingPrompt = nil
         clearCodexNativeToolLiveness(session)
         setRunningStatus("Initializing…", source: .transport, session: session, urgent: true)
@@ -323,6 +327,7 @@ extension CodexAgentModeCoordinator {
             policyAlreadyInstalled: policyAlreadyInstalled,
             allowMissingRolloutFallback: !isSelfNote,
             deferReconnectForCurrentActiveTurn: wasRunAlreadyActive,
+            startingNewTurn: !wasRunAlreadyActive,
             skipResumeWhenNoPriorCodexHistory: !isSelfNote && !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
             providerLaunchInput: providerLaunchInput,
             handoverStartup: handoverStartup
@@ -591,7 +596,7 @@ extension CodexAgentModeCoordinator {
         var monitoring: AgentSessionLinkDecoratedProviderText?
         // All bounded retries retain the shared lifetime through their last possible acceptance.
         // Auth replay only reattaches an acknowledged auto-wake claim; it never accepts it again.
-        defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
+        // Guard against race: if the turn ended before provider input release, bail out.
         var releasedMonitoringClaim: AgentSessionLinkOutboundPromptClaim?
         defer { session.oversight.releaseOverseerMessages(for: promptDispatchID) }
         func acceptMonitoring() {
@@ -723,7 +728,13 @@ extension CodexAgentModeCoordinator {
         }
 
         @MainActor func ownsPhysicalSendAfterProof(allowSelfNote: Bool) -> Bool {
-            writerReceipt.disposition(for: session) == .current
+            // The submitting MCP task can time out or cancel independently of this producer.
+            if case let .mcp(attemptID) = fallbackContext?.origin,
+               !session.codexSteerAckTracker.canDispatch(attemptID: attemptID)
+            {
+                return false
+            }
+            return writerReceipt.disposition(for: session) == .current
                 && inputResourcesAreCurrent() && !Task.isCancelled && effectiveStopFence.permitsStart(of: session)
                 && session.runID == sendRunID && session.activeRunAttemptID == sendRunAttemptIDAtEntry
                 && session.codexController.map(ObjectIdentifier.init) == expectedControllerID
@@ -845,7 +856,7 @@ extension CodexAgentModeCoordinator {
                                 throw CancellationError()
                             }
                             releasedMonitoringClaim = released?.claim
-                            let baseText = released?.text(text) ?? monitoring?.text ?? text
+                            let baseText = isSelfNote ? text : released?.text(text) ?? monitoring?.text ?? text
                             let dispatchText = parkedNote.map { $0.frame + "\n\n" + baseText } ?? baseText
                             oracleAwareness = isSelfNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                             attemptedPhysicalSend = true
@@ -854,14 +865,14 @@ extension CodexAgentModeCoordinator {
                                 attachments: attachments,
                                 model: physicalSelection.model,
                                 reasoningEffort: physicalSelection.reasoningEffort,
-                                serviceTier: physicalSelection.serviceTier
+                                serviceTier: physicalSelection.serviceTier, isolation: #isolation
                             ) {
-                                guard let claim = releasedMonitoringClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
+                                guard !isSelfNote else { return nil }
                                 guard ownsPhysicalSendAfterProof(allowSelfNote: false), let linkExecutionRuntime else { throw CancellationError() }
-                                releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
-                                    for: session, dispatchID: promptDispatchID, claim: claim, proof: proof
+                                let baseline = try AgentSessionProviderInputRuntime.codexStartRetryText(
+                                    text, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime,
+                                    claim: &releasedMonitoringClaim, proof: proof, disclosedLocalInputs: released?.disclosedLocalInputs == true
                                 )
-                                let baseline = AgentSessionLinkPromptComposer.decorated(text, with: releasedMonitoringClaim)
                                 let retry = parkedNote.map { $0.frame + "\n\n" + baseline } ?? baseline
                                 return oracleAwareness?.decorating(retry) ?? retry
                             }
@@ -1045,7 +1056,7 @@ extension CodexAgentModeCoordinator {
                     do {
                         // This logical input already crossed handoff. A bounded transport retry
                         // reuses only its exact baseline; optional inputs never replay.
-                        let retryText = releasedMonitoringClaim.map { AgentSessionLinkPromptComposer.decorated(text, with: $0) } ?? text
+                        let retryText = AgentSessionProviderInputRuntime.codexRetryText(text, claim: releasedMonitoringClaim, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime)
                         oracleAwareness = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                         let receipt = try await controller.steerUserTurn(
                             text: oracleAwareness?.decorating(retryText) ?? retryText,

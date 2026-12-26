@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
@@ -67,8 +66,8 @@ enum CodexHookApprovalWorkspaceSetting: CaseIterable, Hashable {
 /// - CLI Providers:     /RepoPrompt/Views/Settings/CLIProvidersSettingsView.swift
 /// - Plan:              /docs/plans/settings-ui-agent-mode-progressive-disclosure-plan-2026-04-17.md
 struct AgentModeGeneralSettingsView: View {
-    @ObservedObject var promptVM: PromptViewModel
-    @ObservedObject var apiSettingsVM: APISettingsViewModel
+    let promptVM: PromptViewModel
+    let apiSettingsVM: APISettingsViewModel
     var workspaceID: UUID?
     var onNavigate: ((SettingsTab) -> Void)?
 
@@ -87,12 +86,8 @@ struct AgentModeGeneralSettingsView: View {
 
     // Observes GlobalSettingsStore so the workflow summary reflects cleanup-guidance
     // changes made on the Agent Workflows page or through the `app_settings` MCP tool.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    private let globalSettings = GlobalSettingsStore.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var currentSubagentPolicy: AgentSubagentPermissionPolicy {
         _ = subagentPolicyRevision

@@ -3,7 +3,6 @@ import RepoPromptSettingsCore
 
 // MARK: - Connection Management Components
 
-import Combine
 import CryptoKit
 import Darwin
 import Dispatch
@@ -21,6 +20,26 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 private let log = mcpConnectionManagerLog
+
+private struct CompletedCatalogList {
+    let startup: MCPStartupCatalog?
+    let firstListInputs: MCPRunCatalogOfferInputs?
+    let result: ListTools.Result
+    let completion: ServerNetworkManager.RunCatalogListCompletion
+    let hydrated: Bool
+    let runID: UUID?
+    let shapingRoute: AgentSessionLinkRunCatalogRouteToken?
+    let advertisementRevision: UInt64
+    let offerExpiresAt: Date?
+
+    func isCurrent(for socket: MCPRunCatalogSocketIncarnation, in network: isolated ServerNetworkManager) -> Bool {
+        network.runCatalogSocketIsCurrent(socket) && network.runIDByConnectionID[socket.connectionID] == runID
+            && (startup.map { MCPStartupCatalog.current(for: socket, in: network) === $0 } ?? true)
+            && ServerNetworkManager.catalogAdvertisementRevision == advertisementRevision
+            && (offerExpiresAt.map { Date() < $0 } ?? true)
+            && (shapingRoute == nil || network.isCurrentCatalogRouteToken(shapingRoute))
+    }
+}
 
 extension ServerNetworkManager {
     private enum AgentsMapSendMethod: MCP.Method {
@@ -252,7 +271,7 @@ extension ServerNetworkManager {
         await server.withMethodHandler(ListTools.self) { [weak self] _ in
             guard let self, let listSocketIncarnation else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
             do {
-                return try await listTools(incarnation: listSocketIncarnation)
+                return try await handleListTools(incarnation: listSocketIncarnation)
             } catch is CatalogSampleRejected {
                 throw MCPError.internalError(Self.runCatalogNotReadyDetail)
             }
@@ -269,18 +288,8 @@ extension ServerNetworkManager {
                 )
             }
 
-            return await handleCallTool(params, connectionID: connectionID)
+            return await MCPToolCallTiming.withCall(loggingEveryCall: MCPToolExecutionTracer.successTracingEnabled) { await self.handleCallTool(params, connectionID: connectionID) }
         }
-    }
-
-    private struct CompletedCatalogList {
-        let result: ListTools.Result
-        let completion: RunCatalogListCompletion
-        let hydrated: Bool
-        let runID: UUID?
-        let shapingRoute: AgentSessionLinkRunCatalogRouteToken?
-        let advertisementRevision: UInt64
-        let offerExpiresAt: Date?
     }
 
     private static let runCatalogNotReadyDetail = "Tool catalog not ready. Please retry."
@@ -288,11 +297,11 @@ extension ServerNetworkManager {
     private struct CatalogSampleRejected: Error {}
     private static let listReadinessTimeout: TimeInterval = 2
 
-    private func catalogSampleRejected(_ stage: String, incarnation: RunCatalogSocketIncarnation, runID: UUID?) -> CatalogSampleRejected {
+    private func catalogSampleRejected(_ stage: String, incarnation: MCPRunCatalogSocketIncarnation, runID: UUID?) -> CatalogSampleRejected {
         #if DEBUG
             if let runID {
                 let connectionID = incarnation.connectionID
-                let receipt = RunCatalogListReceipt(socket: incarnation, runID: runID)
+                let receipt = MCPRunCatalogListReceipt(socket: incarnation, runID: runID)
                 debugRecordRunRoutingEvent(
                     runID: runID, event: "catalog_list_sample_rejected", connectionID: connectionID,
                     fields: [
@@ -305,7 +314,15 @@ extension ServerNetworkManager {
         return CatalogSampleRejected()
     }
 
-    private func listTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
+    private func handleListTools(incarnation: MCPRunCatalogSocketIncarnation) async throws -> ListTools.Result {
+        try Task.checkCancellation()
+        if let token = try MCPAntigravityListAdmissionToken.resolve(incarnation, on: self, notReady: Self.runCatalogNotReadyDetail) {
+            try await token.admit(on: self, notReady: Self.runCatalogNotReadyDetail)
+        }
+        return try await listTools(incarnation: incarnation)
+    }
+
+    private func listTools(incarnation: MCPRunCatalogSocketIncarnation) async throws -> ListTools.Result {
         let connectionID = incarnation.connectionID
         guard let runID = runIDByConnectionID[connectionID],
               let routingGeneration = runRoutingAuthorityGenerationByRunID[runID],
@@ -313,7 +330,7 @@ extension ServerNetworkManager {
         else {
             return try await listToolsOnce(incarnation: incarnation)
         }
-        let receipt = RunCatalogListReceipt(socket: incarnation, runID: runID)
+        let receipt = MCPRunCatalogListReceipt(socket: incarnation, runID: runID)
         guard runCatalogListSuccessByConnectionID[connectionID] != receipt else {
             return try await listToolsOnce(incarnation: incarnation)
         }
@@ -371,7 +388,7 @@ extension ServerNetworkManager {
     }
 
     private func listToolsOnce(
-        incarnation: RunCatalogSocketIncarnation,
+        incarnation: MCPRunCatalogSocketIncarnation,
         readinessDeadline: ContinuousClock.Instant? = nil,
         admissionIsCurrent: () -> Bool = { true }
     ) async throws -> ListTools.Result {
@@ -382,12 +399,16 @@ extension ServerNetworkManager {
             (readinessDeadline.map { ContinuousClock.now < $0 } ?? true) && admissionIsCurrent()
         }
         func responseIsCurrent() -> Bool {
-            resampleIsCurrent() && runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[incarnation.connectionID] == completed.runID
-                && Self.catalogAdvertisementRevision == completed.advertisementRevision
-                && (completed.offerExpiresAt.map { Date() < $0 } ?? true)
-                && (completed.shapingRoute == nil || isCurrentCatalogRouteToken(completed.shapingRoute))
+            resampleIsCurrent() && completed.isCurrent(for: incarnation, in: self)
         }
         if let commitList = completed.completion.commitList {
+            if let inputs = completed.firstListInputs, let route = completed.shapingRoute {
+                let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
+                guard await inputs.matchesMembership(for: route.observerEndpoint.sessionID, in: authority) else {
+                    throw catalogSampleRejected("membership", incarnation: incarnation, runID: completed.runID)
+                }
+                try Task.checkCancellation()
+            }
             guard responseIsCurrent() else {
                 throw catalogSampleRejected("response", incarnation: incarnation, runID: completed.runID)
             }
@@ -425,43 +446,37 @@ extension ServerNetworkManager {
                     throw catalogSampleRejected("retained_catalog", incarnation: incarnation, runID: completed.runID)
                 }
             }
-            // Follow-up crosses actors. A new list may have installed evidence while this
-            // response had no qualified commit of its own.
-            let actualSelfNoop = completed.result.tools.filter { $0.name == MCPWindowToolName.selfNoop }
-            if let runID = completed.runID, let observation = runCatalogObservationByRunID[runID],
-               observation.routeToken == completed.shapingRoute,
-               let observed = observation.returnedCatalog?[MCPWindowToolName.selfNoop], observed != actualSelfNoop
-            {
-                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
-            }
         }
         if let route = completed.shapingRoute {
             runCatalogListSuccessByConnectionID[incarnation.connectionID] = .init(socket: incarnation, runID: route.runID)
+            if let startup = completed.startup {
+                runPolicyStateByRunID[route.runID]?.cleanupReceipt?.routeOwner?.runRouteBindings.withdraw(startup)
+            }
         }
         return completed.result
     }
 
-    private func finishCatalogList(incarnation: RunCatalogSocketIncarnation, runID: UUID?, needsRelist: Bool) async {
+    private func finishCatalogList(incarnation: MCPRunCatalogSocketIncarnation, runID: UUID?, needsRelist: Bool) async {
         if needsRelist, runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[incarnation.connectionID] == runID {
             await notifyToolListChanged(connectionID: incarnation.connectionID)
         }
     }
 
-    private func listToolsWithinScope(incarnation: RunCatalogSocketIncarnation, readinessDeadline: ContinuousClock.Instant?) async throws -> CompletedCatalogList {
+    private func listToolsWithinScope(incarnation: MCPRunCatalogSocketIncarnation, readinessDeadline: ContinuousClock.Instant?) async throws -> CompletedCatalogList {
         let connectionID = incarnation.connectionID
         let initialRunID = runIDByConnectionID[connectionID]
         connectionLog("Handling ListTools request for \(connectionID)")
         let clientIdentifier = clientIdentifier(forConnection: connectionID)
 
-        // Safety net: ensure tool catalog is ready before returning list.
-        // The primary readiness wait happens during handshake, but this catches edge cases.
+        // Handshake warmup is opportunistic; always prove readiness for this response.
         // Use ensureWindowBindingIfUnambiguous to treat nil as single-window fallback,
         // preventing failures for clients that call tools/list before explicit window selection.
         let windowID = await ensureWindowBindingIfUnambiguous(connectionID: connectionID, reason: "tools/list")
         guard runCatalogSocketIsCurrent(incarnation) else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let timeout = readinessDeadline.map { ContinuousClock.now.duration(to: $0) / Duration.seconds(1) } ?? Self.listReadinessTimeout
         guard timeout > 0 else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-        let isReady = await MCPToolCatalogReadiness.shared.awaitReady(windowID: windowID, timeout: timeout)
+        let startup = MCPStartupCatalog.current(for: incarnation, in: self)
+        let isReady = await MCPToolCatalogReadiness.shared.awaitReady(windowID: windowID, timeout: timeout, startup: startup)
         if readinessDeadline != nil { try Task.checkCancellation() }
         guard runCatalogSocketIsCurrent(incarnation) else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         guard isReady, readinessDeadline.map({ ContinuousClock.now < $0 }) ?? true else {
@@ -489,13 +504,16 @@ extension ServerNetworkManager {
         func listOwnerIsCurrent() -> Bool {
             runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[connectionID] == offerRunID
         }
-        let resolvedOfferRoute: AgentSessionLinkRunCatalogRouteToken? = if let offerRunID {
+        let resolvedOfferRoute: AgentSessionLinkRunCatalogRouteToken? = if let startup {
+            startup.route
+        } else if let offerRunID {
             await authoritativeRunCatalogRouteToken(for: offerRunID)
         } else {
             nil
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         // Earlier readiness and hydration hops completed before we sampled the catalog.
+        let firstList = offerRunID.map { runCatalogListSuccessByConnectionID[connectionID] != .init(socket: incarnation, runID: $0) } ?? false
         let catalogStartWatermark = offerRunID.map { currentOrInitializeRunCatalogCausalWatermark(for: $0) }
         let catalogStartProjectionRevision = offerRunID.map { runCatalogObservationByRunID[$0]?.projectionRevision ?? 0 }
         #if DEBUG
@@ -515,13 +533,13 @@ extension ServerNetworkManager {
             nil
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-        let (disabled, scopeExpiry) = await MainActor.run {
-            (
-                ToolAvailabilityStore.shared.effectiveDisabledTools,
-                offerRoute.flatMap {
-                    Self.runCatalogScopeOfferExpiry(grantedTo: $0.observerEndpoint.sessionID)
-                }
-            )
+        let disabled = startup?.disabled ?? ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
+        let scopeExpiry: Date? = if let startup {
+            startup.scopeExpiry
+        } else if let offerRoute {
+            await MainActor.run { Self.runCatalogScopeOfferExpiry(grantedTo: offerRoute.observerEndpoint.sessionID) }
+        } else {
+            nil
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let linkExpiry: Date? = if let endpoint = offerRoute?.observerEndpoint {
@@ -532,31 +550,27 @@ extension ServerNetworkManager {
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let offerExpiresAt = [scopeExpiry, linkExpiry].compactMap(\.self).min()
         // Sample expiry and revision barriers before any grant/role facts used for shaping.
-        let sessionLinkGrantSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
+        let sessionLinkGrantSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID, startup: startup)
         guard listOwnerIsCurrent(), resolvedOfferRoute == nil || sessionLinkGrantSnapshot?.routeToken == resolvedOfferRoute else {
             throw catalogSampleRejected("grant_snapshot", incarnation: incarnation, runID: offerRunID)
         }
         let policy = effectivePolicyState(for: connectionID)
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
-            restricted: policy.restricted,
-            additional: policy.additional.union(
-                sessionLinkGrantSnapshot?.additionalGrants ?? []
-            ),
-            taskLabelKind: policy.taskLabelKind,
-            allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
+            restricted: policy.restricted, additional: policy.additional.union(sessionLinkGrantSnapshot?.additionalGrants ?? []),
+            taskLabelKind: policy.taskLabelKind, allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
             hasExactAgentSessionLinkGrant: sessionLinkGrantSnapshot?.hasAnyActiveLink == true,
             canBecomeOverseer: sessionLinkGrantSnapshot?.canListBecomeOverseer == true,
             hasActivatedOverseer: sessionLinkGrantSnapshot?.hasActivatedOverseer == true
         )
         // The domain host owns canonical filtering; this app shell retains only
         // purpose-specific schema/description and client annotation projection.
-        let routeSupport = await resolvedRouteToolSupport(forConnection: connectionID, windowID: presentationWindowByConnection[connectionID] ?? windowID)
+        let routeSupport = await resolvedRouteToolSupport(
+            forConnection: connectionID, windowID: presentationWindowByConnection[connectionID] ?? windowID, startup: startup
+        )
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let advertisement = await domainHost.advertisedCatalog(
             MCPDomainCatalogAdvertisementRequest(
-                isGloballyEnabled: isEnabledState,
-                disabledToolNames: disabled,
-                policy: domainPolicy,
+                isGloballyEnabled: isEnabledState, disabledToolNames: disabled, policy: domainPolicy,
                 agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport,
                 hasActiveAgentRoute: isCurrentCatalogRouteToken(sessionLinkGrantSnapshot?.routeToken)
             )
@@ -576,29 +590,15 @@ extension ServerNetworkManager {
         tools.reserveCapacity(advertisement.definitions.count)
         for definition in advertisement.definitions {
             let schemaValue = try await cachedSchema(
-                for: definition.name,
-                schema: definition.inputSchema,
-                purpose: policy.purpose,
+                for: definition.name, schema: definition.inputSchema, purpose: policy.purpose,
                 agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport
             )
             guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-            let description = advertisedToolDescription(
-                for: definition.name,
-                baseDescription: definition.description,
-                purpose: policy.purpose
-            )
-
-            tools.append(
-                .init(
-                    name: definition.name,
-                    description: description,
-                    inputSchema: schemaValue,
-                    annotations: CodexMCPToolAnnotationProjection.project(
-                        definition.annotations.mcpAnnotations,
-                        clientIdentifier: clientIdentifier
-                    )
-                )
-            )
+            let description = advertisedToolDescription(for: definition.name, baseDescription: definition.description, purpose: policy.purpose)
+            tools.append(.init(
+                name: definition.name, description: description, inputSchema: schemaValue,
+                annotations: CodexMCPToolAnnotationProjection.project(definition.annotations.mcpAnnotations, clientIdentifier: clientIdentifier)
+            ))
         }
 
         #if DEBUG
@@ -617,18 +617,20 @@ extension ServerNetworkManager {
         let returnedSessionLinkPresence = tools.contains { $0.name == MCPWindowToolName.agentSessionLink }
         let qualifiedOfferExpiry = offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerExpiresAt : nil
         let completion = try await completeRunCatalogObservation(
-            connectionID: connectionID,
-            incarnation: incarnation,
+            connectionID: connectionID, incarnation: incarnation,
             initialRouteToken: sessionLinkGrantSnapshot?.routeToken,
             returnedSessionLinkPresence: returnedSessionLinkPresence,
             returnedSurface: AgentSessionLinkCatalogSurface.fingerprint(tools),
             returnedCatalog: Dictionary(grouping: tools, by: \.name),
             // Capture barriers and deadlines must belong to the exact route used for shaping.
             offerInputs: offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerInputs : nil,
-            offerExpiresAt: qualifiedOfferExpiry,
+            offerExpiresAt: qualifiedOfferExpiry, firstList: firstList,
             catalogStartWatermark: catalogStartWatermark,
-            catalogStartProjectionRevision: catalogStartProjectionRevision
+            catalogStartProjectionRevision: catalogStartProjectionRevision, startup: startup
         )
+        if let startup, await !(startup.hasActiveCatalog()) {
+            throw catalogSampleRejected("startup_registration", incarnation: incarnation, runID: offerRunID)
+        }
         #if DEBUG
             if completion.commitList != nil, let beforeCommit = debugBeforeCatalogResponseCommitForTesting {
                 debugBeforeCatalogResponseCommitForTesting = nil
@@ -637,13 +639,10 @@ extension ServerNetworkManager {
         #endif
         connectionLog("Returning \(tools.count) available tools for \(connectionID)")
         return CompletedCatalogList(
-            result: ListTools.Result(tools: tools),
-            completion: completion,
-            hydrated: hydrated,
-            runID: offerRunID,
-            shapingRoute: sessionLinkGrantSnapshot?.routeToken,
-            advertisementRevision: advertisementRevision,
-            offerExpiresAt: qualifiedOfferExpiry
+            startup: startup, firstListInputs: firstList ? offerInputs : nil,
+            result: ListTools.Result(tools: tools), completion: completion,
+            hydrated: hydrated, runID: offerRunID, shapingRoute: sessionLinkGrantSnapshot?.routeToken,
+            advertisementRevision: advertisementRevision, offerExpiresAt: qualifiedOfferExpiry
         )
     }
 
@@ -669,7 +668,7 @@ extension ServerNetworkManager {
                 ))
             }
         }
-        if self === Self.shared { await MainActor.run { ToolAvailabilityStore.shared.objectWillChange.send() } }
+        if self === Self.shared { await MainActor.run { ToolAvailabilityStore.shared.noteGlobalMCPEnabledChanged() } }
         for projection in invalidations {
             await deliverRunCatalogObservation(projection)
         }
@@ -677,26 +676,33 @@ extension ServerNetworkManager {
 
         let liveSockets = connections.keys.compactMap { runCatalogSocketIncarnation(for: $0) }
         for incarnation in liveSockets {
-            Task {
-                guard self.runCatalogSocketIsCurrent(incarnation), let manager = self.connections[incarnation.connectionID] else { return }
-                await manager.notifyToolListChanged()
-            }
+            enqueueToolListChangedNotification(for: incarnation, force: false)
         }
     }
 
     /// Notify every connected client that the advertised tool catalogue
     /// has changed (e.g. user enabled/disabled a tool in Settings).
     func broadcastToolListChanged() async {
-        connectionLog("Broadcasting ToolListChanged notification to all clients")
-        invalidateToolSchemaCache()
-        for runID in Array(runCatalogCausalWatermarkByRunID.keys) {
-            advanceRunCatalogCausalWatermark(for: runID)
+        await broadcastToolListChanged(affectedWindowIDs: nil)
+    }
+
+    func broadcastToolListChanged(affectedWindowIDs: Set<Int>?) async {
+        MCPToolListNotifications.broadcast(on: self, affectedWindowIDs: affectedWindowIDs)
+    }
+
+    func enqueueToolListChangedNotification(
+        for socket: MCPRunCatalogSocketIncarnation,
+        force: Bool,
+        completion: CheckedContinuation<Void, Never>? = nil
+    ) {
+        guard runCatalogSocketIsCurrent(socket) else {
+            completion?.resume()
+            return
         }
-        for connectionID in connections.keys {
-            guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { continue }
-            Task {
-                guard self.runCatalogSocketIsCurrent(incarnation) else { return }
-                await self.notifyToolListChanged(connectionID: connectionID)
+        toolListChangedDeliveries.enqueue(for: socket, force: force, completion: completion) {
+            Task { [weak self] in
+                guard let self else { return }
+                await MCPToolListNotifications.drain(socket, on: self)
             }
         }
     }

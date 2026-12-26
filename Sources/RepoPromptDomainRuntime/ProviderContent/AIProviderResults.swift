@@ -133,6 +133,8 @@ package struct AIStreamResult {
     package let reasoning: String? // optional reasoning content
     package let promptTokens: Int? // token usage
     package let completionTokens: Int? // token usage
+    package let cacheReadTokens: Int?
+    package let cacheCreationTokens: Int?
     package let cost: Double?
 
     // Tool-specific metadata (for type: "tool_call" or "tool_result")
@@ -158,13 +160,6 @@ package struct AIStreamResult {
     package let contentMessageID: String?
     /// Native transport proof attached only to an attributed Claude compact boundary.
     package var nativeCompactInputID: UUID?
-
-    package enum AntigravityQuietEvidence {
-        case idleStartEndTurn, sessionInfo
-    }
-
-    /// Raw ACP evidence; never synthesized from a projected or repaired tool row.
-    package var antigravityQuietEvidence: AntigravityQuietEvidence?
     package let claudeCompactEvidence: ClaudeCompactEvidence?
     /// Optional provider conversation cleanup handle, used for best-effort Oracle cleanup.
     package let cleanupHandle: ProviderConversationCleanupHandle?
@@ -177,6 +172,8 @@ package struct AIStreamResult {
         reasoning: String? = nil,
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil,
         toolName: String? = nil,
         toolArgs: String? = nil,
@@ -200,6 +197,8 @@ package struct AIStreamResult {
         self.reasoning = reasoning
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.cost = cost
         self.toolName = toolName
         self.toolArgs = toolArgs
@@ -229,6 +228,8 @@ package struct AICompletionResult {
     package let text: String
     package let promptTokens: Int?
     package let completionTokens: Int?
+    package let cacheReadTokens: Int?
+    package let cacheCreationTokens: Int?
     package let cost: Double?
     package let completionOutcome: AIProviderCompletionOutcome
 
@@ -236,12 +237,16 @@ package struct AICompletionResult {
         text: String,
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil,
         completionOutcome: AIProviderCompletionOutcome = .completed
     ) {
         self.text = text
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.cost = cost
         self.completionOutcome = completionOutcome
     }
@@ -249,17 +254,37 @@ package struct AICompletionResult {
 
 /// Groups all token-usage info so we can extend it later.
 public struct ChatTokenInfo: Codable, Equatable, Sendable {
+    package var hasUsage: Bool {
+        promptTokens != nil || completionTokens != nil || cacheReadTokens != nil || cacheCreationTokens != nil || cost != nil
+    }
+
+    package func updating(with result: AIStreamResult) -> Self {
+        Self(
+            promptTokens: result.promptTokens ?? promptTokens,
+            completionTokens: result.completionTokens ?? completionTokens,
+            cacheReadTokens: result.cacheReadTokens ?? cacheReadTokens,
+            cacheCreationTokens: result.cacheCreationTokens ?? cacheCreationTokens,
+            cost: result.cost ?? cost
+        )
+    }
+
     public let promptTokens: Int?
     public let completionTokens: Int?
+    public let cacheReadTokens: Int?
+    public let cacheCreationTokens: Int?
     public let cost: Double?
 
     public init(
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil
     ) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.cost = cost
     }
 }

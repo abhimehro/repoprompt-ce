@@ -1,10 +1,11 @@
 import AppKit
-import Combine
+import Observation
 import RepoPromptDomainRuntime
 import SwiftUI
 
 @MainActor
-final class AppOversightConfirmation: ObservableObject {
+@Observable
+final class AppOversightConfirmation {
     typealias Operation = AgentOversightDeepLinkOperation
     typealias Candidate = AgentSessionLinkEndpointCandidate
     typealias Endpoint = DomainAgentSessionLinkEndpointIdentity
@@ -46,23 +47,24 @@ final class AppOversightConfirmation: ObservableObject {
         }
     }
 
-    @Published private(set) var rows: [Row] = []
-    @Published private(set) var requestID = UUID()
-    @Published private(set) var applying = false
-    private let resolve: (Set<UUID>, Bool) -> [UUID: [Candidate]]
-    private let workspaceName: (Candidate) -> String?
-    private let authority: DomainAgentSessionLinkAuthority
-    private let bridge: AgentSessionLinkRuntimeBridge
-    private lazy var panel: NSPanel = makePanel()
-    private var pendingPreview: (operations: [Operation], showPanel: Bool)?
+    private(set) var rows: [Row] = []
+    private(set) var requestID = UUID()
+    private(set) var applying = false
+    @ObservationIgnored private let resolve: (Set<UUID>, Bool) -> [UUID: [Candidate]]
+    @ObservationIgnored private let workspaceName: (Candidate) -> String?
+    @ObservationIgnored private let authority: DomainAgentSessionLinkAuthority
+    @ObservationIgnored private let bridge: AgentSessionLinkRuntimeBridge
+    @ObservationIgnored private lazy var panel: NSPanel = makePanel()
+    @ObservationIgnored private var pendingPreview: (operations: [Operation], showPanel: Bool)?
 
     convenience init(manager: WindowStatesManager) {
+        let workspaceName: (Candidate) -> String? = { candidate in
+            guard let window = manager.modelRoutingWindow(withID: candidate.windowID) else { return nil }
+            return window.workspaceManager.workspace(withID: candidate.workspaceID)?.name
+        }
         self.init(
-            resolve: { manager.agentSessionLinkCandidates(forSessionIDs: $0, includeLocation: $1) },
-            workspaceName: { candidate in
-                manager.modelRoutingWindow(withID: candidate.windowID)?
-                    .workspaceManager.workspace(withID: candidate.workspaceID)?.name
-            },
+            resolve: { manager.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: $0, includeLocation: $1) },
+            workspaceName: workspaceName,
             authority: AgentSessionLinkRuntimeBridge.sharedLinkAuthority,
             bridge: AgentSessionLinkRuntimeBridge.shared
         )
@@ -203,7 +205,7 @@ final class AppOversightConfirmation: ObservableObject {
 }
 
 private struct AppOversightConfirmationView: View {
-    @ObservedObject var model: AppOversightConfirmation
+    let model: AppOversightConfirmation
     let dismiss: () -> Void
 
     var body: some View {

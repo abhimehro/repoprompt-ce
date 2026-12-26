@@ -1,9 +1,10 @@
 import AppKit
-import Combine
+import Observation
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 // SEARCH-HELPER: provider usage limits settings UI, account quota section, observe-only,
@@ -78,10 +79,11 @@ struct ProviderUsageDiagnosticsToggle {
 
 /// User-confirmed setup only. Preparing files is not collection and cannot certify readiness.
 @MainActor
-final class ClaudeUsageSetupAction: ObservableObject {
-    @Published var script: URL?
-    @Published var error: String?
-    @Published private(set) var isOpening = false
+@Observable
+final class ClaudeUsageSetupAction {
+    var script: URL?
+    var error: String?
+    private(set) var isOpening = false
 
     var manualCommand: String? {
         script.map { "/bin/zsh '" + $0.path.replacingOccurrences(of: "'", with: "'\\''") + "'" }
@@ -132,9 +134,9 @@ struct ProviderUsageQuotaSection: View {
     @State private var showsConsent = false
     @State private var showsDetails = false
     @State private var showsSetup = false
-    @StateObject private var setup = ClaudeUsageSetupAction()
-    @ObservedObject private var store: ProviderQuotaUIStore
-    @ObservedObject private var settingsStore = GlobalSettingsStore.shared
+    @State private var setup = ClaudeUsageSetupAction()
+    private let store: ProviderQuotaUIStore
+    private let settingsStore = GlobalSettingsStore.shared
 
     @MainActor
     init(
@@ -150,7 +152,7 @@ struct ProviderUsageQuotaSection: View {
         if let store {
             resolvedStore = store
         } else {
-            guard let runtime = SettingsProviderRuntimeAccess.current else {
+            guard let runtime = SettingsProviderRuntimeAccess.quota else {
                 preconditionFailure("SettingsProviderRuntimeAccess must be wired before presenting ProviderUsageQuotaSection without an explicit store")
             }
             resolvedStore = switch provider {
@@ -159,7 +161,7 @@ struct ProviderUsageQuotaSection: View {
             case .antigravity: runtime.antigravityQuotaUI
             }
         }
-        _store = ObservedObject(wrappedValue: resolvedStore)
+        self.store = resolvedStore
     }
 
     var body: some View {
@@ -229,7 +231,7 @@ struct ProviderUsageQuotaSection: View {
         .onAppear {
             if provider == .claude {
                 // Resolved once per appearance, never from the body.
-                claudeProfileID = SettingsProviderRuntimeAccess.current?.currentClaudeUsageProfileID
+                claudeProfileID = SettingsProviderRuntimeAccess.claudeUsage?.currentClaudeUsageProfileID
             }
             store.activate(surfaceID: surfaceID)
         }
@@ -325,8 +327,8 @@ struct ProviderUsageQuotaSection: View {
                     message: "Refresh briefly starts your installed agy in a temporary folder. The CLI can load its normal global configuration and contact Google. RepoPrompt does not read login credentials, send prompts, or change your CLI settings. Nothing runs automatically.",
                     confirmTitle: "Connect Antigravity usage"
                 ),
-                activateSource: { SettingsProviderRuntimeAccess.current?.applyAntigravityUsageEnabled(true) },
-                deactivateSource: { SettingsProviderRuntimeAccess.current?.applyAntigravityUsageEnabled(false) },
+                activateSource: { SettingsProviderRuntimeAccess.quota?.applyAntigravityUsageEnabled(true) },
+                deactivateSource: { SettingsProviderRuntimeAccess.quota?.applyAntigravityUsageEnabled(false) },
                 diagnosticsToggle: nil
             )
         case .claude:
@@ -347,11 +349,11 @@ struct ProviderUsageQuotaSection: View {
                     currentProfileID: claudeProfileID
                 ),
                 consent: ProviderUsageSectionConfiguration.claudeConsent,
-                activateSource: { SettingsProviderRuntimeAccess.current?.connectClaudeUsage(startReading: false) },
+                activateSource: { SettingsProviderRuntimeAccess.claudeUsage?.connectClaudeUsage(startReading: false) },
                 deactivateSource: {
                     setup.script = nil
                     setup.error = nil
-                    SettingsProviderRuntimeAccess.current?.disconnectClaudeUsage()
+                    SettingsProviderRuntimeAccess.claudeUsage?.disconnectClaudeUsage()
                 },
                 diagnosticsToggle: ProviderUsageDiagnosticsToggle(
                     title: "Record rate-limit events from Claude runs (diagnostics)",
@@ -364,14 +366,14 @@ struct ProviderUsageQuotaSection: View {
                     )
                 ),
                 prepareSetup: {
-                    guard let runtime = SettingsProviderRuntimeAccess.current else {
+                    guard let runtime = SettingsProviderRuntimeAccess.claudeUsage else {
                         throw ProviderQuotaReadError.needsConsent
                     }
                     return try await runtime.prepareClaudeUsageSetup()
                 },
                 setupRequired: settingsStore.claudeCLIUsageGrant()?.isReady == false,
                 completeSetup: {
-                    guard let runtime = SettingsProviderRuntimeAccess.current else {
+                    guard let runtime = SettingsProviderRuntimeAccess.claudeUsage else {
                         throw ProviderQuotaReadError.needsConsent
                     }
                     try await runtime.completeClaudeUsageSetup()

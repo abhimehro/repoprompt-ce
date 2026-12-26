@@ -141,7 +141,7 @@ extension AgentSessionHandoffRuntime {
         else { return false }
         defer { links.releaseComposerSubmitClaim(claim) }
         guard let command = claim.command, links.composerSubmitClaimIsCurrent(claim) else { return false }
-        let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        let readiness = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: command.isCurrent, isClosing: false,
             ignoresComposerSubmissionInFlight: true
         )
@@ -220,6 +220,8 @@ extension AgentSessionHandoffRuntime {
         let codexID: String?
         let rollout: String?
         let codexInstructionMode: CodexThreadInstructionMode?
+        let codexContextWindowSelectionRaw: String?
+        let codexWindowResumeThreadID: String?
         let codexModel: String?
         let codexEffort: String?
         let computerUseActivation: CodexComputerUseActivation?
@@ -238,6 +240,8 @@ extension AgentSessionHandoffRuntime {
             codexID = session.codexConversationID
             rollout = session.codexRolloutPath
             codexInstructionMode = session.codexInstructionMode
+            codexContextWindowSelectionRaw = session.codexContextWindowSelectionRaw
+            codexWindowResumeThreadID = session.codexWindowResumeThreadID
             codexModel = session.codexModel
             codexEffort = session.codexReasoningEffort
             computerUseActivation = session.pendingCodexComputerUseActivation
@@ -256,6 +260,8 @@ extension AgentSessionHandoffRuntime {
             session.codexConversationID = codexID
             session.codexRolloutPath = rollout
             session.codexInstructionMode = codexInstructionMode
+            session.codexContextWindowSelectionRaw = codexContextWindowSelectionRaw
+            session.codexWindowResumeThreadID = codexWindowResumeThreadID
             session.codexModel = codexModel
             session.codexReasoningEffort = codexEffort
             session.pendingCodexComputerUseActivation = computerUseActivation

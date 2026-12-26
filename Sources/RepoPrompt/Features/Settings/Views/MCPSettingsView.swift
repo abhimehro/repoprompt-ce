@@ -4,15 +4,15 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 struct MCPSettingsView: View {
-    @ObservedObject var vm: MCPServerViewModel
-    @ObservedObject var promptVM: PromptViewModel
+    let vm: MCPServerViewModel
+    let promptVM: PromptViewModel
     let windowID: Int
     var onNavigate: ((SettingsTab) -> Void)?
     var closeAction: (() -> Void)?
 
     /// Scalar MCP preferences flow through GlobalSettingsStore so the JSON
     /// document stays authoritative.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     /// `showModelPresets` and `mcpTemporarilyDisablePresets` back read sites
     /// (onChange, if-checks) in addition to their Toggle bindings below.
@@ -71,11 +71,8 @@ struct MCPSettingsView: View {
     @State private var feedbackIsError = false
     @State private var feedbackDismissTask: Task<Void, Never>?
 
-    @ObservedObject private var toolStore = ToolAvailabilityStore.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    private let toolStore = ToolAvailabilityStore.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var activeToolCount: Int = 0
     @State private var didCancelTool = false

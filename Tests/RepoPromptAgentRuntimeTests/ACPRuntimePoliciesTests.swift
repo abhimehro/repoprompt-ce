@@ -56,6 +56,27 @@ final class ACPRuntimePoliciesTests: XCTestCase {
         }
     }
 
+    func testConfigurationChecksResumeOnCallingActor() async throws {
+        actor Owner {
+            private var checks = 0
+
+            func run() async throws -> Int {
+                let completed = try await ACPExecutionPolicy.performConfigurationSequenceIfCurrent(
+                    isCurrent: {
+                        self.preconditionIsolated()
+                        self.checks += 1
+                        return true
+                    },
+                    operations: [{ await Task.yield() }]
+                )
+                XCTAssertTrue(completed)
+                return checks
+            }
+        }
+        let checks = try await Owner().run()
+        XCTAssertEqual(checks, 2)
+    }
+
     @MainActor
     func testPerformConfigurationSequenceStopsOnStaleOrInterrupt() async throws {
         var current = true
@@ -140,17 +161,8 @@ final class ACPRuntimePoliciesTests: XCTestCase {
         state.removeProviderPlaceholderInvocation(providerID, tabID: tabID)
         XCTAssertFalse(state.isProviderPlaceholderInvocation(providerID, tabID: tabID))
 
-        // Antigravity self_noop qualification and one-shot row accounting.
-        let rowID = UUID()
-        state.recordQualifiedAntigravitySelfNoop(providerID, tabID: tabID)
-        XCTAssertEqual(state.qualifiedAntigravitySelfNoopIDs(for: tabID), [providerID])
-        XCTAssertTrue(state.claimAccountedAntigravitySelfNoopRow(rowID, tabID: tabID))
-        XCTAssertFalse(state.claimAccountedAntigravitySelfNoopRow(rowID, tabID: tabID))
-
         state.reset(for: tabID)
         XCTAssertNil(state.providerInvocation(forTrackerInvocationID: trackerID, tabID: tabID))
-        XCTAssertTrue(state.qualifiedAntigravitySelfNoopIDs(for: tabID).isEmpty)
-        XCTAssertTrue(state.claimAccountedAntigravitySelfNoopRow(rowID, tabID: tabID))
     }
 
     func testToolCorrelationPredicatesAndContextUsageSnapshot() throws {
@@ -159,22 +171,6 @@ final class ACPRuntimePoliciesTests: XCTestCase {
         XCTAssertFalse(ACPToolCorrelationState.isPlaceholderToolArgs(#"{"path":"a.swift"}"#))
         XCTAssertTrue(ACPToolCorrelationState.isToolSummaryOnly(#"{"toolSummary":"Running"}"#))
         XCTAssertFalse(ACPToolCorrelationState.isToolSummaryOnly(#"{"toolSummary":"Running","extra":1}"#))
-        XCTAssertEqual(
-            ACPToolCorrelationState.normalizedProviderToolName(
-                "mcp_RepoPrompt_self_noop",
-                agent: .antigravity,
-                serverName: "RepoPrompt"
-            ),
-            "mcp__RepoPrompt__self_noop"
-        )
-        XCTAssertEqual(
-            ACPToolCorrelationState.normalizedProviderToolName(
-                "mcp_RepoPrompt_self_noop",
-                agent: .claudeCode,
-                serverName: "RepoPrompt"
-            ),
-            "mcp_RepoPrompt_self_noop"
-        )
 
         XCTAssertNil(ContextUsageSnapshot.fromAgentContextUsage(nil, source: .codexNativeUsage, confidence: .exact))
         let snapshot = try XCTUnwrap(ContextUsageSnapshot.fromAgentContextUsage(

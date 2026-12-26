@@ -9,8 +9,6 @@ extension AgentSessionLinkExecutionRuntime {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkStopRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        queueHasCommittedDrain: @escaping @MainActor () -> Bool,
-        withdrawInbound: @escaping @MainActor () -> Bool,
         commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome,
         teardownDeadlineSeconds: TimeInterval = 30,
         auditDeadlineSeconds: TimeInterval = 5,
@@ -31,13 +29,12 @@ extension AgentSessionLinkExecutionRuntime {
         else {
             return .blocked(.targetLoading)
         }
-        let initial = Self.agentSessionLinkDeliveryReadinessSnapshot(
+        let initial = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         if case let .blocked(failure) = AgentSessionLinkStopAdmission.classify(initial) {
             return .blocked(failure)
         }
-        if queueHasCommittedDrain() { return .blocked(.targetBusy) }
 
         let commit = await commitAuthorization()
         guard commit == .committed else { return .blocked(commit.refusal) }
@@ -48,12 +45,11 @@ extension AgentSessionLinkExecutionRuntime {
               liveness().permitsDelivery,
               writer.scope.mcp.settledSession(for: writer) === session
         else { return .blocked(.endpointInvalidated) }
-        let snapshot = Self.agentSessionLinkDeliveryReadinessSnapshot(
+        let snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         let selection = AgentSessionLinkStopAdmission.classify(snapshot)
         if case let .blocked(failure) = selection { return .blocked(failure) }
-        if queueHasCommittedDrain() { return .blocked(.targetBusy) }
         guard let binding = session.persistentSessionBindingIdentity else { return .blocked(.targetBusy) }
         let oracleHadWork = session.oracleBackgroundOwner.map { OracleBackgroundInvocationRegistry.shared.hasLiveOwner($0) } ?? false
         var oracleDrained = !oracleHadWork
@@ -72,7 +68,6 @@ extension AgentSessionLinkExecutionRuntime {
         if selection == .activeRun, session.activeRunOwnership == nil || session.runID == nil {
             return .blocked(.targetBusy)
         }
-        guard withdrawInbound() else { return .blocked(.targetBusy) }
 
         let pendingComposerStart = selection == .pendingStart ? session.composerStartCancellation : nil
         let admission = AgentRunCancellationAdmission(

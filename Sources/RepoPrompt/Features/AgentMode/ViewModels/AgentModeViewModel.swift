@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import Observation
 import OSLog
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
@@ -23,7 +24,9 @@ import SwiftUI
 
 /// View model for Agent mode - manages per-tab agent chat sessions with long-running agent interactions
 @MainActor
-final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownParticipant {
+@Observable
+final class AgentModeViewModel: CodexManagedSessionShutdownParticipant {
+    let events = AgentModeEventBus()
     nonisolated static func steeringDebugLog(_ message: @autoclosure () -> String) {
         #if DEBUG
             guard UserDefaults.standard.bool(forKey: "enableSteeringDebugLogging") else { return }
@@ -63,34 +66,30 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     typealias CodexAgentRunWaitQuery = CodexAgentModeCoordinator.ActiveAgentRunWaitQuery
     typealias CodexAgentRunWaitDrain = AgentSessionRuntimeHost.CodexAgentRunWaitDrain
 
-    // MARK: - Published Session Proxies
+    // MARK: - Observed Session Proxies
 
-    @Published var activeTranscriptPresentation: AgentTranscriptPresentationSnapshot = .empty {
-        didSet {
-            // Hydration/performance can change without a revision, including during batched sync.
-            if let tabID = activeTranscriptPresentation.tabID {
-                sessions[tabID]?.quietTranscriptDisplayCache = nil
-            }
-            guard !isActiveUISyncSuppressed else { return }
-            syncTranscriptUIState()
-        }
-    }
-
-    @Published var activeTranscriptFollowBindingState: ActiveTranscriptFollowBindingState = .init() {
+    var activeTranscriptPresentation: AgentTranscriptPresentationSnapshot = .empty {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncTranscriptUIState()
         }
     }
 
-    @Published var activeSessionLoadInProgressTabID: UUID? {
+    var activeTranscriptFollowBindingState: ActiveTranscriptFollowBindingState = .init() {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncTranscriptUIState()
         }
     }
 
-    @Published var activeBashLiveExecutionByItemID: [UUID: BashLiveExecutionState] = [:] {
+    var activeSessionLoadInProgressTabID: UUID? {
+        didSet {
+            guard !isActiveUISyncSuppressed else { return }
+            syncTranscriptUIState()
+        }
+    }
+
+    var activeBashLiveExecutionByItemID: [UUID: BashLiveExecutionState] = [:] {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncTranscriptUIState()
@@ -98,7 +97,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func syncTranscriptUIState() {
-        if prepareQuietTranscriptDisplay() { ui.transcript.update(makeTranscriptUISnapshot()) }
+        ui.transcript.update(makeTranscriptUISnapshot())
         // The same publication point reports the initial selected restoration to the sidebar join and
         // propagates owner-pending transitions to the sidebar projection (§5.3/§5.5).
         synchronizeSidebarRestoreSelectedSide()
@@ -109,8 +108,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    private(set) var sessionActivationGeneration: Int = 0
-    var workspaceSwitchInFlight = false
+    @ObservationIgnored private(set) var sessionActivationGeneration: Int = 0
+    @ObservationIgnored var workspaceSwitchInFlight = false
 
     func advanceSessionActivationGeneration() -> Int {
         sessionActivationGeneration &+= 1
@@ -170,7 +169,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// Run state for the active tab
-    var runState: AgentSessionRunState = .idle {
+    @ObservationIgnored var runState: AgentSessionRunState = .idle {
         didSet {
             guard runState != oldValue else { return }
             guard !isActiveUISyncSuppressed else { return }
@@ -182,7 +181,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    var runningStatusText: String? {
+    @ObservationIgnored var runningStatusText: String? {
         didSet {
             guard runningStatusText != oldValue else { return }
             guard !isActiveUISyncSuppressed else { return }
@@ -190,7 +189,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    var activeAgentRunStartedAt: Date? {
+    @ObservationIgnored var activeAgentRunStartedAt: Date? {
         didSet {
             guard activeAgentRunStartedAt != oldValue else { return }
             guard !isActiveUISyncSuppressed else { return }
@@ -209,7 +208,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// Prompt shown while waiting
-    var waitingPrompt: String? {
+    @ObservationIgnored var waitingPrompt: String? {
         didSet {
             guard waitingPrompt != oldValue else { return }
             guard !isActiveUISyncSuppressed else { return }
@@ -218,55 +217,55 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// Pending structured ask_user interaction from the agent
-    var pendingAskUser: AgentAskUserPendingState? {
+    @ObservationIgnored var pendingAskUser: AgentAskUserPendingState? {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncRunInteractionUIState()
         }
     }
 
-    var pendingApproval: AgentApprovalRequest? {
+    @ObservationIgnored var pendingApproval: AgentApprovalRequest? {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncRunInteractionUIState()
         }
     }
 
-    var pendingPermissionsRequest: AgentPermissionsRequest? {
+    @ObservationIgnored var pendingPermissionsRequest: AgentPermissionsRequest? {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncRunInteractionUIState()
         }
     }
 
-    var pendingMCPElicitationRequest: AgentMCPElicitationRequest? {
+    @ObservationIgnored var pendingMCPElicitationRequest: AgentMCPElicitationRequest? {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncRunInteractionUIState()
         }
     }
 
-    var pendingApplyEditsReview: PendingApplyEditsReview? {
+    @ObservationIgnored var pendingApplyEditsReview: PendingApplyEditsReview? {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncRunInteractionUIState()
         }
     }
 
-    var pendingWorktreeMergeReview: PendingWorktreeMergeReview? {
+    @ObservationIgnored var pendingWorktreeMergeReview: PendingWorktreeMergeReview? {
         didSet {
             guard !isActiveUISyncSuppressed else { return }
             syncRunInteractionUIState()
         }
     }
 
-    var autoEditEnabled: Bool = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
-    var activePermissionChromeState: ActivePermissionChromeState = .userConfigured
-    var activeProviderControlsBinding: AgentProviderControlsBinding?
-    var autoEditPermissionGuidance: AutoEditPermissionGuidance?
+    @ObservationIgnored var autoEditEnabled: Bool = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+    @ObservationIgnored var activePermissionChromeState: ActivePermissionChromeState = .userConfigured
+    @ObservationIgnored var activeProviderControlsBinding: AgentProviderControlsBinding?
+    @ObservationIgnored var autoEditPermissionGuidance: AutoEditPermissionGuidance?
 
     /// Context usage for the active tab
-    var contextUsage: AgentContextUsage? {
+    @ObservationIgnored var contextUsage: AgentContextUsage? {
         didSet {
             guard contextUsage != oldValue else { return }
             guard !isActiveUISyncSuppressed else { return }
@@ -274,23 +273,37 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    var contextUsageSnapshot: ContextUsageSnapshot?
-    @Published var pendingFileAttachments: [AgentFileAttachment] = []
-    @Published var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
-    @Published var draftRestorationEvent: DraftRestorationEvent? = nil
-    @Published var codexDynamicModels: [CodexAppServerClient.RemoteModel] = []
+    @ObservationIgnored var contextUsageSnapshot: ContextUsageSnapshot?
+    var pendingFileAttachments: [AgentFileAttachment] = []
+    var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
+    var draftRestorationEvent: DraftRestorationEvent?
+    var codexDynamicModels: [CodexAppServerClient.RemoteModel] = [] {
+        didSet {
+            events.sendStateChange()
+        }
+    }
+
     /// Pre-computed collapsed Codex model options. Rebuilt whenever `codexDynamicModels`
     /// changes so the expensive collapse/regex work never runs on the SwiftUI render path.
-    var cachedCollapsedCodexOptions: [AgentModelOption] = []
-    @Published var acpDynamicModelRevision: Int = 0
-    @Published var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none)
+    @ObservationIgnored var cachedCollapsedCodexOptions: [AgentModelOption] = []
+    var acpDynamicModelRevision: Int = 0 {
+        didSet {
+            events.sendStateChange()
+        }
+    }
+
+    var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none) {
+        didSet {
+            events.sendStateChange()
+        }
+    }
 
     /// Selected workflow for the active tab
-    var selectedWorkflow: AgentWorkflowDefinition?
+    @ObservationIgnored var selectedWorkflow: AgentWorkflowDefinition?
 
     /// When true, the first message in a new chat will ask the agent to interview
     /// the user with 2–3 clarifying questions before starting work.
-    var interviewFirst: Bool = false {
+    @ObservationIgnored var interviewFirst: Bool = false {
         didSet {
             guard interviewFirst != oldValue else { return }
             ui.statusPills.update(makeStatusPillsSnapshot())
@@ -300,37 +313,38 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     static let lastUsedAgentKey = "agentMode.lastUsedAgent"
     static let lastUsedModelsByAgentKey = "agentMode.lastUsedModelsByAgent"
 
-    @Published var providerSwitchPreview: ProviderSwitchPreview?
+    var providerSwitchPreview: ProviderSwitchPreview?
     var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation? {
         runtimeSessionStore.handoff.providerSwitchMutation
     }
 
-    @Published var providerSwitchBackgroundOutcome: ProviderSwitchBackgroundOutcome?
+    var providerSwitchBackgroundOutcome: ProviderSwitchBackgroundOutcome?
     #if DEBUG
-        var test_providerSwitchRetirement: (@MainActor (TabSession) async -> Void)?
-        var test_beforeExactStashWorktreeRelease: (@MainActor (UUID) async -> Void)?
+        @ObservationIgnored var test_providerSwitchRetirement: (@MainActor (TabSession) async -> Void)?
+        @ObservationIgnored var test_beforeExactStashWorktreeRelease: (@MainActor (UUID) async -> Void)?
         var test_providerSwitchSkillCatalog: AgentSkillCatalog {
             skillCatalog
         }
 
-        var test_providerSwitchIdleProbe: (@MainActor (TabSession) async throws -> Void)?
-        var test_providerSwitchDeadlineGates: [ProviderSwitchDeadline: @Sendable () async -> Void] = [:]
-        var test_providerSwitchGeneration: (@MainActor (TabSession, UUID, String) async -> Void)?
-        var test_providerSwitchGenerationStart: (@MainActor (TabSession, String, AgentRunStartOutcomeRecorder) async -> Void)?
-        var test_providerSwitchGenerationRebuildDidFinish: (@MainActor () -> Void)?
-        var test_providerSwitchBeforeSave: (@MainActor (TabSession) -> Void)?
-        var test_providerSwitchStart: (@MainActor (TabSession, String, String) async -> Void)?
-        var test_beforeProviderSwitchScheduledAdmission: (@MainActor (TabSession) async -> Void)?
-        var test_afterExplicitTaggedFilePreparation: (@MainActor (TabSession) async -> Void)?
-        var test_beforeProviderSwitchPreviewRefresh: (@MainActor (TabSession) async -> Void)?
-        var test_providerSwitchForceStop: (@MainActor (TabSession) async -> Void)?
-        var test_providerSwitchStopDeadlineSeconds: TimeInterval = AgentRunStopState.managedStopDeadlineSeconds
+        @ObservationIgnored var test_providerSwitchIdleProbe: (@MainActor (TabSession) async throws -> Void)?
+        @ObservationIgnored var test_providerSwitchDeadlineGates: [ProviderSwitchDeadline: @Sendable () async -> Void] = [:]
+        @ObservationIgnored var test_providerSwitchGeneration: (@MainActor (TabSession, UUID, String) async -> Void)?
+        @ObservationIgnored var test_providerSwitchGenerationStart: (@MainActor (TabSession, String, AgentRunStartOutcomeRecorder) async -> Void)?
+        @ObservationIgnored var test_providerSwitchGenerationRebuildDidFinish: (@MainActor () -> Void)?
+        @ObservationIgnored var test_providerSwitchBeforeSave: (@MainActor (TabSession) -> Void)?
+        @ObservationIgnored var test_providerSwitchStart: (@MainActor (TabSession, String, String) async -> Void)?
+        @ObservationIgnored var test_beforeProviderSwitchScheduledAdmission: (@MainActor (TabSession) async -> Void)?
+        @ObservationIgnored var test_afterExplicitTaggedFilePreparation: (@MainActor (TabSession) async -> Void)?
+        @ObservationIgnored var test_beforeProviderSwitchPreviewRefresh: (@MainActor (TabSession) async -> Void)?
+        @ObservationIgnored var test_providerSwitchForceStop: (@MainActor (TabSession) async -> Void)?
+        @ObservationIgnored var test_providerSwitchStopDeadlineSeconds: TimeInterval = AgentRunStopState.managedStopDeadlineSeconds
     #endif
 
     /// Selected agent kind
-    @Published var selectedAgent: AgentProviderKind = .claudeCode {
+    var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue, !isRestoringState else { return }
+            events.sendStateChange()
             if let session = activeSession,
                !canSelectAgent(selectedAgent, for: session)
             {
@@ -370,9 +384,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// Selected model
-    @Published var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
+    var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
         didSet {
             guard selectedModelRaw != oldValue, !isRestoringState else { return }
+            events.sendStateChange()
             if let session = activeSession,
                !canSelectModel(selectedModelRaw, for: session)
             {
@@ -408,9 +423,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    @Published var selectedReasoningEffortRaw: String? = nil {
+    var selectedReasoningEffortRaw: String? {
         didSet {
             guard selectedReasoningEffortRaw != oldValue, !isRestoringState else { return }
+            events.sendStateChange()
             defer {
                 syncComposerUIState()
                 ui.statusPills.update(makeStatusPillsSnapshot())
@@ -511,7 +527,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     typealias CanonicalWorkspaceHostPreparation = @MainActor (
         WorkspaceModel, SessionIndexOwner, AgentWorkspaceSessionIndexStore
     ) async throws -> AgentSessionRuntimeHost
-    var canonicalWorkspaceHostPreparation: CanonicalWorkspaceHostPreparation?
+    @ObservationIgnored var canonicalWorkspaceHostPreparation: CanonicalWorkspaceHostPreparation?
 
     var runtimeSessionStore: AgentSessionRuntimeStore.Scope {
         runtimeHost.scope
@@ -521,17 +537,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeSessionStore === scope
     }
 
-    var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
+    @ObservationIgnored var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
     var sessions: [UUID: TabSession] {
         runtimeSessionStore.sessions
     }
 
+    /// Observation-tracked lookup for views that specifically need to react to session install/removal.
+    func observedSession(for tabID: UUID) -> TabSession? {
+        runtimeSessionStore.observation[tabID]
+    }
+
     private func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, _ mutate: () -> Void) {
         let previous = runtimeSessionStore.sessions
-        // Preserve @Published's will-change ordering without a second stored dictionary.
-        if publishWillChange {
-            objectWillChange.send()
-        }
+        if publishWillChange { events.sendSessionsWillChange() }
         mutate()
         // Reset the presentation for the requested removal even while its writer drains.
         if let shouldClearDisclosure {
@@ -540,7 +558,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
         synchronizeRunPresentationAttachments(previous: previous)
-        rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
+        rebuildAgentSessionLinkSubagentCensus()
         syncSidebarUIState(refresh: true, reason: .sessionList)
         // One eager revocation hook covering every live-session removal path (tab close, stash,
         // delete, MCP control teardown) instead of five separate call sites that could drift.
@@ -578,17 +596,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// Passive board census, rebuilt once when a source changes rather than once per target.
-    var agentSessionLinkSubagentCensus = AgentSessionLinkSubagentCensus(persisted: [], index: [], live: [])
-    var agentSessionLinkCensusWorkspaceID: UUID?
-    var agentSessionLinkPersistedSubagentMeta: [AgentSessionMeta] = []
-    var agentSessionLinkPersistedSubagentWorkspaceID: UUID?
-    var agentSessionLinkSubagentRefreshGeneration: UInt64 = 0
-    var agentSessionLinkChildRunSubscriptions: [UUID: AnyCancellable] = [:]
+    @ObservationIgnored var agentSessionLinkSubagentCensus = AgentSessionLinkSubagentCensus(persisted: [], index: [], live: [])
+    @ObservationIgnored var agentSessionLinkCensusWorkspace: AgentSessionWorkspaceDescriptor?
+    @ObservationIgnored var agentSessionLinkCensusMetadata = AgentSessionLinkCensusMetadata()
+    @ObservationIgnored var agentSessionLinkSubagentRefreshGeneration: UInt64 = 0
 
     /// Cache-first durable child metadata for the lane-board census: the in-memory metadata index, or
     /// one index-file read on a cold cache. Never backfills or reconciles; `nil` means unavailable.
     /// Replaceable in tests.
-    var agentSessionLinkPersistedSubagentMetaLoader: @MainActor (WorkspaceModel) async -> [AgentSessionMeta]? = { workspace in
+    @ObservationIgnored var agentSessionLinkPersistedSubagentMetaLoader: @MainActor (WorkspaceModel) async -> [AgentSessionMeta]? = { workspace in
         guard let result = try? await AgentSessionDataService.shared.fastMetadataRecordsIfAvailable(for: workspace)
         else { return nil }
         return result.records.map { $0.agentSessionMeta() }
@@ -596,7 +612,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     let agentSessionLinkSubagentCensusChanged = PassthroughSubject<Set<UUID>, Never>()
 
-    var provisionalParentSessionIDBySessionID: [UUID: UUID] = [:]
+    @ObservationIgnored var provisionalParentSessionIDBySessionID: [UUID: UUID] = [:]
 
     private typealias AgentRunOracleReviewKey = AgentSessionMCPRuntime.AgentRunOracleReviewKey
 
@@ -638,7 +654,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     static let sessionSidebarPageSize = 15
     static let sessionSidebarArchivedPageSize = 20
-    @Published var sessionSidebarSearchText: String = "" {
+    var sessionSidebarSearchText: String = "" {
         didSet {
             guard sessionSidebarSearchText != oldValue else { return }
             guard sessionSidebarVisibleSessionCount != Self.sessionSidebarPageSize else {
@@ -649,14 +665,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    @Published var sessionSidebarVisibleSessionCount: Int = AgentModeViewModel.sessionSidebarPageSize {
+    var sessionSidebarVisibleSessionCount: Int = AgentModeViewModel.sessionSidebarPageSize {
         didSet {
             guard sessionSidebarVisibleSessionCount != oldValue else { return }
             syncSidebarUIState()
         }
     }
 
-    @Published var sessionSidebarArchivedVisibleSessionCount: Int = AgentModeViewModel.sessionSidebarArchivedPageSize {
+    var sessionSidebarArchivedVisibleSessionCount: Int = AgentModeViewModel.sessionSidebarArchivedPageSize {
         didSet {
             guard sessionSidebarArchivedVisibleSessionCount != oldValue else { return }
             syncSidebarUIState()
@@ -664,19 +680,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// Set only while publishing the synchronous cleanup batch; never held across an await.
-    var batchingOwnedSubagentSidebarFlags = false
+    @ObservationIgnored var batchingOwnedSubagentSidebarFlags = false
 
     /// Set of tab IDs with active agent runs
-    @Published var tabsWithActiveAgentRun: Set<UUID> = [] {
+    var tabsWithActiveAgentRun: Set<UUID> = [] {
         didSet {
+            events.sendStateChange()
             if !batchingOwnedSubagentSidebarFlags { syncSidebarUIState(refresh: true, reason: .runState) }
         }
     }
 
-    /// Set of tab IDs currently under MCP control. Published so sidebar/composer
+    /// Set of tab IDs currently under MCP control. Tracked so sidebar/composer
     /// views can reactively show MCP indicators without observing individual TabSession fields.
-    @Published var mcpControlledTabIDs: Set<UUID> = [] {
+    var mcpControlledTabIDs: Set<UUID> = [] {
         didSet {
+            events.sendStateChange()
             if !batchingOwnedSubagentSidebarFlags {
                 syncSidebarUIState(refresh: true, reason: .mcpControl)
                 syncComposerUIState()
@@ -684,26 +702,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    lazy var ui = AgentModeUIFacades(perfRecorder: perfRecorder)
+    @ObservationIgnored lazy var ui = AgentModeUIFacades(perfRecorder: perfRecorder)
 
     var monitorPillPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] {
         get { runtimeSessionStore.presentation.monitorPropsByEndpoint }
         set { runtimeSessionStore.presentation.monitorPropsByEndpoint = newValue }
     }
 
-    /// In-memory palette-slot assignments for overseer sessions, reconciled inside the
-    /// projection mutation boundary so a row re-rendered by the oversight-change notification
-    /// always reads a settled map. Stores slots only; roles stay live via the projections.
-    let agentOversightColourAllocator = AgentOversightColourAllocator()
-
-    var sidebarCreatorDisplayNames: [UUID: String] = [:]
+    @ObservationIgnored var sidebarCreatorDisplayNames: [UUID: String] = [:]
 
     /// Latest process-wide durable-oversight level, broadcast by the bridge.
     ///
     /// Stored per window rather than read on demand so a link-free tab — which never receives an
     /// authority projection — still repaints when the store finishes loading, becomes blocked, or
     /// quarantines its file. Written only by `AgentModeViewModel+SessionLinks`.
-    var agentSessionLinkPersistencePresentation = AgentSessionOversightPersistencePresentation.noDurableLayer
+    @ObservationIgnored var agentSessionLinkPersistencePresentation = AgentSessionOversightPersistencePresentation.noDurableLayer
 
     /// Monotonic level counter for this window's binding discovery.
     ///
@@ -714,13 +727,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// hydrating a single lazy tab.
     ///
     /// Written only by `AgentModeViewModel+SessionLinks`.
-    var agentSessionLinkDiscoveryGeneration: UInt64 = 0
+    @ObservationIgnored var agentSessionLinkDiscoveryGeneration: UInt64 = 0
     /// Workspace the current level belongs to. `nil` is a real level: a window registered with no
     /// workspace still has to settle, or restoration would wait on it forever.
-    var agentSessionLinkDiscoveryWorkspaceID: UUID?
+    @ObservationIgnored var agentSessionLinkDiscoveryWorkspaceID: UUID?
     /// Highest level this window has proven complete. A stale activation's late completion is
     /// discarded rather than allowed to settle a successor's level.
-    var agentSessionLinkDiscoveryCompletedGeneration: UInt64?
+    @ObservationIgnored var agentSessionLinkDiscoveryCompletedGeneration: UInt64?
 
     /// Latest authoritative outbound link inventory per endpoint session, published by the same
     /// bridge pass that rebuilds `monitorPillPropsByEndpoint`.
@@ -752,26 +765,26 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             _modify { yield &linkExecutionRuntime.test_beforeRoutineIdleFollowUpStart }
         }
 
-        var test_afterClaudeAttachmentSelfCancel: (@MainActor () async -> Void)?
-        var test_claudeAttachmentRestartFinished: (@MainActor () -> Void)?
+        @ObservationIgnored var test_afterClaudeAttachmentSelfCancel: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_claudeAttachmentRestartFinished: (@MainActor () -> Void)?
         var test_afterProviderInputAugmentation: (@MainActor () async -> Void)? {
             get { providerInputRuntime.test_afterProviderInputAugmentation }
             set { providerInputRuntime.test_afterProviderInputAugmentation = newValue }
         }
 
-        var test_beforeACPToolIdleWait: (@MainActor () async throws -> Void)?
-        var test_beforeScheduledACPFollowUpStart: (@MainActor () async -> Void)? {
+        @ObservationIgnored var test_beforeACPToolIdleWait: (@MainActor () async throws -> Void)?
+        var test_beforeScheduledACPFollowUpStart: (@MainActor @Sendable () async -> Void)? {
             get { runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart }
             set { runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = newValue }
         }
 
-        var test_didFinishScheduledACPFollowUpStart: (@MainActor () -> Void)? {
+        var test_didFinishScheduledACPFollowUpStart: (@MainActor @Sendable () -> Void)? {
             get { runtimeSessionStore.continuation.test_didFinishScheduledACPFollowUpStart }
             set { runtimeSessionStore.continuation.test_didFinishScheduledACPFollowUpStart = newValue }
         }
 
         /// Replaces only the provider start of a self worktree relocation's continuation turn.
-        var test_selfWorktreeRelocationContinuationStarter: (@MainActor (TabSession, String) async -> Void)?
+        @ObservationIgnored var test_selfWorktreeRelocationContinuationStarter: (@MainActor (TabSession, String) async -> Void)?
 
         /// Test-only live-authority seam for prompt readiness orchestration.
         var test_agentSessionLinkHasActiveOutboundLink: ((DomainAgentSessionLinkEndpointIdentity) async -> Bool)? {
@@ -883,10 +896,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     // MARK: - Dependencies
 
     let windowID: Int
-    weak var promptManager: PromptViewModel?
+    @ObservationIgnored weak var promptManager: PromptViewModel?
     let workspaceFileContextStore: WorkspaceFileContextStore?
-    weak var workspaceManager: WorkspaceManagerViewModel?
-    weak var mcpServer: MCPServerViewModel?
+    @ObservationIgnored weak var workspaceManager: WorkspaceManagerViewModel?
+    @ObservationIgnored weak var mcpServer: MCPServerViewModel?
 
     /// Narrow read-only drain probe for the self-compaction terminal worker.
     func agentSelfCompactHasActiveMCPTools(runID: UUID) -> Bool {
@@ -894,11 +907,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     let dataService = AgentSessionDataService.shared
-    var sidebarPrioritizedIndexBuilder: SidebarPrioritizedIndexBuilder = { request in
+    @ObservationIgnored var sidebarPrioritizedIndexBuilder: SidebarPrioritizedIndexBuilder = { request in
         try await AgentSessionDataService.shared.buildPrioritizedSidebarIndex(request)
     }
 
-    var sidebarIndexStreamBuilder: SidebarIndexStreamBuilder = { request, batchSize in
+    @ObservationIgnored var sidebarIndexStreamBuilder: SidebarIndexStreamBuilder = { request, batchSize in
         await AgentSessionDataService.shared.buildSidebarIndexStream(request, batchSize: batchSize)
     }
 
@@ -908,17 +921,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// App composition owns launch policy; file protection is derived from live runtime scopes.
     let attachmentPersistenceIsSuppressed: () -> Bool
     /// Overrides `<workspace>/AgentSessions/attachments` (tests); `nil` uses the active workspace.
-    var sessionAttachmentsRootOverride: (() -> URL?)?
-    var sessionAttachmentLimits: AgentSessionAttachmentStore.Limits = .standard {
+    @ObservationIgnored var sessionAttachmentsRootOverride: (() -> URL?)?
+    @ObservationIgnored var sessionAttachmentLimits: AgentSessionAttachmentStore.Limits = .standard {
         didSet { runtimeSessionStore.attachments.limits = sessionAttachmentLimits }
     }
 
     /// Attachment roots already swept this process (`AgentModeViewModel+DraftsAttachments`).
     static var sweptSessionAttachmentRoots: Set<String> = []
     /// Delay before the startup sweep runs, so it never competes with workspace restore.
-    var sessionAttachmentSweepDelayNanoseconds: UInt64 = 20_000_000_000
+    @ObservationIgnored var sessionAttachmentSweepDelayNanoseconds: UInt64 = 20_000_000_000
     /// The most recently scheduled sweep; its value is `nil` when the view model went away first.
-    var sessionAttachmentSweepTask: Task<AgentSessionAttachmentStore.SweepResult?, Never>?
+    @ObservationIgnored var sessionAttachmentSweepTask: Task<AgentSessionAttachmentStore.SweepResult?, Never>?
     let workspacePathProvider: () -> String?
     /// Source of demand-scoped OpenCode model-parameter observations for the composer. Defaults
     /// to the shared polling service; the DEBUG test init can inject a scripted provider so
@@ -931,7 +944,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeHost.runToolCanceller
     }
 
-    var providerConversationCleanupRegistry: ProviderConversationCleanupRegistry
+    @ObservationIgnored var providerConversationCleanupRegistry: ProviderConversationCleanupRegistry
     var codexCoordinator: CodexAgentModeCoordinator {
         runtimeHost.codexCoordinator
     }
@@ -967,11 +980,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     let sessionLifecycleAuthority = AgentSessionLifecycleAuthority()
-    var modelRouterSettingsStore: GlobalSettingsStore = .shared {
+    @ObservationIgnored var modelRouterSettingsStore: GlobalSettingsStore = .shared {
         didSet { codexCoordinator.installModelRouterSettingsStore(modelRouterSettingsStore) }
     }
 
-    var modelRouterRuntime: AgentTaskRouterRuntime?
+    @ObservationIgnored var modelRouterRuntime: AgentTaskRouterRuntime?
     typealias StagedTaskRoutingResult = AgentTaskRoutingPolicy.StagedTaskRoutingResult
 
     typealias FreshTaskRoutingOwnership = AgentFreshTaskRoutingOwnership<StagedTaskRoutingResult>
@@ -985,15 +998,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         set { composerSubmitRuntime.freshTaskRoutingByTabID = newValue }
     }
 
-    var autoWorkflowJudgments: [UUID: Task<DecisionOutcome, Never>] = [:]
+    @ObservationIgnored var autoWorkflowJudgments: [UUID: Task<DecisionOutcome, Never>] = [:]
     #if DEBUG
-        var test_autoWorkflowCatalog: [AgentWorkflowDefinition]?
+        @ObservationIgnored var test_autoWorkflowCatalog: [AgentWorkflowDefinition]?
     #endif
 
-    var isRestoringState = false
+    @ObservationIgnored var isRestoringState = false
     var isActiveUISyncSuppressed: Bool {
         runtimeSessionStore.presentation.isActiveUISyncSuppressed
     }
+
+    let sidebarWriters = AgentSidebarWriterObserver()
 
     /// Last `AgentSessionRunState` the sidebar attention system observed for
     /// each tab. Used to detect *transitions* (not steady-state) so we only
@@ -1001,48 +1016,44 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// user-relevant terminal/waiting state in the background. Seeding on
     /// first observation prevents persisted restored sessions from showing
     /// spurious attention badges on launch. Ephemeral, per VM instance.
-    var sidebarObservedRunStateByTabID: [UUID: AgentSessionRunState] = [:]
-    var pendingTabIDForLoad: UUID?
-    var pendingUIRefreshScopesByTabID: [UUID: Set<UIRefreshScope>] = [:]
-    var pendingAssistantPresentationByTabID: [UUID: AssistantPresentationRequest] = [:]
-    var uiRefreshTask: Task<Void, Never>?
-    var codexModelsSubscriptionTask: Task<Void, Never>?
-    var openCodeModelsSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored var sidebarObservedRunStateByTabID: [UUID: AgentSessionRunState] = [:]
+    @ObservationIgnored var pendingTabIDForLoad: UUID?
+    @ObservationIgnored var pendingUIRefreshScopesByTabID: [UUID: Set<UIRefreshScope>] = [:]
+    @ObservationIgnored var pendingAssistantPresentationByTabID: [UUID: AssistantPresentationRequest] = [:]
+    @ObservationIgnored var uiRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var codexModelsSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored var openCodeModelsSubscriptionTask: Task<Void, Never>?
     /// Latest demand-scoped OpenCode model-parameter observation for the composer's current
     /// target. Owned by the view model (not the polling actor); accepted deliveries are gated
     /// on a captured tab/workspace/model target plus a monotonic generation so a stale stream
     /// can never overwrite a newer target's state.
-    var openCodeModelParameterObservation: OpenCodeACPModelParameterSnapshot?
-    var openCodeModelParameterObservationTask: Task<Void, Never>?
-    var openCodeModelParameterObservationTarget: (tabID: UUID, key: OpenCodeACPModelParameterKey)?
-    var openCodeModelParameterObservationGeneration: UInt64 = 0
-    var cursorModelsSubscriptionTask: Task<Void, Never>?
-    var grokBuildModelsSubscriptionTask: Task<Void, Never>?
-    var antigravityModelsSubscriptionTask: Task<Void, Never>?
-    var skillCatalogDeltaObservationTask: Task<Void, Never>?
-    var skillCatalogRefreshDebounceTask: Task<Void, Never>?
-    lazy var sessionIndexStore = AgentWorkspaceSessionIndexStore(perfRecorder: perfRecorder)
+    @ObservationIgnored var openCodeModelParameterObservation: OpenCodeACPModelParameterSnapshot?
+    @ObservationIgnored var openCodeModelParameterObservationTask: Task<Void, Never>?
+    @ObservationIgnored var openCodeModelParameterObservationTarget: (tabID: UUID, key: OpenCodeACPModelParameterKey)?
+    @ObservationIgnored var openCodeModelParameterObservationGeneration: UInt64 = 0
+    @ObservationIgnored var cursorModelsSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored var grokBuildModelsSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored var antigravityModelsSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored var skillCatalogDeltaObservationTask: Task<Void, Never>?
+    @ObservationIgnored var skillCatalogRefreshDebounceTask: Task<Void, Never>?
+    @ObservationIgnored lazy var sessionIndexStore = AgentWorkspaceSessionIndexStore(perfRecorder: perfRecorder)
     var workspaceSwitchProvider: AgentModeWorkspaceSwitchCleanupProvider {
         runtimeHost.workspaceSwitchCleanup
     }
 
-    var sessionListCacheTask: Task<Void, Never>?
-    var sessionListCacheGeneration: UInt64 = 0
-    var activeSessionIndexRefreshToken: SessionIndexRefreshToken?
-    var activeSessionIndexRefreshWorkspace: WorkspaceModel?
-    var activeSessionIndexRefreshValidTabIDs: Set<UUID> = []
-    var activeSessionIndexRefreshBoundSessionIDByTabID: [UUID: UUID] = [:]
-    var activeSessionIndexRefreshBaselineEntries: [UUID: AgentSessionIndexEntry] = [:]
-    var activeSessionIndexRefreshPrioritizedEntries: [UUID: AgentSessionIndexEntry] = [:]
-    var activeSessionIndexRefreshFullEntries: [UUID: AgentSessionIndexEntry] = [:]
-    var activeSessionIndexRefreshHasPublishedFullBatch = false
+    @ObservationIgnored var sessionListCacheTask: Task<Void, Never>?
+    @ObservationIgnored var sessionListCacheGeneration: UInt64 = 0
+    @ObservationIgnored var activeSessionIndexRefreshToken: SessionIndexRefreshToken?
+    @ObservationIgnored var activeSessionIndexRefreshWorkspace: WorkspaceModel?
+    @ObservationIgnored var activeSessionIndexRefreshValidTabIDs: Set<UUID> = []
+    @ObservationIgnored var activeSessionIndexRefreshBoundSessionIDByTabID: [UUID: UUID] = [:]
+    @ObservationIgnored var activeSessionIndexRefreshBaselineEntries: [UUID: AgentSessionIndexEntry] = [:]
+    @ObservationIgnored var activeSessionIndexRefreshPrioritizedEntries: [UUID: AgentSessionIndexEntry] = [:]
+    @ObservationIgnored var activeSessionIndexRefreshFullEntries: [UUID: AgentSessionIndexEntry] = [:]
+    @ObservationIgnored var activeSessionIndexRefreshHasPublishedFullBatch = false
     typealias AgentSessionPersistenceFailure = RepoPromptAgentRuntime.AgentSessionPersistenceFailure
 
-    typealias AgentSessionSaver = @MainActor (
-        _ session: AgentSession,
-        _ workspace: any AgentSessionWorkspaceTarget,
-        _ canonicalItemCount: Int
-    ) async throws -> URL
+    typealias AgentSessionSaver = AgentSessionPayloadWriter.Saver
     typealias AgentSessionsDeleter = @MainActor (_ tabID: UUID, _ workspace: WorkspaceModel) async throws -> Void
     typealias AgentSessionsBatchDeleter = @MainActor (
         _ tabIDs: Set<UUID>,
@@ -1056,13 +1067,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeSessionStore.saveQueue.inFlightSessionIDs
     }
 
-    var workspaceSaveFlushTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var workspaceSaveFlushTasks: [UUID: Task<Void, Never>] = [:]
     #if DEBUG
-        private(set) var bypassesAgentSessionPersistenceSuppressionForTesting = false
+        @ObservationIgnored private(set) var bypassesAgentSessionPersistenceSuppressionForTesting = false
     #else
         let bypassesAgentSessionPersistenceSuppressionForTesting = false
     #endif
-    private(set) var agentSessionSaver: AgentSessionSaver = { session, workspace, canonicalItemCount in
+    @ObservationIgnored private(set) var agentSessionSaver: AgentSessionSaver = { session, workspace, canonicalItemCount in
         try await AgentSessionDataService.shared.saveAgentSession(
             session,
             for: AgentSessionWorkspaceDescriptor(workspace),
@@ -1080,11 +1091,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     #endif
 
-    var agentSessionsBatchDeleter: AgentSessionsBatchDeleter = { tabIDs, workspace in
+    @ObservationIgnored var agentSessionsBatchDeleter: AgentSessionsBatchDeleter = { tabIDs, workspace in
         await AgentSessionDataService.shared.deleteAgentSessions(forComposeTabIDs: tabIDs, for: workspace)
     }
 
-    var agentSessionLinkInheritanceHandler: @MainActor (
+    @ObservationIgnored var agentSessionLinkInheritanceHandler: @MainActor (
         DomainAgentSessionLinkEndpointIdentity,
         DomainAgentSessionLinkEndpointIdentity
     ) async -> AgentSessionLinkForkInheritanceSummary = { parent, child in
@@ -1094,39 +1105,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
     }
 
-    var agentSessionDeleter: AgentSessionDeleter = { sessionID, workspace in
+    @ObservationIgnored var agentSessionDeleter: AgentSessionDeleter = { sessionID, workspace in
         try await AgentSessionDataService.shared.deleteAgentSession(id: sessionID, for: workspace)
-    }
-
-    enum NormalizedMCPSessionSelector {
-        case exact(tabID: UUID, sessionID: UUID)
-        case session(UUID)
-        case tab(tabID: UUID, sessionID: UUID?, creation: AgentSessionCreationClaim?)
-        case fresh(AgentSessionCreationClaim)
-
-        var intendedSessionID: UUID? {
-            switch self {
-            case let .exact(_, sessionID), let .session(sessionID):
-                sessionID
-            case let .fresh(creation):
-                creation.sessionID
-            case let .tab(_, sessionID, _):
-                sessionID
-            }
-        }
-    }
-
-    struct PendingMCPSessionTargetDiscard {
-        let target: MCPSessionTarget
-        let provisionalIndexEntry: AgentSessionIndexEntry?
-        var worktreeOwnershipToken: WorkspaceSessionWorktreeOwnershipToken?
-        var attempt: (id: UUID, task: Task<MCPSessionTargetDiscardResult, Never>)?
-        var automaticRetryStarted = false
-    }
-
-    struct ProvisionalRuntimeTargetIdentity {
-        let sessionObjectIdentifier: ObjectIdentifier
-        let lifecycleIdentity: AgentSessionLifecycleAuthority.Identity
     }
 
     typealias MCPSessionTargetDiscardAuthority = AgentModeMCPSessionTargetDiscardAuthority
@@ -1134,29 +1114,29 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// The registry, rather than an MCP request stack, owns recovery after durable admission.
     /// One outcome-driven retry handles transient settlement without polling; later explicit
     /// discard attempts can resume a responsibility that remains nonterminal.
-    var pendingMCPSessionTargetDiscards: [UUID: PendingMCPSessionTargetDiscard] = [:]
+    @ObservationIgnored var pendingMCPSessionTargetDiscards: [UUID: PendingMCPSessionTargetDiscard] = [:]
     /// A newer same-session target cannot become provider-visible until cleanup holding an older
     /// authority has crossed every suspension point where it could still mutate session state.
-    var mcpSessionTargetDiscardAuthorityBySessionID: [UUID: MCPSessionTargetDiscardAuthority] = [:]
-    var retiringMCPSessionTargetDiscardSessionIDByRecoveryID: [UUID: UUID] = [:]
-    var provisionalRuntimeTargetIdentityByRecoveryID: [UUID: ProvisionalRuntimeTargetIdentity] = [:]
+    @ObservationIgnored var mcpSessionTargetDiscardAuthorityBySessionID: [UUID: MCPSessionTargetDiscardAuthority] = [:]
+    @ObservationIgnored var retiringMCPSessionTargetDiscardSessionIDByRecoveryID: [UUID: UUID] = [:]
+    @ObservationIgnored var provisionalRuntimeTargetIdentityByRecoveryID: [UUID: ProvisionalRuntimeTargetIdentity] = [:]
 
     let sidebarAutoArchivePolicy = AgentModeSidebarAutoArchivePolicy()
     /// Last-published sidebar content fingerprint. Used by
     /// `syncSidebarUIState(refresh:reason:)` to skip duplicate forced refresh
     /// revisions when sidebar-visible content has not changed. Nil before the
     /// first forced refresh so the initial request always publishes.
-    var lastSidebarContentFingerprint: AgentSessionSidebarContentFingerprint?
+    @ObservationIgnored var lastSidebarContentFingerprint: AgentSessionSidebarContentFingerprint?
     /// Last owner-pending state propagated from the pane publication point to the sidebar.
-    var lastPublishedSidebarOwnerPending = false
-    var sidebarSessionRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
-    var agentChatsSidebarRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
-    var sidebarListProjectionCache: (key: SidebarListProjectionCacheKey, projection: SidebarListProjection)?
+    @ObservationIgnored var lastPublishedSidebarOwnerPending = false
+    @ObservationIgnored var sidebarSessionRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
+    @ObservationIgnored var agentChatsSidebarRowsCache: (key: SidebarSessionRowsCacheKey, rows: [SidebarSession])?
+    @ObservationIgnored var sidebarListProjectionCache: (key: SidebarListProjectionCacheKey, projection: SidebarListProjection)?
     /// Memoized normalized search fields, keyed by sidebar row id. Populated only
     /// while a sidebar search query is active and replaced by the current row set
     /// on each call, so it stays bounded by the visible sidebar.
-    var sidebarSearchFieldsMemo: [UUID: (source: AgentSessionSearchFieldSource, fields: AgentSessionSearchFields)] = [:]
-    var lastKnownWorkspaceSnapshot: WorkspaceModel?
+    @ObservationIgnored var sidebarSearchFieldsMemo: [UUID: (source: AgentSessionSearchFieldSource, fields: AgentSessionSearchFields)] = [:]
+    @ObservationIgnored var lastKnownWorkspaceSnapshot: WorkspaceModel?
     var sidebarRuntimeWorkspaceID: UUID? {
         lastKnownWorkspaceSnapshot?.id
     }
@@ -1175,33 +1155,31 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         set { draftRuntime.ledger = newValue }
     }
 
-    var cancellables = Set<AnyCancellable>()
-    // Derived UI availability; execution authority stays in the registry and live binding.
-    var oracleBackgroundLiveEpochs: [OracleBackgroundInvocationRegistry.Owner: UUID] = [:]
+    @ObservationIgnored var cancellables = Set<AnyCancellable>()
     var oracleBackgroundRegistry: OracleBackgroundInvocationRegistry {
         OracleBackgroundInvocationRegistry.shared
     }
 
     let listeners = ListenerRegistry()
-    var isAgentModeActive = false
+    @ObservationIgnored var isAgentModeActive = false
     /// Observation state feeding `AgentNotificationCoordinator` (see `+AttentionNotifications`).
     let notificationAttention = AgentModeNotificationAttentionTracker()
     #if DEBUG
-        var test_currentTabIDOverride: UUID?
-        var test_activeWorkspaceIDForSessionIndexOverride: UUID?
-        var test_suppressesAgentSessionPersistenceOverride: Bool?
-        var test_allowsScheduledDerivedTranscriptRefreshWithoutPromptManager = false
-        var test_persistentBindingResolutionSnapshotBuildCount = 0
-        var test_persistentBindingClaimRowsVisited = 0
-        var test_sidebarSessionRowsBuildCount = 0
-        var test_sidebarListProjectionBuildCount = 0
+        @ObservationIgnored var test_currentTabIDOverride: UUID?
+        @ObservationIgnored var test_activeWorkspaceIDForSessionIndexOverride: UUID?
+        @ObservationIgnored var test_suppressesAgentSessionPersistenceOverride: Bool?
+        @ObservationIgnored var test_allowsScheduledDerivedTranscriptRefreshWithoutPromptManager = false
+        @ObservationIgnored var test_persistentBindingResolutionSnapshotBuildCount = 0
+        @ObservationIgnored var test_persistentBindingClaimRowsVisited = 0
+        @ObservationIgnored var test_sidebarSessionRowsBuildCount = 0
+        @ObservationIgnored var test_sidebarListProjectionBuildCount = 0
         /// Counts rows whose normalized search fields were actually materialized.
         /// Stays at zero while the sidebar search box is empty.
-        var test_sidebarSearchFieldsMaterializationCount = 0
-        var test_afterDurableChildTabCreation: (@MainActor () async -> Void)?
-        var test_afterExplicitTabSessionReady: (@MainActor () async -> Void)?
-        var test_afterProvisionalExistingTabBindingInstalled: (@MainActor () async -> Void)?
-        var test_afterDurableExplicitTabSessionBinding: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_sidebarSearchFieldsMaterializationCount = 0
+        @ObservationIgnored var test_afterDurableChildTabCreation: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_afterExplicitTabSessionReady: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_afterProvisionalExistingTabBindingInstalled: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_afterDurableExplicitTabSessionBinding: (@MainActor () async -> Void)?
         var test_afterMCPControlActivation: (@MainActor (TabSession) async -> Void)? {
             get { mcpRuntime.test_afterMCPControlActivation }
             set { mcpRuntime.test_afterMCPControlActivation = newValue }
@@ -1209,20 +1187,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         /// Passive: runs synchronously in the real switch listener right after it queues the existing
         /// `handleWorkspaceSwitch` task for `owner`.
-        var test_afterWorkspaceSwitchAdoptionQueued: (@MainActor (SessionIndexOwner) -> Void)?
+        @ObservationIgnored var test_afterWorkspaceSwitchAdoptionQueued: (@MainActor (SessionIndexOwner) -> Void)?
         /// Suspension before the real adoption's destructive slice, for ordered admission tests.
-        var test_beforeWorkspaceSwitchAdoption: (@MainActor (SessionIndexOwner) async -> Void)?
+        @ObservationIgnored var test_beforeWorkspaceSwitchAdoption: (@MainActor (SessionIndexOwner) async -> Void)?
         /// Passive: runs synchronously when that queued adoption task finishes, on every exit.
-        var test_afterWorkspaceSwitchAdoptionCompleted: (@MainActor (SessionIndexOwner) -> Void)?
-        var test_afterPreparingWorkspaceHost: (@MainActor (SessionIndexOwner) async -> Void)?
-        var test_workspaceSwitchOversightBridge: AgentSessionLinkRuntimeBridge?
+        @ObservationIgnored var test_afterWorkspaceSwitchAdoptionCompleted: (@MainActor (SessionIndexOwner) -> Void)?
+        @ObservationIgnored var test_afterPreparingWorkspaceHost: (@MainActor (SessionIndexOwner) async -> Void)?
+        @ObservationIgnored var test_workspaceSwitchOversightBridge: AgentSessionLinkRuntimeBridge?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every exit.
-        var test_afterTabActivationContinuation: (@MainActor (UUID, Int) -> Void)?
-        var test_beforeMCPSelectionCommit: (@MainActor () async -> Void)?
-        var test_composeTabRemovalTeardownObserver: (@MainActor (UUID) async -> Void)?
-        var test_beforeMCPSessionTargetDiscardAuthorityEstablishment: (@MainActor (UUID) async -> Void)?
-        var test_afterMCPSessionTargetDiscardRetired: (@MainActor (UUID) async -> Void)?
-        var test_afterMCPPersistedSessionResolution: (@MainActor (UUID) async -> Void)?
+        @ObservationIgnored var test_afterTabActivationContinuation: (@MainActor (UUID, Int) -> Void)?
+        @ObservationIgnored var test_beforeMCPSelectionCommit: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_composeTabRemovalTeardownObserver: (@MainActor (UUID) async -> Void)?
+        @ObservationIgnored var test_beforeMCPSessionTargetDiscardAuthorityEstablishment: (@MainActor (UUID) async -> Void)?
+        @ObservationIgnored var test_afterMCPSessionTargetDiscardRetired: (@MainActor (UUID) async -> Void)?
+        @ObservationIgnored var test_afterMCPPersistedSessionResolution: (@MainActor (UUID) async -> Void)?
         var test_terminalPublicationOverride: ((
             AgentRunTerminalCommitRevision,
             AgentRunEpochTransitionKind?,
@@ -1232,8 +1210,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             set { runtimeSessionStore.mcp.test_terminalPublicationOverride = newValue }
         }
     #endif
-    weak var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
-    var providerSwitchExactOwnerProbe: (@MainActor (TabSession) -> Bool)?
+    @ObservationIgnored weak var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
+    @ObservationIgnored var providerSwitchExactOwnerProbe: (@MainActor (TabSession) -> Bool)?
     let windowCloseState = WindowCloseState()
     static let uiRefreshCoalesceDelayNanos: UInt64 = 75_000_000
     /// The restore service has already loaded and projected all metadata before
@@ -1253,11 +1231,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     nonisolated static let staleComposerSubmitTargetMessage = AgentSessionComposerSubmitRuntime.staleTargetMessage
 
     #if DEBUG
-        var test_afterRebindOwnershipChecks: (@MainActor () async -> Void)?
-        var test_afterRebindWorktreeRelease: (@MainActor () async -> Void)?
-        var test_beforeRestorationHydrationAdmission: (@MainActor () async -> Void)?
-        var test_beforePersistedHydrationExecution: (@MainActor () async -> Void)?
-        var test_restorationHydrationTaskDidFinish: (@MainActor () -> Void)?
+        @ObservationIgnored var test_afterRebindOwnershipChecks: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_afterRebindWorktreeRelease: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_beforeRestorationHydrationAdmission: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_beforePersistedHydrationExecution: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_restorationHydrationTaskDidFinish: (@MainActor () -> Void)?
         var test_afterMCPControlRegistration: (@MainActor (UUID) async -> Void)? {
             get { mcpRuntime.test_afterMCPControlRegistration }
             set { mcpRuntime.test_afterMCPControlRegistration = newValue }
@@ -1269,24 +1247,25 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         /// Holds lane creation after provenance is installed and before configuration.
-        var test_afterOversightLaneProvision: (@MainActor (UUID) async -> Void)?
+        @ObservationIgnored var test_afterOversightLaneProvision: (@MainActor (UUID) async -> Void)?
         /// Runs after Handoff's async payload/tab work and before the captured source worktree
         /// bindings are revalidated and installed on the destination.
-        var test_beforeHandoffDestinationWorktreeInstall: (@MainActor () async -> Void)?
-        var test_afterFreshForegroundSessionCreation: (@MainActor (AgentSessionCreationHandle) async -> Void)?
-        var test_afterConfiguredCreationAcknowledgement: (@MainActor (AgentSessionCreationHandle) async -> Void)? {
+        @ObservationIgnored var test_beforeHandoffDestinationWorktreeInstall: (@MainActor () async -> Void)?
+        @ObservationIgnored var test_afterFreshForegroundSessionCreation: (@MainActor (AgentSessionCreationHandle) async -> Void)?
+        var test_afterConfiguredCreationAcknowledgement: (@MainActor @Sendable (AgentSessionCreationHandle) async -> Void)? {
             get { runtimeSessionStore.persistence.test_afterConfiguredCreationAcknowledgement }
             set { runtimeSessionStore.persistence.test_afterConfiguredCreationAcknowledgement = newValue }
         }
 
-        var test_persistHandoffCarrier: (@MainActor (AgentSessionCreationHandle) async -> Bool)?
-        var test_afterHandoffDestinationCreation: (@MainActor (TabSession) async -> Void)?
-        var test_afterHandoffChatClone: (@MainActor (TabSession) async -> Void)?
-        var test_updateBindingsCallCount: Int = 0
-        var test_syncComposerCallCount: Int = 0
-        var test_syncRuntimeMetricsCallCount: Int = 0
-        var test_syncRunInteractionCallCount: Int = 0
-        var test_statusPillsSnapshotBuildCount: Int = 0
+        @ObservationIgnored var test_persistHandoffCarrier: (@MainActor (AgentSessionCreationHandle) async -> Bool)?
+        @ObservationIgnored var test_afterHandoffDestinationCreation: (@MainActor (TabSession) async -> Void)?
+        @ObservationIgnored var test_afterHandoffChatClone: (@MainActor (TabSession) async -> Void)?
+        @ObservationIgnored var test_updateBindingsCallCount: Int = 0
+        @ObservationIgnored var test_syncComposerCallCount: Int = 0
+        @ObservationIgnored var test_stagedSlashCommandPropsCallCount: Int = 0
+        @ObservationIgnored var test_syncRuntimeMetricsCallCount: Int = 0
+        @ObservationIgnored var test_syncRunInteractionCallCount: Int = 0
+        @ObservationIgnored var test_statusPillsSnapshotBuildCount: Int = 0
         var test_workspaceManager: WorkspaceManagerViewModel? {
             workspaceManager
         }
@@ -1295,32 +1274,32 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             dataService
         }
 
-        var test_beforeSessionPersistenceDrainWait: (@MainActor () -> Void)?
+        @ObservationIgnored var test_beforeSessionPersistenceDrainWait: (@MainActor () -> Void)?
     #endif
 
     // MARK: - Initialization
 
-    weak var oracleViewModel: OracleViewModel?
-    var repromptService: AgentRepromptService?
+    @ObservationIgnored weak var oracleViewModel: OracleViewModel?
+    @ObservationIgnored var repromptService: AgentRepromptService?
     let repromptUIStore = AgentRepromptUIStore()
     /// Unsaved tabs without a workspace keep activation only for this window.
-    var unscopedRepromptEnabled = false
-    var repromptDispatchTexts: [UUID: String] = [:]
-    var repromptDispatchOriginals: [UUID: String] = [:]
+    @ObservationIgnored var unscopedRepromptEnabled = false
+    @ObservationIgnored var repromptDispatchTexts: [UUID: String] = [:]
+    @ObservationIgnored var repromptDispatchOriginals: [UUID: String] = [:]
     /// Monotonic uptime of the most recent `syncRuntimeMetricsUIState()` push, used to
     /// throttle 40Hz token-estimate UI churn during active streaming.
-    var lastStreamingRuntimeMetricsSyncUptime: TimeInterval = 0
+    @ObservationIgnored var lastStreamingRuntimeMetricsSyncUptime: TimeInterval = 0
     /// One preparation per composer tab, so a rewrite outlives a switch to another session.
-    var repromptOperations: [UUID: AgentRepromptOperation] = [:]
+    @ObservationIgnored var repromptOperations: [UUID: AgentRepromptOperation] = [:]
     /// The preparation owned by the visible composer.
     var repromptOperation: AgentRepromptOperation? {
         currentTabID.flatMap { repromptOperations[$0] }
     }
 
-    var repromptSpeculations: [UUID: RepromptSpeculation] = [:]
-    var repromptAudits: [UUID: AgentAutomationTurnAudit.Reprompt] = [:]
-    var repromptAvailability: ((AIModel) -> Bool)?
-    var repromptDefaultModel: (provider: AgentProviderKind?, model: AIModel)?
+    @ObservationIgnored var repromptSpeculations: [UUID: RepromptSpeculation] = [:]
+    @ObservationIgnored var repromptAudits: [UUID: AgentAutomationTurnAudit.Reprompt] = [:]
+    @ObservationIgnored var repromptAvailability: ((AIModel) -> Bool)?
+    @ObservationIgnored var repromptDefaultModel: (provider: AgentProviderKind?, model: AIModel)?
 
     private func makeClaudeCoordinatorHostCapabilities() -> ClaudeAgentModeCoordinator.HostCapabilities {
         _ = persistenceRuntime
@@ -1428,20 +1407,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         setupObservers()
+        observeSessionWriters()
         observeRepromptModelCatalog()
-        modelRouterRuntime?.objectWillChange
+        modelRouterRuntime?.readinessChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.handleModelRouterRuntimeChanged() }
             .store(in: &cancellables)
-        modelRouterSettingsStore.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    await Task.yield()
-                    self?.syncAllActiveUIState()
-                }
+        let routerSettingsObservation = modelRouterSettingsStore.observeChanges { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, !hasPreparedForWindowClose, !hasDetachedClosingPresentation else { return }
+                syncAllActiveUIState()
             }
-            .store(in: &cancellables)
+        }
+        AnyCancellable { routerSettingsObservation.cancel() }.store(in: &cancellables)
         updateDynamicModelPolling(startCursorPolling: false)
         syncAllActiveUIState()
         scheduleInitialSkillCatalogRefresh()
@@ -1452,6 +1431,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 _ = runService
             }
         #endif
+    }
+
+    private func observeSessionWriters() {
+        let observation = runtimeSessionStore.store.observeWriterRunStateChanges { [weak self] ids in
+            guard let self else { return }
+            sidebarWriters.refresh(ids, in: self)
+            refreshAgentSessionLinkSubagentWriters(ids)
+        }
+        AnyCancellable { observation.cancel() }.store(in: &cancellables)
     }
 
     #if DEBUG
@@ -1601,11 +1589,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 windowID: testWindowID,
                 workspacePathProvider: sessionWorkspacePathProvider,
                 claudeControllerFactory: claudeControllerFactory,
-                toolEndedCount: { [tools = testMCPServer?.toolExecutionRuntime] runID in
-                    tools?.toolEndedCount(runID: runID) ?? 0
-                },
-                hasActiveMCPTools: { [tools = testMCPServer?.toolExecutionRuntime] runID in
-                    tools?.hasActiveToolExecutions(runID: runID) ?? false
+                mcpRunActivity: { [tools = testMCPServer?.toolExecutionRuntime] runID in
+                    tools?.runActivity(runID: runID) ?? .init(endedCount: 0, hasActiveTools: false)
                 },
                 hasActiveChildAgentRunWaits: { [tools = testMCPServer?.toolExecutionRuntime] runID in
                     tools?.hasActiveChildAgentRunWaits(runID: runID) ?? false
@@ -1624,6 +1609,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
+            observeSessionWriters()
             observeRepromptModelCatalog()
             installAdministrationComposition(runtimeSessionStore.administration)
             installWorktreeComposition(runtimeSessionStore.worktrees)
@@ -1692,27 +1678,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     /// The presentation scope whose committed projection `activeTranscriptPresentation` currently
     /// holds; attached at each publish boundary, never re-derived from the selected session (§4.1).
-    var activeTranscriptPresentationScope: AgentSessionPresentationScope?
-
-    /// The most recent active workspace ID emission observed from the workspace manager.
-    struct ActiveWorkspaceEmission {
-        let workspaceID: UUID?
-        /// Emitted while the manager was switching workspaces.
-        let duringSwitch: Bool
-        /// The workspace switch operation the ID was emitted inside, if any.
-        let switchOperationID: UUID?
-    }
+    @ObservationIgnored var activeTranscriptPresentationScope: AgentSessionPresentationScope?
 
     /// The workspace switch operation currently in flight, as last emitted by the manager.
-    var activeSwitchOperationID: UUID?
+    @ObservationIgnored var activeSwitchOperationID: UUID?
 
-    var emittedActiveWorkspace: ActiveWorkspaceEmission?
+    @ObservationIgnored var emittedActiveWorkspace: ActiveWorkspaceEmission?
 
     /// The existing activation task spawned by `onTabChanged` that has not finished (observation only).
-    var liveActivationContinuation: (tabID: UUID, generation: Int)?
+    @ObservationIgnored var liveActivationContinuation: (tabID: UUID, generation: Int)?
 
     /// Owner minted by the real switch listener whose existing adoption task has not finished.
-    var queuedWorkspaceSwitchOwner: SessionIndexOwner?
+    @ObservationIgnored var queuedWorkspaceSwitchOwner: SessionIndexOwner?
 
     let workspaceAdoptionState = WorkspaceAdoptionState()
 

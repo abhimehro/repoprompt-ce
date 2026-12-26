@@ -4,9 +4,8 @@ import RepoPromptDomainRuntime
 // The pure, table-provable admission decision for an attributed cross-session `send`.
 //
 // Owns the `Snapshot` of target facts, the wire-stable `BlockReason` vocabulary the observer's
-// guidance names, and `evaluate(snapshot:)`. `AgentModeViewModel+SessionLinkSend` assembles the
-// snapshot from live `AgentTabSession` state (including `oversight.hasPendingAutoWake`) and the
-// `AgentSessionLinkPendingSend` queue re-evaluates it when a target may have become sendable.
+// guidance names, and `evaluate(snapshot:)`. `AgentSessionLinkExecutionRuntime` assembles the
+// snapshot from live `AgentTabSession` state (including `oversight.hasPendingAutoWake`).
 // Invariants: every blocker is a fact about the target and nothing about the caller; precedence is
 // fixed so a permanent endpoint invalidation is never reported as a retryable state; and a waiting
 // target is never ready. `AgentModeViewModel+SessionLinkAutoWake` reuses this same blocker set,
@@ -51,6 +50,7 @@ package enum AgentSessionLinkDeliveryReadiness {
         package var composerStartHasLaunched: Bool = false
 
         // Target queues
+        package var hasDirectFollowUps: Bool
         package var pendingInstructionCount: Int
         package var pendingACPSteeringCount: Int
         package var pendingClaudeSteeringCount: Int
@@ -101,6 +101,7 @@ package enum AgentSessionLinkDeliveryReadiness {
             isChangingExecutionLocation: Bool,
             hasCancellableComposerStart: Bool = false,
             composerStartHasLaunched: Bool = false,
+            hasDirectFollowUps: Bool = false,
             pendingInstructionCount: Int,
             pendingACPSteeringCount: Int,
             pendingClaudeSteeringCount: Int,
@@ -134,6 +135,7 @@ package enum AgentSessionLinkDeliveryReadiness {
             self.isChangingExecutionLocation = isChangingExecutionLocation
             self.hasCancellableComposerStart = hasCancellableComposerStart
             self.composerStartHasLaunched = composerStartHasLaunched
+            self.hasDirectFollowUps = hasDirectFollowUps
             self.pendingInstructionCount = pendingInstructionCount
             self.pendingACPSteeringCount = pendingACPSteeringCount
             self.pendingClaudeSteeringCount = pendingClaudeSteeringCount
@@ -292,13 +294,14 @@ package enum AgentSessionLinkDeliveryReadiness {
 
     /// Every non-lifecycle blocker. Completed, cancelled, and failed prior runs are *not* blockers:
     /// a terminal run in a still-live session is idle and remains sendable.
-    private static func isTargetBusy(_ snapshot: Snapshot) -> Bool {
+    static func hasPendingWork(_ snapshot: Snapshot) -> Bool {
         snapshot.runStateIsActive
             || snapshot.terminalCommitInProgress
             || snapshot.mcpFollowUpRunPending
             || snapshot.isComposerSubmissionInFlight
             || snapshot.isPreparingInitialWorktree
             || snapshot.isChangingExecutionLocation
+            || snapshot.hasDirectFollowUps
             || snapshot.pendingInstructionCount > 0
             || snapshot.pendingACPSteeringCount > 0
             || snapshot.pendingClaudeSteeringCount > 0
@@ -306,6 +309,10 @@ package enum AgentSessionLinkDeliveryReadiness {
             || snapshot.pendingSelfCompact
             || snapshot.stopInProgress
             || snapshot.backgroundCompactionSettling
+    }
+
+    private static func isTargetBusy(_ snapshot: Snapshot) -> Bool {
+        hasPendingWork(snapshot)
             || snapshot.hasWaitingPrompt
             || snapshot.hasPendingAskUser
             || snapshot.hasPendingUserInputRequest

@@ -13,21 +13,17 @@ import SwiftUI
 /// - Model: `AgentWorkflowDefinition` in `Models/Agent/AgentWorkflow.swift`
 /// - Store: `AgentWorkflowStore` in `Services/AgentMode/AgentWorkflowStore.swift`
 struct AgentWorkflowsPopoverView: View {
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
-    @ObservedObject var workflowStore: AgentWorkflowStore
-    @ObservedObject var settingsStore: GlobalSettingsStore = .shared
+    let statusPillsUI: AgentStatusPillsUIStore
+    let workflowStore: AgentWorkflowStore
+    var settingsStore: GlobalSettingsStore = .shared
     @Binding var isPresented: Bool
 
     @Binding var showConfigureSheet: Bool
-    @ObservedObject private var toolSettings = ToolAvailabilityStore.shared
     let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
     @State private var showHiddenBuiltIns = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private enum Layout {
         // Baseline (Normal preset) sizes; scaled by `fontPreset` so the popover

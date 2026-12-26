@@ -38,8 +38,11 @@ extension WorkspaceManagerViewModel {
     /// Returns the workspace with the given identifier, if loaded.
     /// Uses index-based lookup for O(1) performance without duplication.
     func workspace(withID id: UUID?) -> WorkspaceModel? {
-        guard let id, let idx = workspaceIndexMap[id], workspaces.indices.contains(idx) else { return nil }
-        return workspaces[idx]
+        guard let id else { return nil }
+        // Track membership even when the selected ID has no row yet.
+        let rows = workspaces
+        guard let idx = workspaceIndexMap[id], rows.indices.contains(idx) else { return nil }
+        return rows[idx]
     }
 
     /// Returns one canonical routing snapshot. Production callers read the runtime authority;
@@ -53,7 +56,15 @@ extension WorkspaceManagerViewModel {
         #if DEBUG
             await workspaceRoutingAuthorityDidSnapshotHandlerForTesting?()
         #endif
-        return decodeDomainWorkspaceRoutingSnapshot(snapshot)
+        do {
+            let decoded = try await domainWorkspaceAuthorityClient.documentPreparation.decodeAllOrThrow(snapshot.workspaces)
+            return decoded.models
+        } catch is CancellationError {
+            return nil
+        } catch {
+            Self.logger.error("Domain workspace routing snapshot decode failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
     }
 
     nonisolated static func qualifiesAsAgentOpenDestination(_ workspace: some WorkspaceMenuItem) -> Bool {
@@ -132,7 +143,7 @@ extension WorkspaceManagerViewModel {
         id: UUID, client: DomainWorkspaceAuthorityClient, presenter: WorkspaceManagerViewModel?
     ) async -> WorkspaceModel? {
         guard let record = await client.canonicalWorkspaceSnapshot(id) else { return nil }
-        guard let model = try? (presenter?.decodeDomainWorkspaceCatalogRecord(record) ?? decodeDomainWorkspaceCatalogRecordBytes(record)),
+        guard let model = try? (presenter?.decodeDomainWorkspaceCatalogRecord(record) ?? WorkspaceDocumentPreparation.decodeRecordBytes(record)),
               qualifiesAsAgentOpenDestination(model) else { return nil }
         if record.revisions.dirtyRevision != nil {
             guard await Self.savedWorkspaceIsUnmarked(id: id, fileURL: record.document.fileURL),
@@ -166,7 +177,8 @@ extension WorkspaceManagerViewModel {
             do {
                 return try .matched(Self.decodeDomainWorkspaceProjection(
                     documentBytes: snapshot.document.documentBytes,
-                    fileURL: snapshot.document.fileURL
+                    fileURL: snapshot.document.fileURL,
+                    knownDigest: snapshot.document.contentDigest
                 ))
             } catch {
                 reportDomainProjectionFailure(error)
@@ -178,22 +190,6 @@ extension WorkspaceManagerViewModel {
             return .recoveryBlocked
         case .changed:
             return .changed
-        }
-    }
-
-    func decodeDomainWorkspaceRoutingSnapshot(
-        _ snapshot: DomainWorkspaceCatalogSnapshot
-    ) -> [WorkspaceModel]? {
-        do {
-            return try snapshot.workspaces.map {
-                try Self.decodeDomainWorkspaceProjection(
-                    documentBytes: $0.document.documentBytes,
-                    fileURL: $0.document.fileURL
-                )
-            }
-        } catch {
-            Self.logger.error("Domain workspace routing snapshot decode failed: \(error.localizedDescription, privacy: .public)")
-            return nil
         }
     }
 

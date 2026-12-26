@@ -1,25 +1,31 @@
-import Combine
+import Observation
 import RepoPromptWorkspaceContext
 
 @MainActor
-final class AgentContextDrawerPresentationStore: ObservableObject {
-    @Published private(set) var isPresented = false
+@Observable
+final class AgentContextDrawerPresentationStore {
+    private(set) var isPresented = false
 
     func present() {
-        isPresented = true
+        if !isPresented {
+            isPresented = true
+        }
     }
 
     func close() {
-        isPresented = false
+        if isPresented {
+            isPresented = false
+        }
     }
 }
 
 @MainActor
-final class AgentContextDrawerDetailStore: ObservableObject {
-    @Published var activeTab: AgentContextDrawerUIStore.Tab = .files
-    @Published var filesSubtab: AgentContextDrawerUIStore.FilesSubtab = .files
-    @Published var fileFilterText = ""
-    @Published var selectionSort: AgentContextDrawerUIStore.SelectionSort = .tokensDescending
+@Observable
+final class AgentContextDrawerDetailStore {
+    var activeTab: AgentContextDrawerUIStore.Tab = .files
+    var filesSubtab: AgentContextDrawerUIStore.FilesSubtab = .files
+    var fileFilterText = ""
+    var selectionSort: AgentContextDrawerUIStore.SelectionSort = .tokensDescending
 }
 
 @MainActor
@@ -111,6 +117,45 @@ final class AgentContextDrawerUIStore {
             if lhs.rootID != rhs.rootID { return lhs.rootID.uuidString < rhs.rootID.uuidString }
             return lhs.id.fileID.uuidString < rhs.id.fileID.uuidString
         }
+    }
+
+    private struct FileBrowseModelKey: Equatable {
+        let storeID: ObjectIdentifier
+        let searchServiceID: ObjectIdentifier
+        let selectionCoordinatorID: ObjectIdentifier
+    }
+
+    private var cachedFileBrowseModel: (key: FileBrowseModelKey, model: AgentContextFileBrowseModel)?
+
+    func fileBrowseModel(
+        store: WorkspaceFileContextStore,
+        searchService: WorkspaceSearchService,
+        selectionCoordinator: WorkspaceSelectionCoordinator
+    ) -> AgentContextFileBrowseModel {
+        let key = FileBrowseModelKey(
+            storeID: ObjectIdentifier(store),
+            searchServiceID: ObjectIdentifier(searchService),
+            selectionCoordinatorID: ObjectIdentifier(selectionCoordinator)
+        )
+        if let cachedFileBrowseModel, cachedFileBrowseModel.key == key {
+            return cachedFileBrowseModel.model
+        }
+        let model = AgentContextFileBrowseModel(
+            service: AgentContextFileBrowseService(
+                store: store,
+                searchService: searchService
+            ),
+            estimator: AgentContextFileSizeEstimator()
+        ) { paths, targetState, identity, lookupContext in
+            await selectionCoordinator.setPreResolvedFilePathsInSelection(
+                paths,
+                targetState: targetState,
+                for: identity,
+                lookupContext: lookupContext
+            )
+        }
+        cachedFileBrowseModel = (key, model)
+        return model
     }
 
     let presentation = AgentContextDrawerPresentationStore()

@@ -2114,9 +2114,9 @@ extension AgentTranscriptRestorationLifecycleTests {
         try await withSavedSelectedTab(bound: false) { fixture in
             let session = fixture.viewModel.session(for: fixture.tabID)
             var published: [AgentTranscriptUISnapshot] = []
-            let subscription = fixture.viewModel.ui.transcript.$snapshot
-                .dropFirst()
-                .sink { published.append($0) }
+            let subscription = fixture.viewModel.ui.transcript.observeSnapshotsForTesting(emitCurrent: false) {
+                published.append($0)
+            }
 
             let allocated = try XCTUnwrap(fixture.viewModel.test_ensureSessionBoundToTab(session))
             subscription.cancel()
@@ -3053,7 +3053,9 @@ extension AgentTranscriptPaneSnapshotPublicationTests {
             XCTAssertNotEqual(secondRetry.attemptID, firstRetry.attemptID, "new Retry identity published")
 
             var publications = 0
-            let subscription = fixture.viewModel.ui.transcript.$snapshot.dropFirst().sink { _ in publications += 1 }
+            let subscription = fixture.viewModel.ui.transcript.observeSnapshotsForTesting(emitCurrent: false) { _ in
+                publications += 1
+            }
             fixture.viewModel.syncTranscriptUIState()
             fixture.viewModel.syncTranscriptUIState()
             subscription.cancel()
@@ -3200,8 +3202,11 @@ extension AgentTranscriptPaneSnapshotPublicationTests {
             ]
             let store = AgentTranscriptUIStore()
             store.update(variant(.welcome))
+            var targets: [AgentTranscriptPaneTarget] = []
+            let targetSubscription = store.paneTargetChanges.sink { targets.append($0) }
+            XCTAssertEqual(targets, [target], "Window titles need the current target on attachment")
             var publications = 0
-            let subscription = store.$snapshot.dropFirst().sink { _ in publications += 1 }
+            let subscription = store.observeSnapshotsForTesting(emitCurrent: false) { _ in publications += 1 }
             for (index, (label, snapshot)) in sequence.enumerated() {
                 XCTAssertEqual(snapshot.presentationRevision, base.presentationRevision, "legacy revision identical")
                 store.update(snapshot)
@@ -3210,6 +3215,8 @@ extension AgentTranscriptPaneSnapshotPublicationTests {
                 XCTAssertEqual(publications, index + 1, "\(label) identical repeat deduplicates")
             }
             subscription.cancel()
+            targetSubscription.cancel()
+            XCTAssertEqual(targets, [target, reboundTarget, target, regeneratedTarget], "Only target changes should refresh titles")
         }
     }
 }
@@ -3646,7 +3653,7 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
             }
             var observed: [Observed] = []
             let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
-            let subscription = viewModel.ui.sessionSidebar.$snapshot.dropFirst().sink { snapshot in
+            let subscription = viewModel.ui.sessionSidebar.observeSnapshotsForTesting(emitCurrent: false) { snapshot in
                 observed.append(Observed(
                     rowContentRevision: snapshot.rowContentRevision,
                     baselineReleased: viewModel.test_ownerValidatedSidebarRestoreBaseline == nil,
@@ -3889,7 +3896,7 @@ extension AgentSidebarRestoreStabilityTests {
             XCTAssertTrue(frozen.allSatisfy { $0.depth == 0 })
             let released = expectation(description: "deadline publishes unfrozen projection")
             released.assertForOverFulfill = false
-            let subscription = vm.ui.sessionSidebar.$snapshot.dropFirst().sink { _ in
+            let subscription = vm.ui.sessionSidebar.observeSnapshotsForTesting(emitCurrent: false) { _ in
                 if vm.test_ownerValidatedSidebarRestoreBaseline == nil { released.fulfill() }
             }
             await deadline.open()
@@ -3988,7 +3995,7 @@ extension AgentSidebarRestoreStabilityTests {
                 XCTAssertEqual(displayedRows().last?.tabID, newTabID)
                 XCTAssertTrue(displayedRows().allSatisfy { $0.depth == 0 })
                 let released = expectation(description: "pending-index deadline release")
-                let subscription = vm.ui.sessionSidebar.$snapshot.dropFirst().sink { _ in
+                let subscription = vm.ui.sessionSidebar.observeSnapshotsForTesting(emitCurrent: false) { _ in
                     if vm.test_ownerValidatedSidebarRestoreBaseline == nil { released.fulfill() }
                 }
                 await deadline.open()
@@ -4623,7 +4630,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         if terminal {
             items.append(.assistant(body, sequenceIndex: items.count))
         } else {
-            addTool("self_noop")
+            addTool("read_file")
         }
         return items
     }
@@ -4710,23 +4717,16 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertEqual(AgentTranscriptProjectionBuilder.build(from: restored), historical)
     }
 
-    func testReadableActivityColdExcludesCertifiedQuietAndPrivateFields() {
+    func testReadableActivityColdExcludesPrivateFields() {
         let request = AgentChatItem.user("Compare", sequenceIndex: 0)
         let answer = AgentChatItem.assistant("Public body", sequenceIndex: 1)
-        let wake = UUID()
-        var quiet = AgentChatItem.assistant("Private wake", sequenceIndex: 3)
-        quiet.quietCheckInWakeID = wake
-        var noop = AgentChatItem.toolCall(name: "self_noop", invocationID: UUID(), argsJSON: "{}", sequenceIndex: 4)
-        noop.quietCheckInWakeID = wake
-        let baseline = AgentTranscriptQuietLocalTurn(summary: nil, conclusionActivityID: nil, completedAt: request.timestamp)
         var source = AgentTranscriptIO.buildTranscript(
-            from: [request, answer, .thinking("Private thought", sequenceIndex: 2), quiet, noop],
-            terminalState: .completed, compact: false, quietLocalBaselines: [request.id: baseline]
+            from: [request, answer, .thinking("Private thought", sequenceIndex: 2)],
+            terminalState: .completed, compact: false
         )
         source.turns[0].responseSpans[0].activities[0].reasoning = "Private reasoning"
         source.turns[0].responseSpans[0].activities[0].attachments = [.init(source: .url("https://example.invalid/private"))]
         let blocks = localProjection(source, cold: true).workingBlocks
-        XCTAssertTrue(Set(blocks.flatMap(\.activityIDs)).isDisjoint(with: [quiet.id, noop.id]))
         let rows = blocks.flatMap(\.rows).filter { $0.kind == .assistant || $0.kind == .assistantInline }
         XCTAssertEqual(rows.map(\.text), [answer.text])
     }
@@ -4788,7 +4788,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         }
         let input = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
         let baseline = AgentTranscriptProjectionBuilder.buildWithCaches(from: input, turnCaches: [:], replyPresentation: true).projection
-        let first = AgentTranscriptProjectionBuilder.buildWithCaches(from: input, turnCaches: [:], excludingQuiet: true, replyPresentation: true)
+        let first = AgentTranscriptProjectionBuilder.buildWithCaches(from: input, turnCaches: [:], replyPresentation: true)
         XCTAssertEqual(first.projection.workingUnitCount, baseline.workingUnitCount)
         XCTAssertEqual(first.projection.workingBlocks.map(\.id), baseline.workingBlocks.map(\.id))
         XCTAssertEqual(first.projection.workingRows.map(\.id), baseline.workingRows.map(\.id))
@@ -4797,7 +4797,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertEqual(messages.map(\.id), items.filter { $0.kind == .assistant }.map(\.id))
         var classified: [UUID] = []
         let warm = AgentTranscriptProjectionBuilder.buildWithCaches(
-            from: input, turnCaches: first.updatedTurnCaches, excludingQuiet: true, replyPresentation: true,
+            from: input, turnCaches: first.updatedTurnCaches, replyPresentation: true,
             onReplyClassification: { classified.append($0) }
         )
         XCTAssertTrue(classified.isEmpty)

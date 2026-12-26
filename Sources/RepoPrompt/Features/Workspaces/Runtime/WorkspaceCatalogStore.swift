@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 import RepoPromptWorkspaceCore
 
@@ -11,39 +11,61 @@ import RepoPromptWorkspaceCore
 ///
 /// One store instance is shared across all windows bound to the same `MCPDomainRuntime`.
 @MainActor
-final class WorkspaceCatalogStore: ObservableObject {
-    @Published private(set) var entries: [DomainWorkspaceCatalogEntry] = []
-    @Published private(set) var entriesByID: [UUID: DomainWorkspaceCatalogEntry] = [:]
-    @Published private(set) var unavailableWorkspaceIDs: Set<UUID> = []
-    @Published private(set) var catalogRevision: UInt64 = 0
-    @Published private(set) var publicationSequence: UInt64 = 0
-    @Published private(set) var health: DomainAuthorityHealth = .writable
-    @Published private(set) var isLoaded = false
-    @Published private(set) var isBootstrapped = false
+@Observable
+final class WorkspaceCatalogStore {
+    private(set) var entries: [DomainWorkspaceCatalogEntry] = []
+    private(set) var entriesByID: [UUID: DomainWorkspaceCatalogEntry] = [:]
+    private(set) var unavailableWorkspaceIDs: Set<UUID> = []
+    private(set) var catalogRevision: UInt64 = 0
+    private(set) var publicationSequence: UInt64 = 0
+    private(set) var health: DomainAuthorityHealth = .writable
+    private(set) var isLoaded = false
+    private(set) var isBootstrapped = false
 
     private struct CachedDecodedWorkspace {
         let contentDigest: String
         let fileURL: URL
+        let decodedByteCost: Int
         let model: WorkspaceModel
     }
 
-    private let store: DomainWorkspaceStore
-    private var subscriptionTask: Task<Void, Never>?
-    private var loadedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    private var lastAppliedSequence: UInt64 = 0
-    private var activeRunID: UUID?
+    @ObservationIgnored private let store: DomainWorkspaceStore
+    @ObservationIgnored private var subscriptionTask: Task<Void, Never>?
+    @ObservationIgnored private var loadedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    @ObservationIgnored private var lastAppliedSequence: UInt64 = 0
+    @ObservationIgnored private var activeRunID: UUID?
     /// Process-wide canonical `WorkspaceModel` decode cache keyed by workspace ID + exact
     /// `(contentDigest, fileURL)`. Shared across all windows bound to this runtime so opening
-    /// additional windows never re-decodes unchanged `workspace.json` documents.
-    private var decodedModelsByID: [UUID: CachedDecodedWorkspace] = [:]
+    /// additional windows never re-decodes unchanged `workspace.json` documents. Bounded by
+    /// decoded heap cost and entry count, and invalidated immediately when publications supersede
+    /// a workspace's content digest or location.
+    @ObservationIgnored private var decodedModelsByID: [UUID: CachedDecodedWorkspace] = [:]
+    @ObservationIgnored private var decodedModelOrder: [UUID] = [] // oldest first (LRU)
+    @ObservationIgnored private var cachedDecodedModelBytes = 0
+    @ObservationIgnored private var decodedModelEntryLimit = 64
+    @ObservationIgnored private var decodedModelByteLimit = 32 * 1024 * 1024
 
     #if DEBUG
-        private(set) var decodedCacheHitsForTesting: Int = 0
-        private(set) var decodedCacheMissesForTesting: Int = 0
+        @ObservationIgnored private(set) var decodedCacheHitsForTesting: Int = 0
+        @ObservationIgnored private(set) var decodedCacheMissesForTesting: Int = 0
 
         func resetDecodedCacheMetricsForTesting() {
             decodedCacheHitsForTesting = 0
             decodedCacheMissesForTesting = 0
+        }
+
+        func decodedCacheStatsForTesting() -> (entries: Int, orderCount: Int, decodedBytes: Int) {
+            (decodedModelsByID.count, decodedModelOrder.count, cachedDecodedModelBytes)
+        }
+
+        func decodedCacheLimitsForTesting() -> (maxEntries: Int, maxDecodedBytes: Int) {
+            (decodedModelEntryLimit, decodedModelByteLimit)
+        }
+
+        func setDecodedCacheLimitsForTesting(maxEntries: Int, maxDecodedBytes: Int) {
+            decodedModelEntryLimit = maxEntries
+            decodedModelByteLimit = maxDecodedBytes
+            evictDecodedModelsIfNeeded()
         }
     #endif
 
@@ -78,6 +100,7 @@ final class WorkspaceCatalogStore: ObservableObject {
         activeRunID = nil
         subscriptionTask?.cancel()
         subscriptionTask = nil
+        evictDecodedModels()
         finishLoadedWaiters()
     }
 
@@ -176,6 +199,8 @@ final class WorkspaceCatalogStore: ObservableObject {
             #endif
             return nil
         }
+        decodedModelOrder.removeAll { $0 == workspaceID }
+        decodedModelOrder.append(workspaceID)
         #if DEBUG
             decodedCacheHitsForTesting += 1
         #endif
@@ -183,22 +208,52 @@ final class WorkspaceCatalogStore: ObservableObject {
     }
 
     func storeDecodedModels(
-        _ models: [UUID: WorkspaceModel],
+        _ prepared: WorkspaceDocumentPreparation.Catalog,
         for records: [DomainWorkspaceSnapshot]
     ) {
         for record in records {
             let id = record.document.workspaceID
-            guard let model = models[id] else { continue }
+            guard let model = prepared.models[id], let decodedByteCost = prepared.decodedByteCosts[id] else { continue }
+            removeDecodedModel(for: id)
+            guard decodedModelEntryLimit > 0, decodedByteCost <= decodedModelByteLimit else { continue }
             decodedModelsByID[id] = CachedDecodedWorkspace(
                 contentDigest: record.document.contentDigest,
                 fileURL: record.document.fileURL,
+                decodedByteCost: decodedByteCost,
                 model: model
             )
+            decodedModelOrder.append(id)
+            cachedDecodedModelBytes += decodedByteCost
+            evictDecodedModelsIfNeeded()
         }
     }
 
     func pruneDecodedModels(keeping validWorkspaceIDs: Set<UUID>) {
-        decodedModelsByID = decodedModelsByID.filter { validWorkspaceIDs.contains($0.key) }
+        let staleIDs = decodedModelsByID.keys.filter { !validWorkspaceIDs.contains($0) }
+        for staleID in staleIDs {
+            removeDecodedModel(for: staleID)
+        }
+    }
+
+    func evictDecodedModels() {
+        decodedModelsByID.removeAll()
+        decodedModelOrder.removeAll()
+        cachedDecodedModelBytes = 0
+    }
+
+    private func removeDecodedModel(for workspaceID: UUID) {
+        guard let removed = decodedModelsByID.removeValue(forKey: workspaceID) else { return }
+        cachedDecodedModelBytes -= removed.decodedByteCost
+        decodedModelOrder.removeAll { $0 == workspaceID }
+    }
+
+    private func evictDecodedModelsIfNeeded() {
+        while decodedModelsByID.count > decodedModelEntryLimit
+            || cachedDecodedModelBytes > decodedModelByteLimit,
+            let oldestID = decodedModelOrder.first
+        {
+            removeDecodedModel(for: oldestID)
+        }
     }
 
     // MARK: - Atomic Metadata Mutations
@@ -207,7 +262,11 @@ final class WorkspaceCatalogStore: ObservableObject {
         if let snapshot = outcome.workspace,
            outcome.disposition == .applied || outcome.disposition == .unchanged || outcome.disposition == .deduplicated
         {
-            upsertEntry(DomainWorkspaceCatalogEntry(from: snapshot), catalogRevision: outcome.catalogRevision)
+            upsertEntry(
+                DomainWorkspaceCatalogEntry(from: snapshot),
+                catalogRevision: outcome.catalogRevision,
+                contentDigest: snapshot.document.contentDigest
+            )
         }
         return outcome
     }
@@ -345,7 +404,8 @@ final class WorkspaceCatalogStore: ObservableObject {
                     upsertEntry(
                         DomainWorkspaceCatalogEntry(from: snapshot),
                         catalogRevision: event.catalogRevision,
-                        sequence: event.sequence
+                        sequence: event.sequence,
+                        contentDigest: snapshot.document.contentDigest
                     )
                     return
                 }
@@ -368,6 +428,13 @@ final class WorkspaceCatalogStore: ObservableObject {
         entries = summary.entries
         entriesByID = Dictionary(summary.entries.map { ($0.workspaceID, $0) }, uniquingKeysWith: { _, latest in latest })
         pruneDecodedModels(keeping: Set(entriesByID.keys))
+        for (workspaceID, entry) in entriesByID {
+            if let cached = decodedModelsByID[workspaceID],
+               cached.fileURL != entry.fileURL
+            {
+                removeDecodedModel(for: workspaceID)
+            }
+        }
         isBootstrapped = isBootstrapped || summary.isBootstrapped
         isLoaded = true
     }
@@ -375,7 +442,8 @@ final class WorkspaceCatalogStore: ObservableObject {
     private func upsertEntry(
         _ entry: DomainWorkspaceCatalogEntry,
         catalogRevision: UInt64,
-        sequence: UInt64? = nil
+        sequence: UInt64? = nil,
+        contentDigest: String? = nil
     ) {
         if let sequence {
             lastAppliedSequence = max(lastAppliedSequence, sequence)
@@ -384,6 +452,12 @@ final class WorkspaceCatalogStore: ObservableObject {
         self.catalogRevision = max(self.catalogRevision, catalogRevision)
         unavailableWorkspaceIDs.remove(entry.workspaceID)
         entriesByID[entry.workspaceID] = entry
+        if let cached = decodedModelsByID[entry.workspaceID],
+           cached.fileURL != entry.fileURL
+           || (contentDigest != nil && cached.contentDigest != contentDigest)
+        {
+            removeDecodedModel(for: entry.workspaceID)
+        }
         entries = Self.sortedEntries(Array(entriesByID.values))
         isLoaded = true
     }
@@ -398,7 +472,7 @@ final class WorkspaceCatalogStore: ObservableObject {
         self.catalogRevision = max(self.catalogRevision, catalogRevision)
         unavailableWorkspaceIDs.remove(workspaceID)
         entriesByID.removeValue(forKey: workspaceID)
-        decodedModelsByID.removeValue(forKey: workspaceID)
+        removeDecodedModel(for: workspaceID)
         entries = Self.sortedEntries(Array(entriesByID.values))
     }
 

@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import MCP
 import OSLog
@@ -622,11 +621,9 @@ extension AgentModeViewModel {
                 partial + segment.summaryMarkdown.utf8.count + segment.bodyMarkdown.utf8.count
             }
             let claudeReasoningStatusBytes = session.claudeReasoningStatusBuffer.utf8.count
-            let pendingClaudeReasoningStatusBytes = session.claudeReasoningStatusPendingText?.utf8.count ?? 0
             let pendingAssistantDeltaBytes = session.pendingAssistantDelta.utf8.count
             let reasoningBytes = codexReasoningBytes
                 + claudeReasoningStatusBytes
-                + pendingClaudeReasoningStatusBytes
                 + pendingAssistantDeltaBytes
             let pendingInstructionBytes = session.pendingInstructions.reduce(0) { partial, instruction in
                 partial + instruction.providerText.utf8.count
@@ -1177,6 +1174,11 @@ extension AgentModeViewModel {
         {
             invalidation.insert(.runtimeMetrics)
         }
+        if !invalidation.contains(.statusPills),
+           ui.statusPills.snapshot.codexWindow != (selectedAgent == .codexExec ? AgentCodexWindowProps(session) : nil)
+        {
+            invalidation.insert(.statusPills)
+        }
         if !invalidation.contains(.composer), ui.composer.props != makeComposerProps(tabID: session.tabID) {
             invalidation.insert(.composer)
         }
@@ -1359,13 +1361,6 @@ extension AgentModeViewModel {
             validateProjectionIntegrity: validateProjectionIntegrity
         )
     }
-
-    #if DEBUG
-        /// W0 paired harness access to the existing live-refresh commit, not a new owner.
-        func test_applyQuietW0ScalePresentation(_ presentation: BuiltTranscriptPresentation, to session: TabSession) {
-            AgentSessionTranscriptRefreshRuntime.applyBuiltTranscriptPresentation(presentation, sourceItems: session.items, isLiveRefresh: true, to: session)
-        }
-    #endif
 
     @discardableResult
     private func hydrateSession(
@@ -1566,6 +1561,7 @@ extension AgentModeViewModel {
     ) {
         guard sessionIndexStore.isWorkspaceActivationCurrent(owner, workspace: workspace) else { return }
         cancelSessionIndexRefresh()
+        ui.peerSessionIndex.observe(owner: owner, in: self)
         sessionIndexStore.installOwner(owner, workspace: workspace)
         lastSidebarContentFingerprint = nil
         #if DEBUG

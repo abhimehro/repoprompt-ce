@@ -2,10 +2,12 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import Observation
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
+import RepoPromptMCPToolOutput
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptPersistence
@@ -183,11 +185,8 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     /// The popover uses this editor and the bridge's payload-free readiness publisher.
     private func makeSessionIDEditor(_ fixture: Fixture) -> AgentMonitorSessionIDEditor {
-        let editor = AgentMonitorSessionIDEditor(
-            readinessChanges: NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
-                .map { _ in () }.eraseToAnyPublisher()
-        )
-        editor.refresh { raw in
+        let editor = AgentMonitorSessionIDEditor()
+        editor.bind { raw in
             fixture.bridge.resolvePreview(
                 observerSessionID: fixture.observer.sessionID,
                 rawTargetSessionID: raw,
@@ -199,16 +198,20 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
     private func refreshSessionIDEditorForReadiness(_ fixture: Fixture, editor: AgentMonitorSessionIDEditor) async {
         let refreshed = expectation(description: "Readiness refreshes the editor")
-        let subscription = editor.$validationMessage.dropFirst().sink { _ in refreshed.fulfill() }
+        withObservationTracking {
+            _ = editor.validationMessage
+        } onChange: {
+            DispatchQueue.main.async { refreshed.fulfill() }
+        }
         fixture.bridge.noteCandidateReadinessChanged()
         await fulfillment(of: [refreshed], timeout: 2)
-        withExtendedLifetime(subscription) {}
     }
 
     func testSessionIDEditorRecoversUnchangedInputWhenTargetBecomesReady() async {
         let fixture = makeFixture()
         fixture.host.candidates = [fixture.observer]
         let editor = makeSessionIDEditor(fixture)
+        defer { editor.unbind() }
         let raw = fixture.target.sessionID.uuidString
         editor.updateIdentifier(raw)
         XCTAssertNil(editor.preview)
@@ -387,9 +390,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             laneProvenance.contains { $0.key.sessionID == sessionID && $0.value == creatorSessionID }
         }
 
-        func agentSessionLinkBindingCount(sessionID: UUID) -> Int {
-            candidates.count(where: { $0.sessionID == sessionID })
-                + hiddenBindingsBySessionID[sessionID, default: 0]
+        func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+            candidates.count(where: { $0.sessionID == endpoint.sessionID })
+                + hiddenBindingsBySessionID[endpoint.sessionID, default: 0] == 1
         }
 
         func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
@@ -398,18 +401,18 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
         func agentSessionLinkReleaseLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity, claimID: UUID) {}
 
-        func agentSessionLinkHasActiveChildSessions(parentSessionID: UUID) -> Bool {
-            activeChildSessionIDsByParent[parentSessionID]?.isEmpty == false
+        func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+            activeChildSessionIDsByParent[endpoint.sessionID]?.isEmpty == false
         }
 
-        func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool {
-            persistedActiveChildSessionIDsByParent[parentSessionID]?.isEmpty == false
+        func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
+            persistedActiveChildSessionIDsByParent[endpoint.sessionID]?.isEmpty == false
         }
 
         var snapshotOverrides: [UUID: DomainAgentSessionObservationSnapshot] = [:]
-        var runFacts: [UUID: AgentRunQuietFacts] = [:]
-        func agentSessionLinkRunFacts(for candidate: AgentSessionLinkEndpointCandidate, capturedStatus _: DomainAgentSessionLinkStatus) -> AgentRunQuietFacts? {
-            runFacts[candidate.sessionID]
+        var supplementalNeedsUser: [UUID: Bool] = [:]
+        func agentSessionLinkSupplementalNeedsUser(for candidate: AgentSessionLinkEndpointCandidate) -> Bool? {
+            supplementalNeedsUser[candidate.sessionID]
         }
 
         var installCountsBySession: [UUID: Int] = [:]
@@ -459,27 +462,13 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         var sendLivenessReadings: [AgentSessionLinkSendLiveness] = []
         /// Overrides the target window's teardown state without removing its candidate.
         var targetWindowIsClosing = false
-        var providesStartStopFence = true
-        private let fenceSession = AgentTabSession(tabID: UUID())
-        var routeToolSupport: MCPRouteToolSupport = .unrestricted
-        var workflowSessionPolicy = AgentWorkflowAvailability.SessionPolicy()
-
-        func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for _: AgentSessionLinkEndpointCandidate) -> Bool {
-            AgentWorkflowAvailability.current(workflow, routeToolSupport: routeToolSupport, sessionPolicy: workflowSessionPolicy) == .available
-        }
-
-        func agentSessionLinkStartStopFence(for _: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
-            providesStartStopFence ? AgentRunStartStopFence(session: fenceSession) : nil
-        }
-
         /// When true the fake invokes the commit fence exactly as the real host does.
         var invokesSendCommit = true
         var readsLivenessAfterCommit = false
         /// Runs after the reservation exists but before the commit fence, so a test can land a
         /// revocation exactly in the window the fence is designed to arbitrate.
         var beforeSendCommit: (() async -> Void)?
-        /// Runs immediately after the commit fence returned, which is the only window in which a
-        /// queued entry is past its cancellation cutoff but has not settled yet.
+        /// Runs after authorization commits but before the delivery settles.
         var afterSendCommit: (() async -> Void)?
         /// Per-session call counts, so a test can prove which projection path the UI actually uses.
         var observationSnapshotCalls: [UUID: Int] = [:]
@@ -546,17 +535,21 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             return true
         }
 
-        func agentSessionLinkAutoWakeTargetSessionIDs(
+        func agentSessionLinkAutoWakeSelection(
             for candidate: AgentSessionLinkEndpointCandidate
-        ) -> Set<UUID> {
-            autoWakeTargetsByEndpoint[candidate.domainEndpoint] ?? []
+        ) -> AgentSessionLinkAutoWakeSelection {
+            AgentSessionLinkAutoWakeSelection(
+                enabled: false,
+                targetSessionIDs: autoWakeTargetsByEndpoint[candidate.domainEndpoint] ?? []
+            )
         }
 
-        func agentSessionLinkSetAutoWakeTargetSessionIDs(
-            _ targetSessionIDs: Set<UUID>,
+        func agentSessionLinkSetWakePolicy(
+            _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
             for endpoint: DomainAgentSessionLinkEndpointIdentity
         ) -> Bool {
-            guard candidates.contains(where: { $0.domainEndpoint == endpoint }) else { return false }
+            guard case let .selectedTargets(targetSessionIDs) = change,
+                  candidates.contains(where: { $0.domainEndpoint == endpoint }) else { return false }
             autoWakeTargetsByEndpoint[endpoint] = targetSessionIDs
             return true
         }
@@ -762,8 +755,6 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             to candidate: AgentSessionLinkEndpointCandidate,
             request: AgentSessionLinkStopRequest,
             liveness: @escaping AgentSessionLinkSendLivenessProbe,
-            queueHasCommittedDrain: @escaping @MainActor () -> Bool,
-            withdrawInbound: @escaping @MainActor () -> Bool,
             commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
         ) async -> AgentSessionLinkStopTransactionOutcome {
             stopRequests.append((candidate, request))
@@ -773,8 +764,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             if routeStopToInteractionRuntime, let interactionRuntime {
                 return await interactionRuntime.agentSessionLinkPerformStop(
                     to: candidate, request: request, liveness: liveness,
-                    queueHasCommittedDrain: queueHasCommittedDrain,
-                    withdrawInbound: withdrawInbound, commitAuthorization: commitAuthorization
+                    commitAuthorization: commitAuthorization
                 )
             }
             await beforeSendCommit?()
@@ -785,7 +775,6 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             let postCommitLiveness = liveness()
             stopLivenessReadings.append(postCommitLiveness)
             guard postCommitLiveness.permitsDelivery else { return .blocked(.endpointInvalidated) }
-            guard !queueHasCommittedDrain(), withdrawInbound() else { return .blocked(.targetBusy) }
             if let currentStopRunID {
                 stoppedRunIDs.append(currentStopRunID)
             }
@@ -5060,7 +5049,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         guard case .added = await addLink(fixture) else { return XCTFail("Could not establish a link") }
         await fixture.bridge.test_settleTargetPublications()
         let target = try await authorizedTarget(fixture.bridge, operation: .monitorWait, observer: fixture.observer, target: fixture.target)
-        fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 9, ordinaryThrough: 8)
+        fixture.host.supplementalNeedsUser[fixture.target.sessionID] = true
         let gate = TestReleaseFence(name: "downstream presentation")
         fixture.bridge.test_afterPresentationSnapshot = { await gate.enterAndWait() }
         defer {
@@ -5117,17 +5106,24 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertNil(fixture.host.publishedInventoriesByEndpoint[third.domainEndpoint])
         let reads = fixture.host.candidateReadCount
         var menuResolutions = 0
+        var endpointResolutions = 0
         let row = AgentSessionRow(
             title: "Third", isActive: false, isPinned: false, isMCPControlled: false, runState: .idle,
             threadDepth: 0, onSelectionGesture: { _ in .ignored }, onSelect: {}, onTogglePin: {},
             onDelete: {}, onRename: { _ in },
-            resolveSidebarOversightSummary: { fixture.bridge.sidebarOversightSummary(for: third.domainEndpoint) },
+            sidebarOversightSummary: fixture.bridge.sidebarOversightSummary(for: third.domainEndpoint),
+            sidebarOversightTargetEndpoint: third.domainEndpoint,
             resolveSidebarOversightMenu: { menuResolutions += 1
                 return fixture.bridge.sidebarOversightMenu(for: third.domainEndpoint)
+            },
+            resolveSidebarOversightTargetEndpoint: {
+                endpointResolutions += 1
+                return third.domainEndpoint
             },
             sessionIDCopyAction: .init(sessionID: third.sessionID, clipboardWriter: { _ in })
         )
         _ = row.body
+        XCTAssertEqual(endpointResolutions, 0, "Rendering must not observe live session ownership")
         XCTAssertEqual(menuResolutions, 0, "Rendering may not materialize choices")
         XCTAssertEqual(fixture.host.candidateReadCount, reads, "Summary must not discover all chats")
         for candidate in fixture.host.candidates {
@@ -6661,63 +6657,6 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertEqual(fixture.host.stopRequests.count, 1)
     }
 
-    func testIdleStopImmediatelyWithdrawsQueuedInboundSend() async throws {
-        let tabID = UUID()
-        let viewModel = AgentModeViewModel(
-            testWindowID: 92,
-            testWorkspacePath: FileManager.default.currentDirectoryPath,
-            codexControllerFactory: { _, _, _, _, _, _ in
-                LifecycleNoopCodexController(recorder: LifecycleRecorder())
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
-        )
-        let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
-            on: viewModel, tabID: tabID, name: "Idle Stop target"
-        )
-        defer { withExtendedLifetime(workspaceManager) {} }
-        let session = viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        let sessionID = try installRestoredFixtureBinding(session, in: viewModel)
-        let target = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
-            tabID: tabID, sessionID: sessionID, tabName: "Target", isWindowClosing: false
-        ))
-        let observer = makeCandidate(windowID: 91, displayName: "Overseer")
-        let host = FakeEndpointHost()
-        host.candidates = [observer, target]
-        host.interactionRuntime = viewModel.linkExecutionRuntime
-        host.routeStopToInteractionRuntime = true
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        bridge.attach(host: host)
-        defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
-        let fixture = Fixture(
-            authority: AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority,
-            host: host, bridge: bridge, observer: observer, target: target,
-            advertisement: ToolAdvertisementRecorder()
-        )
-        guard case .added = await addLink(fixture) else { return XCTFail("Expected exact link") }
-        stageBusyTarget(fixture)
-        let queued = await queueSend(fixture)
-        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
-        let pendingBeforeStop = await pendingSend(fixture)
-        XCTAssertNotNil(pendingBeforeStop?.pending)
-
-        let authorized = await bridge.authorizeTarget(
-            operation: .monitorStop,
-            observerEndpoint: observer.domainEndpoint,
-            targetSessionID: target.sessionID
-        )
-        let stopTarget = try XCTUnwrap(authorized.success)
-        guard case let .receipt(receipt) = await bridge.stop(
-            target: stopTarget, idempotencyKey: "idle-stop-withdraw"
-        ) else { return XCTFail("Expected idle Stop receipt") }
-        XCTAssertEqual(receipt.result, .notRunning)
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending, "Idle Stop must withdraw the queued send before returning")
-        XCTAssertEqual(projection?.lastResult?.outcome, .failed(.targetStopped))
-        XCTAssertEqual(host.sendRequests.count, 1, "Stop must not dispatch queued text")
-    }
-
     // MARK: - Per-message workflow
 
     /// The ledger has to answer before a workflow is looked up, which is what lets a retry stay
@@ -6841,929 +6780,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         ) else { return XCTFail("Expected the corrected retry to deliver under the same key") }
     }
 
-    // MARK: - One pending send per link generation
-
-    /// The queue slot as this observer's own `poll` would report it.
-    private func pendingSend(
-        _ fixture: Fixture
-    ) async -> AgentSessionLinkPendingSendProjection? {
-        guard let target = await authorizedSendTarget(fixture) else { return nil }
-        return fixture.bridge.pendingSendProjection(for: target.lease)
-    }
-
-    /// Lets the bridge's detached drain tasks run.
-    ///
-    /// Drains are deliberately event-driven and detached — a readiness publication *schedules* one
-    /// rather than awaiting it, which is what keeps the design free of timers — so a test has to give
-    /// those tasks a turn. Condition-based and bounded rather than a sleep, so it returns the instant
-    /// the state settles and cannot pass by waiting long enough.
-    private func settleDrains(until condition: @MainActor () async -> Bool) async {
-        for _ in 0 ..< 500 {
-            if await condition() {
-                return
-            }
-            await Task.yield()
-        }
-    }
-
-    /// Mutable capture for a hook that runs inside the send transaction.
-    private final class QueueOutcomeBox {
-        var value: AgentSessionLinkRuntimeBridge.QueueOutcome?
-    }
-
-    private func queueSend(
-        _ fixture: Fixture,
-        message: String = "ship it",
-        key: String = "key-1",
-        workflowReference: AgentWorkflowReference? = nil,
-        replacePending: Bool = false
-    ) async -> AgentSessionLinkRuntimeBridge.QueueOutcome? {
-        guard let target = await authorizedSendTarget(fixture) else { return nil }
-        return await fixture.bridge.queueSend(
-            target: target,
-            message: message,
-            idempotencyKey: key,
-            workflowReference: workflowReference,
-            replacePending: replacePending
-        )
-    }
-
-    /// Models a target that refuses before the authorization fence.
-    ///
-    /// This is the ordinary busy case, and the fence placement is the point: the real transaction
-    /// evaluates readiness at admission and returns long before it commits anything, so the entry is
-    /// still cancellable and parks for the next readiness event.
-    private func stageBusyTarget(_ fixture: Fixture) {
-        fixture.host.invokesSendCommit = false
-        fixture.host.sendOutcome = .blocked(.targetNotIdle)
-    }
-
-    /// Models a target that accepts, including the commit fence the cancellation cutoff hangs off.
     private func stageReadyTarget(_ fixture: Fixture) {
         fixture.host.invokesSendCommit = true
         fixture.host.sendOutcome = delivered()
-    }
-
-    /// `when_sendable` is not a second delivery mechanism: a target that is already ready takes the
-    /// message through the ordinary send path, in the same call, with the ordinary receipt.
-    func testQueuedSendDeliversImmediatelyWhenTheTargetAlreadyAcceptsIt() async {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageReadyTarget(fixture)
-
-        let outcome = await queueSend(fixture)
-
-        guard case let .send(.receipt(receipt)) = outcome else {
-            return XCTFail("Expected an immediate delivery, got \(String(describing: outcome))")
-        }
-        XCTAssertFalse(receipt.duplicate)
-        XCTAssertEqual(fixture.host.sendRequests.count, 1)
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending, "A delivered message must leave nothing queued")
-        XCTAssertEqual(
-            projection?.lastResult?.outcome,
-            .delivered(receipt),
-            "The terminal outcome stays readable through poll until the next queue mutation"
-        )
-    }
-
-    func testReadOnlySubscriptionSettlesQueuedSendWithoutSpendingTheKey() async {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        let queued = await queueSend(fixture)
-        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
-
-        fixture.host.sendOutcome = .blocked(.targetSubscriptionReadOnly)
-        fixture.host.snapshotOverrides[fixture.target.sessionID] = .init(
-            sessionID: fixture.target.sessionID,
-            displayName: fixture.target.displayName,
-            providerDisplayName: "Codex CLI",
-            status: .idle,
-            board: .init(
-                runOutcome: .none, failureReason: nil,
-                sendBlockers: [AgentSessionLinkSendFailure.targetSubscriptionReadOnly.rawValue],
-                subagentRunning: 0, subagentFinished: 0
-            ),
-            idleForSend: false, pendingInteractionKind: nil, latestVisibleAssistantPreview: nil,
-            visibleRowCount: 1, lastActivityAt: Date(timeIntervalSince1970: 2000)
-        )
-        fixture.host.fireObservation(for: fixture.target.sessionID)
-        await settleDrains { await self.pendingSend(fixture)?.lastResult != nil }
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending)
-        XCTAssertEqual(projection?.lastResult?.outcome, .failed(.targetSubscriptionReadOnly))
-        let ledger = await fixture.authority.snapshot()
-        XCTAssertEqual(ledger.inFlightSendCount, 0)
-        XCTAssertEqual(ledger.retainedSendOutcomeCount, 0)
-
-        stageReadyTarget(fixture)
-        await publishTargetActivity(fixture, status: .idle, activity: 2001)
-        guard case let .send(.receipt(receipt)) = await queueSend(fixture) else {
-            return XCTFail("A refused key may be used after the target becomes writable")
-        }
-        XCTAssertFalse(receipt.duplicate)
-    }
-
-    func testMissingStartStopFenceRejectsQueuedSendBeforeAdmission() async {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        fixture.host.providesStartStopFence = false
-
-        let outcome = await queueSend(fixture)
-        XCTAssertEqual(outcome, .send(.blocked(.endpointStopFence)))
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending)
-    }
-
-    func testQueuedClaimFailureRemainsVisibleAfterDeferredDrain() async {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        let queued = await queueSend(fixture)
-        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
-
-        fixture.host.invokesSendCommit = true
-        fixture.host.sendOutcome = .blocked(.endpointClaim)
-        await publishTargetActivity(fixture, status: .idle, activity: 2000)
-        await settleDrains { await (self.pendingSend(fixture))?.lastResult != nil }
-
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending)
-        XCTAssertEqual(projection?.lastResult?.outcome, .failed(.endpointClaim))
-        XCTAssertEqual(fixture.host.sendCommitOutcomes.last, .committed)
-    }
-
-    func testStopWithdrawalRetainsTargetStoppedOnlyForTheExactTargetEndpoint() async {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        let queued = await queueSend(fixture)
-        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
-
-        let rebound = makeCandidate(
-            windowID: fixture.target.windowID,
-            sessionID: fixture.target.sessionID,
-            workspaceID: fixture.target.workspaceID,
-            tabID: fixture.target.tabID,
-            persistentBindingGeneration: UUID()
-        ).domainEndpoint
-        XCTAssertTrue(fixture.bridge.withdrawCancellableInboundPendingSends(to: rebound))
-        let wrongEndpointProjection = await pendingSend(fixture)
-        XCTAssertNotNil(wrongEndpointProjection?.pending)
-
-        XCTAssertTrue(fixture.bridge.withdrawCancellableInboundPendingSends(
-            to: fixture.target.domainEndpoint
-        ))
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending)
-        XCTAssertEqual(projection?.lastResult?.outcome, .failed(.targetStopped))
-        XCTAssertEqual(fixture.host.sendRequests.count, 1, "Stop never re-dispatches queued text")
-    }
-
-    /// The field case: the target is busy, so the message waits and lands on the next readiness
-    /// publication rather than on a retry loop.
-    func testBusyTargetHoldsOneEntryAndDeliversOnTheNextReadinessPublication() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-
-        let queued = await queueSend(fixture, message: "review the diff")
-        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
-        let queuedProjection = await pendingSend(fixture)
-        let pending = try XCTUnwrap(queuedProjection?.pending)
-        XCTAssertEqual(pending.idempotencyKey, "key-1")
-        XCTAssertEqual(pending.messagePreview, "review the diff")
-        XCTAssertEqual(pending.queuedAt, Date(timeIntervalSince1970: 1000))
-        XCTAssertNil(queuedProjection?.lastResult)
-
-        // Nothing is retried until the target actually reports it can take the message.
-        stageReadyTarget(fixture)
-        XCTAssertEqual(fixture.host.sendRequests.count, 1, "No polling between events")
-
-        await publishTargetActivity(fixture, status: .idle, activity: 2000)
-        // The host records entry before the asynchronous commit and receipt publication finish.
-        await settleDrains { await self.pendingSend(fixture)?.lastResult != nil }
-        let projection = await pendingSend(fixture)
-
-        XCTAssertNil(projection?.pending, "The entry must be consumed by the delivery")
-        guard case .delivered = try XCTUnwrap(projection?.lastResult?.outcome) else {
-            return XCTFail("Expected the retained outcome to be the delivery receipt")
-        }
-        XCTAssertEqual(projection?.lastResult?.idempotencyKey, "key-1")
-        XCTAssertEqual(
-            fixture.host.sendRequests.count,
-            2,
-            "Exactly one redelivery attempt, triggered by the readiness publication"
-        )
-        XCTAssertEqual(fixture.host.sendRequests.last?.request.message, "review the diff")
-    }
-
-    /// Queue admission is decided by the grant and the slot, not by what started the caller's turn.
-    ///
-    /// The exact granted observer incarnation is still required — a drifted one may not install an
-    /// entry — but there is no caller-origin predicate left for admission to consult.
-    func testQueueAdmissionIsGrantAuthorizedWithoutAnyCallerTurnProof() async {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-
-        let outcome = await queueSend(fixture)
-
-        XCTAssertEqual(outcome, .queued(replaced: false, duplicate: false))
-        let projection = await pendingSend(fixture)
-        XCTAssertNotNil(projection?.pending)
-    }
-
-    /// A queued entry freezes identity, payload, and workflow — and captures no observer-turn state.
-    ///
-    /// The drain therefore has nothing about the caller to recapture or compare, and a message the
-    /// user asked for cannot be refused merely because of when the target happened to free up.
-    func testQueuedDeliveryCapturesNoObserverTurnStateAndDrainsOnReadiness() async {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        let queued = await queueSend(fixture)
-        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
-
-        stageReadyTarget(fixture)
-        await publishTargetActivity(fixture, status: .idle, activity: 2000)
-        await settleDrains {
-            guard !fixture.host.sendRequests.isEmpty else { return false }
-            return await self.pendingSend(fixture)?.pending == nil
-        }
-
-        let delivered = try? XCTUnwrap(fixture.host.sendRequests.last?.request)
-        XCTAssertEqual(delivered?.observerEndpoint, fixture.observer.domainEndpoint)
-        XCTAssertEqual(delivered?.message, "ship it")
-        let drained = await pendingSend(fixture)
-        XCTAssertNil(drained?.pending)
-    }
-
-    /// One slot, and a second key has to say so explicitly.
-    func testSecondKeyNeedsReplacePendingAndReplacementSwapsTheEntryAtomically() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        let first = await queueSend(fixture, message: "first", key: "key-1")
-        XCTAssertEqual(first, .queued(replaced: false, duplicate: false))
-
-        let occupied = await queueSend(fixture, message: "second", key: "key-2")
-        XCTAssertEqual(
-            occupied,
-            .result(.pendingSendExists),
-            "A different key must not silently displace the message already queued"
-        )
-        let unchanged = await pendingSend(fixture)
-        XCTAssertEqual(unchanged?.pending?.idempotencyKey, "key-1")
-
-        let replaced = await queueSend(
-            fixture,
-            message: "second",
-            key: "key-2",
-            replacePending: true
-        )
-        XCTAssertEqual(replaced, .queued(replaced: true, duplicate: false))
-        let projection = await pendingSend(fixture)
-        let pending = try XCTUnwrap(projection?.pending)
-        XCTAssertEqual(pending.idempotencyKey, "key-2")
-        XCTAssertEqual(pending.messagePreview, "second")
-    }
-
-    /// Same key, same payload is a retry of the entry that already exists; same key, different
-    /// payload is a conflict that queues neither.
-    func testSameKeyReplaysAndADifferentPayloadUnderThatKeyConflicts() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        _ = await queueSend(fixture, message: "first", key: "key-1")
-
-        let replay = await queueSend(fixture, message: "first", key: "key-1")
-        XCTAssertEqual(replay, .queued(replaced: false, duplicate: true))
-        let conflict = await queueSend(fixture, message: "changed", key: "key-1")
-        XCTAssertEqual(conflict, .send(.rejected(.idempotencyConflict)))
-        let projection = await pendingSend(fixture)
-        let pending = try XCTUnwrap(projection?.pending)
-        XCTAssertEqual(
-            pending.messagePreview,
-            "first",
-            "A conflicting call must leave the queued message exactly as it was"
-        )
-    }
-
-    /// A same-key retry must not re-resolve anything: the entry already holds the workflow it was
-    /// admitted with, and a user who renamed that template in the meantime has not changed the
-    /// instruction they authorized.
-    func testIdempotentQueueRetryDoesNotReResolveAWorkflowThatIsGone() async {
-        let store = AgentWorkflowStore.shared
-        let wasHidden = store.isBuiltInHidden(.deepPlan)
-        store.setBuiltInVisibility(.deepPlan, isVisible: true)
-        defer { store.setBuiltInVisibility(.deepPlan, isVisible: !wasHidden) }
-
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        let reference = AgentWorkflowReference.name(AgentWorkflow.deepPlan.displayName)
-        let queued = await queueSend(fixture, workflowReference: reference)
-        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
-        let admitted = await pendingSend(fixture)
-        XCTAssertEqual(
-            admitted?.pending?.workflow,
-            AgentWorkflow.deepPlan.definition,
-            "Admission resolves the workflow once and freezes it"
-        )
-
-        store.setBuiltInVisibility(.deepPlan, isVisible: false)
-        XCTAssertNil(reference.resolved(), "precondition: the workflow no longer resolves")
-
-        let retry = await queueSend(fixture, workflowReference: reference)
-        XCTAssertEqual(retry, .queued(replaced: false, duplicate: true))
-        let afterRetry = await pendingSend(fixture)
-        XCTAssertEqual(afterRetry?.pending?.workflow, AgentWorkflow.deepPlan.definition)
-    }
-
-    /// A replacement is validated in full before it is installed, so a bad one is a no-op rather than
-    /// a way to silently drop the message the user already queued.
-    func testFailedReplacementLeavesTheOriginalEntryUntouched() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        _ = await queueSend(fixture, message: "first", key: "key-1")
-
-        let outcome = await queueSend(
-            fixture,
-            message: "second",
-            key: "key-2",
-            workflowReference: .id("missing-workflow"),
-            replacePending: true
-        )
-
-        XCTAssertEqual(outcome, .send(.workflowUnavailable(reference: "missing-workflow")))
-        let original = await pendingSend(fixture)
-        fixture.host.routeToolSupport = .none
-        let refusal = await queueSend(
-            fixture,
-            message: "replacement",
-            key: "key-3",
-            workflowReference: .id(AgentWorkflow.review.canonicalID),
-            replacePending: true
-        )
-        XCTAssertEqual(refusal, .send(.blocked(.workflowUnavailable)))
-        fixture.host.routeToolSupport = .unrestricted
-        fixture.host.workflowSessionPolicy = .init(isParented: true)
-        let parentedRefusal = await queueSend(
-            fixture,
-            message: "parented replacement",
-            key: "key-4",
-            workflowReference: .id(AgentWorkflow.refactor.canonicalID),
-            replacePending: true
-        )
-        XCTAssertEqual(parentedRefusal, .send(.blocked(.workflowUnavailable)))
-        let projection = await pendingSend(fixture)
-        let pending = try XCTUnwrap(projection?.pending)
-        XCTAssertEqual(pending.idempotencyKey, "key-1")
-        XCTAssertEqual(pending.messagePreview, "first")
-        XCTAssertEqual(pending.revision, original?.pending?.revision)
-        stageReadyTarget(fixture)
-        guard case let .send(.receipt(delivered)) = await queueSend(fixture, message: "first", key: "key-1"),
-              case let .send(.receipt(replayed)) = await queueSend(fixture, message: "first", key: "key-1")
-        else { return XCTFail("Expected delivery and replay of the original instruction") }
-        XCTAssertEqual(fixture.host.sendRequests.last?.request.message, "first")
-        XCTAssertTrue(replayed.duplicate)
-        XCTAssertEqual(delivered.targetItemID, replayed.targetItemID)
-    }
-
-    func testCancelMatchesTheCurrentEntryByKey() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-
-        let resolvedEmptyTarget = await authorizedSendTarget(fixture)
-        let emptyTarget = try XCTUnwrap(resolvedEmptyTarget)
-        let notPending = await fixture.bridge.cancelPendingSend(
-            target: emptyTarget,
-            idempotencyKey: "key-1"
-        )
-        XCTAssertEqual(notPending, .result(.notPending))
-
-        _ = await queueSend(fixture, key: "key-1")
-        let resolvedStaleTarget = await authorizedSendTarget(fixture)
-        let staleTarget = try XCTUnwrap(resolvedStaleTarget)
-        let mismatch = await fixture.bridge.cancelPendingSend(
-            target: staleTarget,
-            idempotencyKey: "key-0"
-        )
-        XCTAssertEqual(
-            mismatch,
-            .result(.pendingSendMismatch),
-            "A stale cancel must not remove a message it does not name"
-        )
-        let survived = await pendingSend(fixture)
-        XCTAssertNotNil(survived?.pending)
-
-        let resolvedCancelTarget = await authorizedSendTarget(fixture)
-        let target = try XCTUnwrap(resolvedCancelTarget)
-        let cancelled = await fixture.bridge.cancelPendingSend(
-            target: target,
-            idempotencyKey: "key-1"
-        )
-        XCTAssertEqual(cancelled, .result(.cancelled))
-        let afterCancel = await pendingSend(fixture)
-        XCTAssertNil(afterCancel?.pending)
-        XCTAssertTrue(fixture.host.sendRequests.count <= 1, "Cancelling delivers nothing")
-    }
-
-    /// Cancelling is a queue mutation under the same grant, so it needs the exact granted incarnation
-    /// and the exact key — and nothing about the caller's own turn.
-    ///
-    /// A drifted or duplicate observer incarnation is still refused; that fence is what stops another
-    /// live copy of the same session UUID from discarding a queue it never held the lease for.
-    func testCancelIsGrantAuthorizedButStillRequiresTheExactObserverIncarnation() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        _ = await queueSend(fixture, key: "key-1")
-
-        let resolvedCancelTarget = await authorizedSendTarget(fixture)
-        let target = try XCTUnwrap(resolvedCancelTarget)
-
-        // Cancelling under the grant succeeds with no condition on the caller's own turn, and it is
-        // still purely a queue mutation: the cancel itself reaches no target transaction. (Admission
-        // already made one refused drain attempt against the busy target; the cancel adds none.)
-        let attemptsBeforeCancel = fixture.host.sendRequests.count
-        let cancelled = await fixture.bridge.cancelPendingSend(target: target, idempotencyKey: "key-1")
-        XCTAssertEqual(cancelled, .result(.cancelled))
-        let afterCancel = await pendingSend(fixture)
-        XCTAssertNil(afterCancel?.pending)
-        XCTAssertEqual(
-            fixture.host.sendRequests.count,
-            attemptsBeforeCancel,
-            "A cancel must deliver nothing"
-        )
-
-        // A drifted observer incarnation is still refused: the exact granted identity remains the
-        // fence, and it invalidates the grant rather than mutating a queue it never held.
-        _ = await queueSend(fixture, key: "key-2")
-        let resolvedAgainTarget = await authorizedSendTarget(fixture)
-        let resolvedAgain = try XCTUnwrap(resolvedAgainTarget)
-        fixture.host.candidates = [fixture.target]
-        let refused = await fixture.bridge.cancelPendingSend(
-            target: resolvedAgain,
-            idempotencyKey: "key-2"
-        )
-        XCTAssertEqual(refused, .send(.rejected(.denied)))
-    }
-
-    /// Before the cutoff, a cancel wins outright: the delivery unwinds with no transcript mutation at
-    /// all, exactly as a manual revocation in the same window does.
-    func testCancelBeforeTheCommitCutoffStopsTheDeliveryEntirely() async {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageReadyTarget(fixture)
-        fixture.host.beforeSendCommit = { [weak self] in
-            guard let self, let target = await authorizedSendTarget(fixture) else { return }
-            _ = await fixture.bridge.cancelPendingSend(target: target, idempotencyKey: "key-1")
-        }
-
-        let outcome = await queueSend(fixture, key: "key-1")
-
-        XCTAssertEqual(fixture.host.sendCommitOutcomes, [.linkRevoked])
-        XCTAssertEqual(
-            outcome,
-            .send(.rejected(.denied)),
-            "The entry the caller asked about no longer exists"
-        )
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending)
-        let snapshot = await fixture.authority.snapshot()
-        XCTAssertEqual(snapshot.inFlightSendCount, 0)
-        XCTAssertEqual(
-            snapshot.retainedSendOutcomeCount,
-            0,
-            "A delivery stopped before the fence must retain no receipt"
-        )
-    }
-
-    /// After the cutoff, a cancel is answered truthfully rather than optimistically, and the delivery
-    /// settles on its own terms.
-    func testCancelAfterTheCommitCutoffReportsTooLateAndTheDeliverySettles() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageReadyTarget(fixture)
-        let cancelOutcome = QueueOutcomeBox()
-        fixture.host.afterSendCommit = { [weak self] in
-            guard let self, let target = await authorizedSendTarget(fixture) else { return }
-            cancelOutcome.value = await fixture.bridge.cancelPendingSend(
-                target: target,
-                idempotencyKey: "key-1"
-            )
-        }
-
-        let outcome = await queueSend(fixture, key: "key-1")
-
-        XCTAssertEqual(fixture.host.sendCommitOutcomes, [.committed])
-        XCTAssertEqual(cancelOutcome.value, .result(.tooLate))
-        guard case .send(.receipt) = outcome else {
-            return XCTFail("The committed delivery must still settle, got \(String(describing: outcome))")
-        }
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending)
-        guard case .delivered = try XCTUnwrap(projection?.lastResult?.outcome) else {
-            return XCTFail("Settlement owns the result once the cutoff is crossed")
-        }
-    }
-
-    /// A queued message belongs to the exact grant that admitted it. Stopping oversight ends it, and
-    /// re-adding the same pair starts empty rather than inheriting authority the user removed.
-    func testUnlinkDiscardsTheEntryAndReAddingTheSamePairStartsEmpty() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        _ = await queueSend(fixture, key: "key-1")
-        let queued = await pendingSend(fixture)
-        XCTAssertNotNil(queued?.pending)
-
-        let resolvedReference = await linkReference(fixture)
-        let reference = try XCTUnwrap(resolvedReference)
-        await fixture.bridge.revokeLink(linkID: reference.linkID, generation: reference.generation)
-        _ = await addLink(fixture)
-
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending, "A re-added pair must not inherit a queued message")
-        XCTAssertNil(projection?.lastResult, "Nor the outcome the previous generation retained")
-        stageReadyTarget(fixture)
-        await publishTargetActivity(fixture, status: .idle, activity: 2000)
-        await settleDrains { fixture.host.sendRequests.count > 1 }
-        XCTAssertEqual(
-            fixture.host.sendRequests.count,
-            1,
-            "Nothing may be delivered against the new generation"
-        )
-    }
-
-    /// Queued sends are pre-authorization for a delivery the user is not present for, so quitting
-    /// ends them rather than carrying them across a relaunch.
-    func testTerminationFreezeDiscardsQueuedSends() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        _ = await queueSend(fixture, key: "key-1")
-        let queued = await pendingSend(fixture)
-        XCTAssertNotNil(queued?.pending)
-        let resolvedCancelTarget = await authorizedSendTarget(fixture)
-        let target = try XCTUnwrap(resolvedCancelTarget)
-
-        fixture.bridge.freezeForTermination()
-
-        let afterFreeze = await pendingSend(fixture)
-        XCTAssertNil(afterFreeze?.pending)
-        let refused = await fixture.bridge.queueSend(
-            target: target,
-            message: "ship it",
-            idempotencyKey: "key-2",
-            workflowReference: nil,
-            replacePending: false
-        )
-        XCTAssertEqual(refused, .send(.rejected(.shuttingDown)))
-    }
-
-    /// A rejection the drain can never resolve ends the entry with a retained, non-retryable outcome
-    /// rather than parking it forever against something that can only be re-rejected.
-    func testAKeyTakenByAConflictingImmediateSendEndsTheQueuedEntryTruthfully() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        _ = await queueSend(fixture, message: "queued text", key: "key-1")
-
-        // An immediate send spends the same key on different text, so the ledger permanently holds a
-        // receipt whose payload identity the queued entry can never match.
-        stageReadyTarget(fixture)
-        let resolvedImmediateTarget = await authorizedSendTarget(fixture)
-        let immediate = try XCTUnwrap(resolvedImmediateTarget)
-        guard case .receipt = await fixture.bridge.send(
-            target: immediate,
-            message: "different text",
-            idempotencyKey: "key-1"
-        ) else { return XCTFail("precondition: the immediate send must deliver") }
-
-        await publishTargetActivity(fixture, status: .idle, activity: 2000)
-        await settleDrains { await self.pendingSend(fixture)?.pending == nil }
-
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending)
-        XCTAssertEqual(projection?.lastResult?.outcome, .rejected(.idempotencyConflict))
-        XCTAssertEqual(
-            fixture.host.sendRequests.count,
-            2,
-            "The queued text must never be delivered under a key that means something else"
-        )
-    }
-
-    /// Settlement — not readiness — is what releases an entry parked behind an in-flight send.
-    ///
-    /// Nothing about the *target* changes while another send under the same key settles, so no
-    /// readiness publication is coming to retrigger this drain. Without the ledger's own settlement
-    /// trigger the entry would wait forever behind a send that already finished.
-    func testAnEntryParkedBehindAnInFlightSendUnderItsKeyDrainsWhenThatSendSettles() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        _ = await queueSend(fixture, message: "review the diff", key: "key-1")
-        let admittedParkReason = await pendingSend(fixture)?.pending?.parkReason
-        XCTAssertEqual(
-            admittedParkReason,
-            .targetReadiness,
-            "precondition: a busy target parks the entry on the readiness event"
-        )
-
-        // An immediate retry of the very same delivery holds the ledger key the queued entry drains
-        // under. From inside that reservation window the key is genuinely in flight, so the drain
-        // this readiness publication schedules must park on the send rather than fail the entry.
-        stageReadyTarget(fixture)
-        fixture.host.beforeSendCommit = { [weak self] in
-            guard let self else { return }
-            await publishTargetActivity(fixture, status: .idle, activity: 2000)
-            await settleDrains {
-                await self.pendingSend(fixture)?.pending?.parkReason == .sendInProgress
-            }
-        }
-
-        let resolvedTarget = await authorizedSendTarget(fixture)
-        let immediate = try XCTUnwrap(resolvedTarget)
-        guard case let .receipt(receipt) = await fixture.bridge.send(
-            target: immediate,
-            message: "review the diff",
-            idempotencyKey: "key-1"
-        ) else { return XCTFail("precondition: the immediate send must deliver") }
-        XCTAssertFalse(receipt.duplicate)
-
-        await settleDrains { await self.pendingSend(fixture)?.pending == nil }
-
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(
-            projection?.pending,
-            "The settlement trigger must release an entry no readiness event would have retried"
-        )
-        XCTAssertEqual(projection?.lastResult?.idempotencyKey, "key-1")
-        guard case let .delivered(settled) = try XCTUnwrap(projection?.lastResult?.outcome) else {
-            return XCTFail("Expected the parked entry to settle on the delivery that overtook it")
-        }
-        XCTAssertTrue(settled.duplicate, "The queued text already landed under this key")
-        XCTAssertEqual(settled.targetItemID, receipt.targetItemID)
-        XCTAssertEqual(
-            fixture.host.sendRequests.count,
-            2,
-            "The parked entry must not reach the target transaction a second time"
-        )
-    }
-
-    // MARK: Mid-drain trigger fence
-
-    /// Mutable capture for the entry state a hook observes from inside the drain.
-    private final class MissedTriggerBox {
-        var value: Set<AgentSessionLinkPendingSend.ParkReason>?
-    }
-
-    /// The readiness edge a drain races is the only one its park will ever wait for.
-    ///
-    /// A drain reads the target once, at its start, and decides how to park several awaits later. A
-    /// publication that lands inside that window finds an entry that is not `.pending`, so it has
-    /// nothing to schedule — and with no timer and no polling behind the queue, dropping it strands
-    /// the message for good.
-    func testAReadinessEdgeThatLandsMidDrainIsNotLostByThePark() async throws {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        fixture.host.beforeSendCommit = { [weak self] in
-            guard let self else { return }
-            // The re-drain the fence owes must find a target that now accepts the message.
-            fixture.host.beforeSendCommit = { [weak self] in self?.stageReadyTarget(fixture) }
-            // The target reports it is ready while this drain is already `.draining`.
-            await publishTargetActivity(fixture, status: .idle, activity: 2000)
-        }
-
-        let queued = await queueSend(fixture, message: "review the diff", key: "key-1")
-
-        XCTAssertEqual(
-            queued,
-            .queued(replaced: false, duplicate: false),
-            "precondition: the drain that raced the edge still parked the entry"
-        )
-        await settleDrains { await self.pendingSend(fixture)?.pending == nil }
-
-        let projection = await pendingSend(fixture)
-        XCTAssertNil(projection?.pending, "the edge that landed mid-drain must still be consumed")
-        guard case .delivered = try XCTUnwrap(projection?.lastResult?.outcome) else {
-            return XCTFail("Expected the re-drain to deliver the queued message")
-        }
-        XCTAssertEqual(
-            fixture.host.sendRequests.count,
-            2,
-            "exactly one re-drain, caused by the edge the first drain raced — not a retry loop"
-        )
-        XCTAssertEqual(fixture.host.sendRequests.last?.request.message, "review the diff")
-    }
-
-    /// A settlement that lands mid-drain is captured on the same fence, and releases only a park it
-    /// actually frees.
-    ///
-    /// Both halves matter. The capture is what stops an entry parked on the ledger from waiting for a
-    /// slot that was freed while it was suspended; the reason match is what stops a drain's own
-    /// settlement from re-driving every other draining entry, which would be a livelock rather than a
-    /// fence. This also covers the reservation the workflow-unavailable path releases: it stages no
-    /// target work at all, so the trigger it fires is the only evidence it settled the ledger.
-    func testASettlementEdgeThatLandsMidDrainIsRecordedAndReleasesOnlyAMatchingPark() async {
-        let fixture = makeFixture()
-        _ = await addLink(fixture)
-        stageBusyTarget(fixture)
-        let recorded = MissedTriggerBox()
-        fixture.host.beforeSendCommit = { [weak self] in
-            guard let self else { return }
-            fixture.host.beforeSendCommit = nil
-            guard let target = await authorizedSendTarget(fixture) else { return }
-            // A second key reserves and releases a ledger slot on this link while the queued entry is
-            // `.draining`, without ever reaching the target transaction.
-            let unavailable = await fixture.bridge.send(
-                target: target,
-                message: "unrelated",
-                idempotencyKey: "key-2",
-                workflowReference: .id("missing-workflow")
-            )
-            XCTAssertEqual(unavailable, .workflowUnavailable(reference: "missing-workflow"))
-            recorded.value = await pendingSend(fixture)?.pending?.missedDrainTriggers
-        }
-
-        let queued = await queueSend(fixture, message: "review the diff", key: "key-1")
-
-        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
-        XCTAssertEqual(
-            recorded.value,
-            [.sendInProgress, .ledgerSaturated],
-            "a reservation released on this link must be recorded, not dropped, on a draining entry"
-        )
-        let projection = await pendingSend(fixture)
-        XCTAssertEqual(projection?.pending?.parkReason, .targetReadiness)
-        XCTAssertEqual(
-            projection?.pending?.missedDrainTriggers,
-            [],
-            "the record is spent by the park it raced, whether or not it released it"
-        )
-        await settleDrains { fixture.host.sendRequests.count > 1 }
-        XCTAssertEqual(
-            fixture.host.sendRequests.count,
-            1,
-            "a settlement must not re-drive an entry that is waiting on target readiness"
-        )
-    }
-
-    /// The fence's own rule, including the ledger interleavings the transaction stack cannot stage:
-    /// a park only re-drives itself when the exact edge it is waiting for already passed.
-    func testMidDrainTriggerRecordReleasesOnlyTheParkItMatchesAndIsSpentEitherWay() {
-        var entry = slotEntry(key: "a", digest: "d1", phase: .pending)
-        let otherLink = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
-
-        func note(settledOn settled: DomainAgentSessionLinkReference) {
-            entry.beginDrainWindow()
-            XCTAssertEqual(entry.phase, .draining)
-            entry.noteMissedDrainTriggers(AgentSessionLinkPendingSend.parkReasonsReleased(
-                bySendSettlementOn: settled,
-                forEntryOn: entry.reference
-            ))
-        }
-
-        // Same-link settlement: releases this link's in-flight-send park and the authority-wide one.
-        note(settledOn: entry.reference)
-        XCTAssertTrue(entry.park(reason: .ledgerSaturated))
-        XCTAssertEqual(entry.phase, .pending)
-        XCTAssertEqual(entry.parkReason, .ledgerSaturated)
-        XCTAssertTrue(entry.missedDrainTriggers.isEmpty, "the record is consumed by the park that used it")
-        note(settledOn: entry.reference)
-        XCTAssertTrue(entry.park(reason: .sendInProgress))
-
-        // The same edge against a park it does not free: the readiness publication this entry now
-        // waits for has not happened yet and will be delivered normally.
-        note(settledOn: entry.reference)
-        XCTAssertFalse(entry.park(reason: .targetReadiness))
-        XCTAssertTrue(entry.missedDrainTriggers.isEmpty, "a record that releases nothing is still spent")
-
-        // Another link's settlement frees an authority-wide slot but not this link's in-flight send.
-        note(settledOn: otherLink)
-        XCTAssertFalse(entry.park(reason: .sendInProgress))
-        note(settledOn: otherLink)
-        XCTAssertTrue(entry.park(reason: .ledgerSaturated))
-
-        // Readiness is the one trigger that is not park-reason specific: proof the target moved is
-        // worth re-evaluating whatever the entry parked on.
-        for reason in [
-            AgentSessionLinkPendingSend.ParkReason.targetReadiness,
-            .sendInProgress,
-            .ledgerSaturated
-        ] {
-            entry.beginDrainWindow()
-            entry.noteMissedDrainTriggers(
-                AgentSessionLinkPendingSend.parkReasonsReleasedByTargetReadiness
-            )
-            XCTAssertTrue(entry.park(reason: reason))
-        }
-    }
-
-    // MARK: Slot arbitration
-
-    private func slotEntry(key: String, digest: String, phase: AgentSessionLinkPendingSend.Phase) -> AgentSessionLinkPendingSend {
-        let targetEndpoint = makeCandidate(windowID: 2).domainEndpoint
-        return AgentSessionLinkPendingSend(
-            revision: UUID(),
-            reference: DomainAgentSessionLinkReference(linkID: UUID(), generation: 1),
-            observerEndpoint: makeCandidate(windowID: 1).domainEndpoint,
-            targetSessionID: targetEndpoint.sessionID,
-            targetEndpoint: targetEndpoint,
-            message: "queued",
-            idempotencyKey: key,
-            requestDigest: digest,
-            workflow: nil,
-            queuedAt: Date(timeIntervalSince1970: 1000),
-            phase: phase
-        )
-    }
-
-    func testPendingSendMatchesOnlyItsCapturedTargetIncarnation() {
-        let entry = slotEntry(key: "k", digest: "d", phase: .pending)
-        let exact = entry.targetEndpoint
-        let rebound = makeCandidate(
-            windowID: exact.windowID,
-            sessionID: exact.sessionID,
-            workspaceID: exact.workspaceID,
-            tabID: exact.tabID,
-            persistentBindingGeneration: UUID(),
-            bindingTransitionGeneration: exact.bindingTransitionGeneration
-        ).domainEndpoint
-        XCTAssertTrue(entry.addresses(exact))
-        XCTAssertFalse(entry.addresses(rebound), "A reused session UUID cannot inherit a queued send")
-    }
-
-    /// The arbitration runs twice per admission — once before anything is resolved and again after
-    /// those awaits — so it has to be one rule rather than two approximations of one.
-    func testSlotArbitrationCoversEveryAdmissionCase() {
-        XCTAssertEqual(
-            AgentSessionLinkPendingSend.slotDecision(
-                current: nil,
-                idempotencyKey: "a",
-                requestDigest: "d1",
-                replacePending: false
-            ),
-            .install(replaced: false)
-        )
-        let entry = slotEntry(key: "a", digest: "d1", phase: .pending)
-        XCTAssertEqual(
-            AgentSessionLinkPendingSend.slotDecision(
-                current: entry,
-                idempotencyKey: "a",
-                requestDigest: "d1",
-                replacePending: false
-            ),
-            .replay(revision: entry.revision)
-        )
-        XCTAssertEqual(
-            AgentSessionLinkPendingSend.slotDecision(
-                current: entry,
-                idempotencyKey: "a",
-                requestDigest: "d2",
-                replacePending: true
-            ),
-            .conflict,
-            "replace_pending must not turn a same-key payload change into a replacement"
-        )
-        XCTAssertEqual(
-            AgentSessionLinkPendingSend.slotDecision(
-                current: entry,
-                idempotencyKey: "b",
-                requestDigest: "d2",
-                replacePending: false
-            ),
-            .occupied
-        )
-        XCTAssertEqual(
-            AgentSessionLinkPendingSend.slotDecision(
-                current: entry,
-                idempotencyKey: "b",
-                requestDigest: "d2",
-                replacePending: true
-            ),
-            .install(replaced: true)
-        )
-        for phase in [AgentSessionLinkPendingSend.Phase.committing, .committed] {
-            XCTAssertEqual(
-                AgentSessionLinkPendingSend.slotDecision(
-                    current: slotEntry(key: "a", digest: "d1", phase: phase),
-                    idempotencyKey: "b",
-                    requestDigest: "d2",
-                    replacePending: true
-                ),
-                .tooLate,
-                "An entry past its cutoff cannot be displaced"
-            )
-        }
     }
 
     func testSendFromADriftedObserverIsDeniedWithoutReachingTheTarget() async throws {
@@ -9097,7 +8116,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             )
         }
         fixture.host.laneCreationHandler = { windowID, workspaceID, creatorID, name, selection in
-            try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+            try await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCreateLane(
                 destinationWindowID: windowID, workspaceID: workspaceID,
                 creatorSessionID: creatorID, sessionName: name, selection: selection
             )
@@ -10412,16 +9431,14 @@ extension AgentSessionLinkRuntimeBridgeTests {
         let sample = try XCTUnwrap(samples.last)
         XCTAssertNil(sample.managedMetadata)
         XCTAssertTrue(sample.hasPendingInteraction)
-        XCTAssertNil(sample.runFacts)
+        XCTAssertNil(sample.supplementalNeedsUser)
     }
 
     func testSupplementalWaitSeedPublishesInitialProofLossWithoutPublicChange() async throws {
         for pending in [false, true] {
             for lossIsFirstReplay in [false, true] {
                 let fixture = makeFixture()
-                fixture.host.runFacts[fixture.target.sessionID] = .init(
-                    settledThrough: 8, ordinaryThrough: 8, supplementalNeedsUser: pending
-                )
+                fixture.host.supplementalNeedsUser[fixture.target.sessionID] = pending
                 guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
                 await fixture.bridge.test_settleProjections()
                 let initial = await pollState(fixture)
@@ -10431,11 +9448,11 @@ extension AgentSessionLinkRuntimeBridgeTests {
                     await fixture.bridge.test_settleTargetPublications()
                     XCTAssertEqual(fixture.bridge.test_sourcePublicationSequence(for: fixture.target.sessionID), sequence)
                 }
-                fixture.host.runFacts.removeValue(forKey: fixture.target.sessionID)
+                fixture.host.supplementalNeedsUser.removeValue(forKey: fixture.target.sessionID)
                 fixture.host.fireObservation(for: fixture.target.sessionID)
                 await fixture.bridge.test_settleTargetPublications()
                 let envelope = await fixture.authority.observationSnapshot(forTargetEndpoint: fixture.target.domainEndpoint)
-                XCTAssertNil(try XCTUnwrap(envelope).runFacts)
+                XCTAssertNil(try XCTUnwrap(envelope).supplementalNeedsUser)
                 XCTAssertEqual(fixture.bridge.test_sourcePublicationSequence(for: fixture.target.sessionID), sequence + 1)
                 let final = await pollState(fixture)
                 XCTAssertEqual(final?.changeSequence, initial?.changeSequence)
@@ -10464,7 +9481,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
             }
             fixture.host.snapshotOverrides[fixture.target.sessionID] = observation(false)
             if supplementary {
-                fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 0, ordinaryThrough: 0, supplementalNeedsUser: false)
+                fixture.host.supplementalNeedsUser[fixture.target.sessionID] = false
             }
             guard case .added = await addLink(fixture),
                   case let .reserved(reservation, _) = await fixture.authority.reserveLink(observer: other.domainEndpoint, target: fixture.target.domainEndpoint, capabilities: [.poll]),
@@ -10473,7 +9490,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
             await fixture.bridge.test_refreshStatus(sessionIDs: [fixture.observer.sessionID, other.sessionID])
             let initial = await pollState(fixture)
             if supplementary {
-                fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 0, ordinaryThrough: 0, supplementalNeedsUser: true)
+                fixture.host.supplementalNeedsUser[fixture.target.sessionID] = true
             } else {
                 fixture.host.snapshotOverrides[fixture.target.sessionID] = observation(true)
             }
@@ -10564,146 +9581,34 @@ extension AgentSessionLinkRuntimeBridgeTests {
         }
     }
 
-    func testFactsOnlyPublicationPairsWithoutPublicSequenceOrReadinessActivityAndDeduplicates() async throws {
+    func testChildActivityRefreshesPollWithoutPublicChangeOrPassiveDebt() async throws {
         let fixture = makeFixture()
-        fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 8, ordinaryThrough: 8)
-        guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
-        fixture.host.fireObservation(for: fixture.target.sessionID)
-        await fixture.bridge.test_settleTargetPublications()
-        let seedValue = await pollState(fixture)
-        let seed = try XCTUnwrap(seedValue)
-        let reads = fixture.host.observationSnapshotCalls[fixture.target.sessionID, default: 0]
-        let discoveries = fixture.host.candidateReadCount
-        fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 9, ordinaryThrough: 8)
-        fixture.host.fireObservation(for: fixture.target.sessionID)
-        await fixture.bridge.test_settleTargetPublications()
-        let quietValue = await pollState(fixture)
-        let quiet = try XCTUnwrap(quietValue)
-        XCTAssertEqual(quiet.changeSequence, seed.changeSequence, "private facts never forge public activity")
-        XCTAssertEqual(fixture.host.observationSnapshotCalls[fixture.target.sessionID, default: 0], reads + 1)
-        XCTAssertEqual(fixture.host.candidateReadCount, discoveries, "facts fanout uses existing inbound index, not discovery")
-        XCTAssertTrue(try XCTUnwrap(fixture.host.publishedPassiveNoticesByEndpoint[fixture.observer.domainEndpoint]).entries.isEmpty)
-        fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 10, ordinaryThrough: 10)
-        fixture.host.fireObservation(for: fixture.target.sessionID)
-        await fixture.bridge.test_settleTargetPublications()
-        let snapshot = try XCTUnwrap(fixture.host.publishedPassiveNoticesByEndpoint[fixture.observer.domainEndpoint])
-        let entry = try XCTUnwrap(snapshot.entries.first)
-        XCTAssertEqual(entry.fromStatus, .idle)
-        XCTAssertEqual(entry.toStatus, .idle)
-        XCTAssertEqual(entry.runFacts, .init(settledThrough: 10, ordinaryThrough: 10))
-        let sequence = fixture.bridge.test_sourcePublicationSequence(for: fixture.target.sessionID)
-        fixture.host.fireObservation(for: fixture.target.sessionID)
-        await fixture.bridge.test_settleTargetPublications()
-        XCTAssertEqual(fixture.bridge.test_sourcePublicationSequence(for: fixture.target.sessionID), sequence)
-        XCTAssertEqual(fixture.host.publishedPassiveNoticesByEndpoint[fixture.observer.domainEndpoint], snapshot)
-    }
-
-    func testW0dAuthorityAwaitConsumesTheExactPointInTimePairInBothOrderings() async throws {
-        for afterAuthorityRead in [false, true] {
-            let fixture = makeFixture()
-            let old = try XCTUnwrap(AgentRunQuietFacts(settledThrough: 8, ordinaryThrough: 8))
-            let newer = try XCTUnwrap(AgentRunQuietFacts(settledThrough: 9, ordinaryThrough: 9))
-            fixture.host.runFacts[fixture.target.sessionID] = old
-            guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
-            fixture.host.snapshotOverrides[fixture.target.sessionID] = quietSnapshot(fixture, status: .awaitingUser)
-            fixture.host.fireObservation(for: fixture.target.sessionID)
-            await fixture.bridge.test_settleTargetPublications()
-            var interleaved = false
-            var samples: [AgentSessionLinkPassiveStatusNotices.Sample] = []
-            fixture.bridge.test_onPassiveSample = { samples.append($0) }
-            let accepted = expectation(description: "newer publication accepted")
-            fixture.bridge.test_afterTargetPublicationAcceptance = { _ in accepted.fulfill() }
-            let interleave: @MainActor (DomainAgentSessionLinkEndpointIdentity) async -> Void = { endpoint in
-                guard endpoint == fixture.target.domainEndpoint, !interleaved else { return }
-                interleaved = true
-                fixture.host.runFacts[fixture.target.sessionID] = newer
-                fixture.host.snapshotOverrides[fixture.target.sessionID] = self.quietSnapshot(fixture, status: .idle)
-                fixture.host.fireObservation(for: fixture.target.sessionID)
-                await self.fulfillment(of: [accepted], timeout: 5)
-            }
-            if afterAuthorityRead { fixture.bridge.test_afterPassiveObservationSnapshot = interleave }
-            else { fixture.bridge.test_beforePassiveObservationSnapshot = interleave }
-            await fixture.bridge.test_refreshStatus(sessionIDs: [fixture.observer.sessionID])
-            fixture.bridge.test_beforePassiveObservationSnapshot = nil
-            fixture.bridge.test_afterPassiveObservationSnapshot = nil
-            fixture.bridge.test_afterTargetPublicationAcceptance = nil
-            XCTAssertTrue(interleaved)
-            let first = try XCTUnwrap(samples.first)
-            XCTAssertEqual(first.status, afterAuthorityRead ? .waiting : .idle)
-            XCTAssertEqual(
-                first.runFacts,
-                afterAuthorityRead ? old : newer,
-                "No status/facts mixing or downgrade to nil; accepted older same-owner pair is legitimate"
+        let child = UUID()
+        func publish(activity: Date) {
+            fixture.host.snapshotOverrides[fixture.target.sessionID] = .init(
+                sessionID: fixture.target.sessionID, displayName: "Worker", providerDisplayName: nil, status: .idle,
+                board: .init(
+                    runOutcome: .completed, failureReason: nil, sendBlockers: [],
+                    subagentRunning: 0, subagentFinished: 1, subagentCountsKnown: true,
+                    children: [.init(sessionID: child, name: "Child", running: false, lastActivityAt: activity)]
+                ),
+                idleForSend: true, pendingInteractionKind: nil, latestVisibleAssistantPreview: nil,
+                visibleRowCount: 0, lastActivityAt: .distantPast
             )
-            // Public-change completion uses the existing change feed, not a facts-only retry.
-            await fixture.bridge.test_refreshStatus(sessionIDs: [fixture.observer.sessionID])
-            XCTAssertEqual(samples.last?.status, .idle)
-            XCTAssertEqual(samples.last?.runFacts, newer)
-            fixture.bridge.test_onPassiveSample = nil
         }
-    }
-
-    func testW0dSupersededKnownTenThenUnchangedNilElevenActuallyFansOut() async {
-        let fixture = makeFixture()
-        fixture.host.runFacts[fixture.target.sessionID] = .zero
+        publish(activity: .distantPast)
         guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
-        for value in 2 ... 9 {
-            fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: UInt64(value), ordinaryThrough: 0)
-            fixture.host.fireObservation(for: fixture.target.sessionID)
-            await fixture.bridge.test_settleTargetPublications()
-        }
-        let publicBefore = await pollState(fixture)
-        let completionGate = TestReleaseFence(name: "known ten accepted, completion not applied")
-        let sampleGate = TestReleaseFence(name: "known ten sampled, application not started")
-        defer { completionGate.release()
-            sampleGate.release()
-        }
-        let tenAccepted = expectation(description: "ten accepted")
-        let elevenAccepted = expectation(description: "eleven accepted")
-        fixture.bridge.test_afterTargetPublicationAcceptance = { sequence in
-            if sequence == 10 { tenAccepted.fulfill()
-                await completionGate.enterAndWait()
-            }
-            if sequence == 11 { elevenAccepted.fulfill() }
-        }
-        fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 10, ordinaryThrough: 0)
-        fixture.host.fireObservation(for: fixture.target.sessionID)
-        await fulfillment(of: [tenAccepted], timeout: 5)
-        let sampled = expectation(description: "ten sampled")
-        var heldSample = false
-        fixture.bridge.test_afterPassiveObservationSnapshot = { _ in
-            guard !heldSample else { return }
-            heldSample = true
-            sampled.fulfill()
-            await sampleGate.enterAndWait()
-        }
-        var samples: [AgentRunQuietFacts?] = []
-        fixture.bridge.test_onPassiveSample = { samples.append($0.runFacts) }
-        let refresh = Task { await fixture.bridge.test_refreshStatus(sessionIDs: [fixture.observer.sessionID]) }
-        await fulfillment(of: [sampled], timeout: 5)
-        fixture.host.runFacts.removeValue(forKey: fixture.target.sessionID)
-        fixture.host.fireObservation(for: fixture.target.sessionID)
-        XCTAssertEqual(fixture.bridge.test_sourcePublicationSequence(for: fixture.target.sessionID), 11)
-        completionGate.release() // ten's completion is obsolete; no private cache is available/needed.
-        await fulfillment(of: [elevenAccepted], timeout: 5)
-        sampleGate.release()
-        await refresh.value
-        await fixture.bridge.test_settleTargetPublications()
-        fixture.bridge.test_afterPassiveObservationSnapshot = nil
-        fixture.bridge.test_afterTargetPublicationAcceptance = nil
-        fixture.bridge.test_onPassiveSample = nil
-        XCTAssertEqual(samples.count, 2, "one sampled pass plus the actual queued nil fanout; no latest-batch retry")
-        XCTAssertEqual(samples.first, .init(settledThrough: 10, ordinaryThrough: 0))
-        guard let closingFacts = samples.last else { return XCTFail("missing closing sample container") }
-        XCTAssertNil(closingFacts)
-        let envelope = await fixture.authority.observationSnapshot(forTargetEndpoint: fixture.target.domainEndpoint)
-        XCTAssertEqual(envelope?.sourcePublicationSequence, 11)
-        XCTAssertNil(envelope?.runFacts)
-        let publicAfter = await pollState(fixture)
-        XCTAssertEqual(publicAfter?.changeSequence, publicBefore?.changeSequence)
+        await fixture.bridge.test_settleProjections()
+        let initial = await pollState(fixture)
+        let activity = Date(timeIntervalSince1970: 500)
+        publish(activity: activity)
         fixture.host.fireObservation(for: fixture.target.sessionID)
         await fixture.bridge.test_settleTargetPublications()
-        XCTAssertEqual(fixture.bridge.test_sourcePublicationSequence(for: fixture.target.sessionID), 11, "identical nil pair remains deduplicated")
+        let refreshed = await pollState(fixture)
+        XCTAssertEqual(refreshed?.snapshot.board.children.first?.lastActivityAt, activity)
+        XCTAssertEqual(refreshed?.changeSequence, initial?.changeSequence)
+        let passive = try XCTUnwrap(fixture.host.publishedPassiveNoticesByEndpoint[fixture.observer.domainEndpoint])
+        XCTAssertTrue(passive.entries.isEmpty)
     }
 
     func testInitialBaselineRejectsAnAbsentObservationOwnerReplacedBeforePublication() async {
@@ -10750,441 +9655,5 @@ extension AgentSessionLinkRuntimeBridgeTests {
         fixture.bridge.test_onPassiveSample = nil
         XCTAssertTrue(replaced)
         XCTAssertEqual(applied.count, 1, "Reject only the first observer's obsolete pair; the other observer must still receive this same refresh pass")
-    }
-
-    func testW0dObsoleteObservationOwnerRejectsTheWholeEnvelopeWithoutPayingDebt() async throws {
-        let fixture = makeFixture()
-        fixture.host.runFacts[fixture.target.sessionID] = .zero
-        guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
-        fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 1, ordinaryThrough: 1)
-        fixture.host.fireObservation(for: fixture.target.sessionID)
-        await fixture.bridge.test_settleTargetPublications()
-        let before = try XCTUnwrap(passiveSnapshot(fixture))
-        XCTAssertEqual(before.entries.first?.ordinaryThrough, 1)
-        let publications = fixture.host.passiveNoticePublicationCount
-        var replaced = false
-        var applied: [AgentSessionLinkPassiveStatusNotices.Sample] = []
-        fixture.bridge.test_onPassiveSample = { applied.append($0) }
-        fixture.bridge.test_afterPassiveObservationSnapshot = { _ in
-            guard !replaced else { return }
-            replaced = true
-            fixture.host.runFacts.removeValue(forKey: fixture.target.sessionID)
-            fixture.bridge.test_reinstallObservation(for: fixture.target)
-        }
-        await fixture.bridge.test_refreshStatus(sessionIDs: [fixture.observer.sessionID])
-        XCTAssertTrue(replaced)
-        XCTAssertTrue(applied.isEmpty, "must not apply obsolete status with nil facts")
-        XCTAssertEqual(passiveSnapshot(fixture), before, "rejecting ownership does not rebaseline or clear unpaid debt")
-        XCTAssertEqual(fixture.host.passiveNoticePublicationCount, publications)
-        fixture.bridge.test_afterPassiveObservationSnapshot = nil
-        fixture.bridge.test_onPassiveSample = nil
-        fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 2, ordinaryThrough: 2)
-        fixture.host.fireObservation(for: fixture.target.sessionID)
-        await fixture.bridge.test_settleTargetPublications()
-        XCTAssertEqual(passiveSnapshot(fixture)?.entries.first?.ordinaryThrough, 2)
-    }
-
-    private func quietSnapshot(_ fixture: Fixture, status: DomainAgentSessionLinkStatus) -> DomainAgentSessionObservationSnapshot {
-        .init(
-            sessionID: fixture.target.sessionID,
-            displayName: "Build API",
-            providerDisplayName: "Codex CLI",
-            status: status,
-            board: .empty,
-            idleForSend: status == .idle,
-            pendingInteractionKind: nil,
-            latestVisibleAssistantPreview: "unchanged",
-            visibleRowCount: 2,
-            lastActivityAt: Date(timeIntervalSince1970: 100)
-        )
-    }
-}
-
-extension AgentSessionLinkRuntimeBridgeTests {
-    /// Fixed headless topology. Time values are diagnostic evidence, not hardware-dependent CI
-    /// assertions. The asserted work bounds cover exact lookup/publication/queue behavior.
-    func testQuietScaleThreeHundredChatsThirtyFourWindowsTenLinksSixObservers() async throws {
-        let started = ContinuousClock.now
-        let fixture = makeFixture()
-        let replay = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, replayTranscript: true)
-        let sources = (0 ..< 300).map { _ in replay.makeSession(agent: .codexExec) }
-        let candidates = sources.enumerated().map { index, source in
-            makeCandidate(windowID: index % 34 + 1, tabID: source.tabID, displayName: "Task \(index)")
-        }
-        for (source, candidate) in zip(sources, candidates) {
-            source.testInstallPersistentSessionBinding(sessionID: candidate.sessionID)
-            for index in 0 ..< 6 {
-                source.appendItem(.user("retained request \(index)"))
-                source.appendItem(.assistant("retained response \(index)"))
-            }
-        }
-        let dormant = AgentTranscript(turns: (0 ..< 8).map { _ in AgentQuietCheckInReplay.toolHeavyTurn(date: .distantPast) })
-        let dormantOldCache = AgentTranscriptProjectionBuilder.buildWithCaches(from: dormant, protection: .none, turnCaches: [:])
-        sources[299].transcript = AgentTranscriptCompactor.compact(dormant)
-        XCTAssertTrue(sources[299].transcript.allActivities.isEmpty)
-        let dormantInputs = dormantOldCache.updatedTurnCaches.values.flatMap(\.workingBlocks).flatMap(\.displaySummaryInputs)
-        XCTAssertEqual(dormantInputs.flatMap(\.rows).count, 400)
-        XCTAssertEqual(dormantInputs.flatMap(\.rows).reduce(0) { $0 + ($1.narration?.utf8.count ?? 0) }, 1968)
-        fixture.host.candidates = candidates
-        for candidate in candidates {
-            fixture.host.runFacts[candidate.sessionID] = .zero
-        }
-        let links = [(0, 6), (0, 7), (1, 6), (1, 8), (2, 7), (2, 9), (3, 8), (4, 9), (5, 6), (5, 7)]
-        for (observer, target) in links {
-            guard case .added = await fixture.bridge.addMonitorLink(observerEndpoint: candidates[observer].domainEndpoint, targetEndpoint: candidates[target].domainEndpoint) else { return XCTFail("scale link failed") }
-        }
-        await fixture.bridge.test_settleProjections()
-        await fixture.bridge.test_settleTargetPublications()
-        let setup = started.duration(to: .now)
-        let fullReads = fixture.host.candidateReadCount
-        let visits = fixture.host.boundedCandidateVisits
-        let observers = Set(candidates.prefix(6).map(\.sessionID))
-        let store = AgentSessionLinkOutboundPromptClaimStore()
-        // Isolate synchronous production-reducer cost using the real integrated bridge samples.
-        // The whole indexed refresh awaits authority per linked target, so its wall duration is
-        // retained separately and must not be mislabeled synchronous actor work.
-        var capturedSamples: [AgentSessionLinkPassiveStatusNotices.Sample] = []
-        fixture.bridge.test_onPassiveSample = { capturedSamples.append($0) }
-        await fixture.bridge.test_refreshStatus(sessionIDs: observers)
-        func exactSamples(_ inventory: AgentSessionLinkPromptInventory) throws -> [AgentSessionLinkPassiveStatusNotices.Sample] {
-            try inventory.items.map { item in
-                try XCTUnwrap(capturedSamples.last(where: { $0.reference == item.reference }))
-            }
-        }
-        var timingReducers: [AgentSessionLinkPassiveStatusNotices] = []
-        for observer in candidates.prefix(6) {
-            let inventory = try XCTUnwrap(fixture.host.publishedInventoriesByEndpoint[observer.domainEndpoint])
-            var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer.domainEndpoint)
-            try reducer.enable(samples: exactSamples(inventory), linkSetRevision: inventory.linkSetRevision, observedAt: .distantPast)
-            timingReducers.append(reducer)
-        }
-        var claimMS: [Double] = [], receiptMS: [Double] = [], sealMS: [Double] = [], displayMS: [Double] = [], frameMS: [Double] = [], refreshWallMS: [Double] = [], reducerMS: [Double] = []
-        var physicalDispatches = 0
-        var warmClaimMS: [Double] = []
-        func milliseconds(_ duration: Duration) -> Double {
-            Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
-        }
-        for iteration in 0 ..< 64 {
-            capturedSamples.removeAll(keepingCapacity: true)
-            let index = 6 + iteration % 4
-            let source = sources[index]
-            let candidate = candidates[index]
-            source.runState = .running
-            source.installRunID(UUID())
-            let owner = source.beginRunAttempt(source: "quiet-scale")
-            source.quietLedger.recordPhysicalDispatch(owner: owner, wakeID: UUID(), routineQuietCheckIn: true, alreadyAcquired: false)
-            if iteration % 8 == 0 { source.noteAcceptedTaskInput() }
-            let sealStart = ContinuousClock.now
-            source.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
-            sealMS.append(milliseconds(sealStart.duration(to: .now)))
-            // Commit the same sealed owner through the real terminal barrier. No second classification.
-            _ = await AgentRunTerminalCommitBarrier().commit(.init(
-                binding: replay.hooks.bindTerminalSession(source), ownership: owner, expectedRunID: source.runID,
-                terminalState: .completed, source: "quiet-scale", attachmentDisposition: .deleteFiles,
-                finalizeNonCodexUsage: false, supportsFollowUp: false, notifyTurnComplete: true, classifiesQuietCheckIn: true
-            ))
-            fixture.host.runFacts[candidate.sessionID] = source.quietLedger.facts
-            let frameStart = ContinuousClock.now
-            fixture.host.fireObservation(for: candidate.sessionID)
-            frameMS.append(milliseconds(frameStart.duration(to: .now)))
-            await fixture.bridge.test_settleTargetPublications()
-            let refreshStart = ContinuousClock.now
-            await fixture.bridge.test_refreshStatus(sessionIDs: observers)
-            // Includes actor hops/queueing, so this is a conservative wall measurement, NOT a
-            // claim that await duration is synchronous MainActor work or provider latency.
-            refreshWallMS.append(milliseconds(refreshStart.duration(to: .now)))
-            for (observerIndex, observer) in candidates.prefix(6).enumerated() {
-                let snapshot = try XCTUnwrap(fixture.host.publishedPassiveNoticesByEndpoint[observer.domainEndpoint])
-                XCTAssertLessThanOrEqual(snapshot.entries.count, 16)
-                let inventory = try XCTUnwrap(fixture.host.publishedInventoriesByEndpoint[observer.domainEndpoint])
-                let samples = try exactSamples(inventory)
-                let reducerStart = ContinuousClock.now
-                timingReducers[observerIndex].reconcile(samples: samples, linkSetRevision: inventory.linkSetRevision, deliverable: true, observedAt: .distantPast)
-                let timedSnapshot = timingReducers[observerIndex].snapshot
-                reducerMS.append(milliseconds(reducerStart.duration(to: .now)))
-                XCTAssertLessThanOrEqual(timedSnapshot.entries.count, inventory.items.count)
-                guard snapshot.entries.contains(where: \.isRoutineWakeEligible) else { continue }
-                let claimStart = ContinuousClock.now
-                let claim = try XCTUnwrap(store.claim(
-                    dispatchID: .autoWake(wakeID: UUID()), epoch: .init(endpoint: observer.domainEndpoint, allowsSupplement: true, providerContext: .claudeCode),
-                    inventory: inventory, passiveNotices: snapshot, routineQuietMode: .selfNoopTool, render: AgentSessionLinkPrompts.rendered
-                ))
-                claimMS.append(milliseconds(claimStart.duration(to: .now)))
-                XCTAssertLessThanOrEqual(claim.fragment.utf8.count, 24 * 1024)
-                if warmClaimMS.isEmpty {
-                    // Separate warm-render qualification from the small-N integrated samples:
-                    // 200 UNIQUE, unaccepted claims render the SAME actually owed full envelope.
-                    // This is not a same-ID cache-hit benchmark or 200 invented provider calls.
-                    let epoch = AgentSessionLinkPromptEpoch(endpoint: observer.domainEndpoint, allowsSupplement: true, providerContext: .claudeCode)
-                    var renderCalls = 0
-                    for _ in 0 ..< 200 {
-                        // A fresh store excludes the existing shared rendered-fingerprint cache,
-                        // not merely the same-dispatch claim cache. Count REAL renderer calls.
-                        let warmStore = AgentSessionLinkOutboundPromptClaimStore()
-                        let start = ContinuousClock.now
-                        let warm = warmStore.claim(dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: inventory, passiveNotices: snapshot, routineQuietMode: .selfNoopTool, render: { request in
-                            renderCalls += 1
-                            return AgentSessionLinkPrompts.rendered(request)
-                        })
-                        warmClaimMS.append(milliseconds(start.duration(to: .now)))
-                        XCTAssertEqual(warm?.fragment, claim.fragment)
-                        XCTAssertEqual(warm?.passive?.receipt, claim.passive?.receipt)
-                    }
-                    XCTAssertEqual(renderCalls, 200)
-                }
-                // This bounded fake transport accepts exactly the immutable chosen envelope.
-                physicalDispatches += 1
-                let receiptStart = ContinuousClock.now
-                store.accept(claim)
-                try fixture.bridge.applyPassiveMonitorNoticeReceipt(XCTUnwrap(claim.passive?.receipt), observerEndpoint: observer.domainEndpoint)
-                receiptMS.append(milliseconds(receiptStart.duration(to: .now)))
-            }
-            let materialized = AgentTranscriptProjectionBuilder.build(from: AgentTranscriptIO.buildTranscript(from: source.items, compact: false))
-            let presentation = AgentTranscriptPresentationSnapshot(revision: iteration, visibleBlocks: materialized.workingBlocks, workingBlocks: materialized.workingBlocks, visibleRows: materialized.workingRows, workingRows: materialized.workingRows, rowAnchorIndex: materialized.rowAnchorIndex, anchorBlockIndex: materialized.anchorBlockIndex)
-            let displayStart = ContinuousClock.now
-            _ = AgentTranscriptProjectionBuilder.maskForLocalDisplay(presentation, archivedBlocks: [], hiddenSourceIDs: source.quietLedger.hiddenSourceIDs)
-            displayMS.append(milliseconds(displayStart.duration(to: .now)))
-        }
-        XCTAssertEqual(fixture.host.candidateReadCount, fullReads, "No discovery scans of 300 chats/34 windows on critical work")
-        XCTAssertLessThanOrEqual(fixture.host.boundedCandidateVisits - visits, 64 * 150, "Indexed live-link fanout, not topology-sized work")
-        fixture.bridge.test_onPassiveSample = nil
-        let pubs = fixture.host.passiveNoticePublicationCount
-        let snapshot = fixture.host.publishedPassiveNoticesByEndpoint
-        let sequences = candidates[6 ..< 10].map { fixture.bridge.test_sourcePublicationSequence(for: $0.sessionID) }
-        for _ in 0 ..< 32 {
-            for target in candidates[6 ..< 10] {
-                fixture.host.fireObservation(for: target.sessionID)
-            }
-            await fixture.bridge.test_settleTargetPublications()
-            await fixture.bridge.test_refreshStatus(sessionIDs: observers)
-        }
-        XCTAssertEqual(fixture.host.candidateReadCount, fullReads, "Unchanged passes also perform zero discovery scans")
-        XCTAssertEqual(fixture.host.passiveNoticePublicationCount, pubs)
-        XCTAssertEqual(fixture.host.publishedPassiveNoticesByEndpoint, snapshot)
-        XCTAssertEqual(candidates[6 ..< 10].map { fixture.bridge.test_sourcePublicationSequence(for: $0.sessionID) }, sequences)
-        XCTAssertGreaterThan(physicalDispatches, 0)
-        func percentile(_ values: [Double]) -> Double {
-            values.sorted()[min(values.count - 1, Int(Double(values.count) * 0.99))]
-        }
-        print("QUIET_C5_SCALE chats=300 windows=34 links=10 observers=6 samples=64 setupMS=\(milliseconds(setup)) totalMS=\(milliseconds(started.duration(to: .now))) criticalDiscoveryScans=0 candidateVisits=\(fixture.host.boundedCandidateVisits - visits) physicalFakeAccepted=\(physicalDispatches) claimSamples=\(claimMS.count) warmFullRenderSamples=\(warmClaimMS.count) warmFullRenderP99MS=\(percentile(warmClaimMS)) warmFullRenderMaxMS=\(warmClaimMS.max()!) frameCaptureP99MS=\(percentile(frameMS)) synchronousReducerReplaySamples=\(reducerMS.count) synchronousReducerReplayP99MS=\(percentile(reducerMS)) indexedRefreshWallP99MS=\(percentile(refreshWallMS)) claimP99MS=\(percentile(claimMS)) receiptP99MS=\(percentile(receiptMS)) directSealP99MS=\(percentile(sealMS)) pureDisplayP99MS=\(percentile(displayMS)) displayMaxMS=\(displayMS.max()!) dormantHelperRows=400 dormantNarrationUTF8=1968 dormantRawPayloadFields=0")
-        print("QUIET_C5_CLAIM_TIMING integratedMS=\(claimMS) warmFullRenderMS=\(warmClaimMS)")
-        withExtendedLifetime(dormantOldCache) {}
-    }
-}
-
-/// W0(d) local feasibility recorder only. It observes real authority loop visits; it is not a
-/// product metric, a benchmark registry, an authority cache or an input to any decision.
-private final class W0dScanRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var measurements: [DomainAgentSessionLinkAuthority.TestScanMeasurement] = []
-
-    func append(_ value: DomainAgentSessionLinkAuthority.TestScanMeasurement) {
-        lock.withLock { measurements.append(value) }
-    }
-
-    func take() -> [DomainAgentSessionLinkAuthority.TestScanMeasurement] {
-        lock.withLock {
-            defer { measurements.removeAll(keepingCapacity: true) }
-            return measurements
-        }
-    }
-}
-
-extension AgentSessionLinkRuntimeBridgeTests {
-    func testW0dReciprocalRealGrantsPreserveFrozenDebtAttentionAndNonpropagatingQuietPairs() async throws {
-        let fixture = makeFixture()
-        fixture.host.runFacts[fixture.observer.sessionID] = .zero
-        fixture.host.runFacts[fixture.target.sessionID] = .zero
-        guard case .added = await addLink(fixture) else { return XCTFail("first grant") }
-        guard case .added = await fixture.bridge.addMonitorLink(observerEndpoint: fixture.target.domainEndpoint, targetEndpoint: fixture.observer.domainEndpoint) else { return XCTFail("reciprocal grant") }
-        fixture.bridge.test_startChangeFeed()
-        func snapshot(_ observer: AgentSessionLinkEndpointCandidate) throws -> AgentSessionLinkPassiveStatusNotices.Snapshot {
-            try XCTUnwrap(fixture.host.publishedPassiveNoticesByEndpoint[observer.domainEndpoint])
-        }
-        func publish(_ source: AgentSessionLinkEndpointCandidate, status: DomainAgentSessionLinkStatus, facts: AgentRunQuietFacts?) async {
-            let expectedStatus: AgentSessionLinkPassiveStatusNotices.Status = switch status {
-            case .idle: .idle
-            case .running: .running
-            case .awaitingUser: .waiting
-            }
-            let applied = expectation(description: "actual directional publication applied")
-            applied.assertForOverFulfill = false
-            fixture.bridge.test_onPassiveSample = { sample in
-                if sample.targetEndpoint == source.domainEndpoint,
-                   sample.status == expectedStatus, sample.runFacts == facts { applied.fulfill() }
-            }
-            fixture.host.runFacts[source.sessionID] = facts
-            fixture.host.snapshotOverrides[source.sessionID] = .init(
-                sessionID: source.sessionID, displayName: source.displayName, providerDisplayName: source.providerDisplayName,
-                status: status, board: .empty, idleForSend: status == .idle, pendingInteractionKind: nil,
-                latestVisibleAssistantPreview: "unchanged", visibleRowCount: 2, lastActivityAt: .distantPast
-            )
-            fixture.host.fireObservation(for: source.sessionID)
-            await fixture.bridge.test_settleTargetPublications()
-            await fulfillment(of: [applied], timeout: 5)
-            fixture.bridge.test_onPassiveSample = nil
-        }
-        await publish(fixture.target, status: .idle, facts: .init(settledThrough: 1, ordinaryThrough: 1))
-        let ordinary = try snapshot(fixture.observer)
-        let frozen = AgentSessionLinkPassiveStatusNotices.Receipt(snapshot: ordinary)
-        let failureIdentity = ordinary.wakeEligibilityFingerprint
-        let attention = await fixture.bridge.requestAttention(targetEndpoint: fixture.target.domainEndpoint, observerSessionID: fixture.observer.sessionID)
-        XCTAssertEqual(attention, .accepted(hasWaitingOn: false))
-        for (source, observer) in [(fixture.target, fixture.observer), (fixture.observer, fixture.target)] {
-            let opening: AgentRunQuietFacts = source.sessionID == fixture.target.sessionID ? .init(settledThrough: 1, ordinaryThrough: 1)! : .zero
-            let closing: AgentRunQuietFacts = source.sessionID == fixture.target.sessionID ? .init(settledThrough: 2, ordinaryThrough: 1)! : .init(settledThrough: 1, ordinaryThrough: 0)!
-            await publish(source, status: .running, facts: opening)
-            if observer.sessionID == fixture.target.sessionID {
-                XCTAssertTrue(try snapshot(observer).entries.isEmpty, "idle→running is not independently admitting")
-            }
-            await publish(source, status: .idle, facts: closing)
-        }
-        let quiet = try snapshot(fixture.observer)
-        XCTAssertEqual(quiet.entries.first?.ordinaryThrough, 1)
-        XCTAssertEqual(quiet.attentionRequests.count, 1)
-        XCTAssertEqual(quiet.entries.first?.edgeSequence, ordinary.entries.first?.edgeSequence, "quiet does not reset failed occurrence identity")
-        // Compare the status component without pretending purposeful attention is the old batch.
-        XCTAssertEqual(quiet.wakeEligibilityFingerprint.edges, failureIdentity.edges)
-        XCTAssertTrue(try snapshot(fixture.target).entries.isEmpty)
-        await publish(fixture.target, status: .running, facts: .init(settledThrough: 2, ordinaryThrough: 1))
-        fixture.bridge.applyPassiveMonitorNoticeReceipt(frozen, observerEndpoint: fixture.observer.domainEndpoint)
-        XCTAssertEqual(try snapshot(fixture.observer).attentionRequests.count, 1, "old status acceptance cannot pay separate attention")
-        await publish(fixture.target, status: .idle, facts: .init(settledThrough: 3, ordinaryThrough: 3))
-        fixture.bridge.applyPassiveMonitorNoticeReceipt(frozen, observerEndpoint: fixture.observer.domainEndpoint)
-        XCTAssertEqual(try snapshot(fixture.observer).entries.first?.ordinaryThrough, 3, "old cutoff cannot pay newer ordinary close")
-        let correct = try AgentSessionLinkPassiveStatusNotices.Receipt(snapshot: snapshot(fixture.observer))
-        fixture.bridge.applyPassiveMonitorNoticeReceipt(correct, observerEndpoint: fixture.observer.domainEndpoint)
-        XCTAssertFalse(try snapshot(fixture.observer).hasDeliverableContent)
-        for _ in 0 ..< 4 {
-            await fixture.bridge.test_refreshStatus(sessionIDs: [fixture.observer.sessionID, fixture.target.sessionID])
-        }
-        XCTAssertFalse(try snapshot(fixture.observer).hasDeliverableContent)
-        XCTAssertFalse(try snapshot(fixture.target).hasDeliverableContent)
-        print("W0D_RECIPROCAL directionalGrants=2 quietPairs=2 oldCutoffCannotPayNewOrdinary=true independentAttention=true finalQueues=0")
-    }
-
-    /// Local, opt-in Debug feasibility evidence, not a provider latency or production benchmark.
-    /// Same affected inbound observers at both link sizes; the extra 90 links are unrelated.
-    func testW0dMeasuredInheritedScansAtTenAndHundredDirectionalLinks() async throws {
-        let fixture = makeFixture()
-        let replay = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, replayTranscript: true)
-        let sources = (0 ..< 300).map { _ in replay.makeSession(agent: .codexExec) }
-        let candidates = sources.enumerated().map { index, source in
-            makeCandidate(windowID: index % 3 + 1, tabID: source.tabID, displayName: "Task \(index)")
-        }
-        for (source, candidate) in zip(sources, candidates) {
-            source.testInstallPersistentSessionBinding(sessionID: candidate.sessionID)
-            source.appendItem(.user("retained request"))
-            source.appendItem(.assistant("retained response"))
-        }
-        fixture.host.candidates = candidates
-        for candidate in candidates {
-            fixture.host.runFacts[candidate.sessionID] = .zero
-        }
-        let links = [(0, 6), (0, 7), (1, 6), (1, 8), (2, 7), (2, 9), (3, 8), (4, 9), (5, 6), (5, 7)]
-        for (observer, target) in links {
-            guard case .added = await fixture.bridge.addMonitorLink(observerEndpoint: candidates[observer].domainEndpoint, targetEndpoint: candidates[target].domainEndpoint) else { return XCTFail("measurement grant") }
-        }
-        let recorder = W0dScanRecorder()
-        func milliseconds(_ duration: Duration) -> Double {
-            Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
-        }
-        func stats(_ values: [Double]) -> [String: Double] {
-            let sorted = values.sorted()
-            return ["median": sorted[sorted.count / 2], "p95": sorted[Int(ceil(Double(sorted.count) * 0.95)) - 1], "max": sorted.last!]
-        }
-        for linkCount in [10, 100] {
-            if linkCount == 100 {
-                for index in 0 ..< 90 {
-                    // All outside the six affected overseers and four measured targets.
-                    guard case .added = await fixture.bridge.addMonitorLink(observerEndpoint: candidates[30 + index % 6].domainEndpoint, targetEndpoint: candidates[50 + index / 6].domainEndpoint) else { return XCTFail("unrelated measurement grant") }
-                }
-            }
-            await fixture.bridge.test_settleProjections()
-            await fixture.bridge.test_settleTargetPublications()
-            try await settleMonitorRefreshWithinBudget(fixture.bridge)
-            let inventory = await fixture.authority.snapshot()
-            XCTAssertEqual(inventory.activeLinkCount, linkCount)
-            let discovery = fixture.host.candidateReadCount
-            let sourceReads = fixture.host.observationSnapshotCalls.values.reduce(0, +)
-            var fanout: [Double] = [], scans: [Double] = [], total: [Double] = []
-            var visits: [Int] = [], applied: [Int] = [], warmup = 8
-            var sampleCount = 0
-            fixture.bridge.test_onPassiveSample = { _ in sampleCount += 1 }
-            var currentFanout: Duration?
-            fixture.bridge.test_onFactsFanout = { currentFanout = $0 }
-            await fixture.authority.test_observeScans { recorder.append($0) }
-            for iteration in 0 ..< 72 {
-                _ = recorder.take()
-                sampleCount = 0
-                currentFanout = nil
-                let start = ContinuousClock.now
-                let targetIndex = 6 + iteration % 4
-                let source = sources[targetIndex]
-                let target = candidates[targetIndex]
-                source.runState = .running
-                source.installRunID(UUID())
-                let owner = source.beginRunAttempt(source: "W0(d) measured host wake")
-                source.quietLedger.recordPhysicalDispatch(owner: owner, wakeID: UUID(), routineQuietCheckIn: true, alreadyAcquired: false)
-                // An ordinary control every fourth wake exercises actual claim/receipt work too.
-                if iteration % 4 == 0 { source.noteAcceptedTaskInput() }
-                _ = await AgentRunTerminalCommitBarrier().commit(.init(
-                    binding: replay.hooks.bindTerminalSession(source), ownership: owner, expectedRunID: source.runID,
-                    terminalState: .completed, source: "W0(d) measured close", attachmentDisposition: .deleteFiles,
-                    finalizeNonCodexUsage: false, supportsFollowUp: false, notifyTurnComplete: true, classifiesQuietCheckIn: true
-                ))
-                fixture.host.runFacts[target.sessionID] = source.quietLedger.facts
-                fixture.host.fireObservation(for: target.sessionID)
-                await fixture.bridge.test_settleTargetPublications() // actual directional fanout, no manual refresh
-                for observer in candidates.prefix(6) {
-                    let snapshot = try XCTUnwrap(fixture.host.publishedPassiveNoticesByEndpoint[observer.domainEndpoint])
-                    guard snapshot.entries.contains(where: \.isRoutineWakeEligible) else { continue }
-                    let store = AgentSessionLinkOutboundPromptClaimStore()
-                    let inventory = try XCTUnwrap(fixture.host.publishedInventoriesByEndpoint[observer.domainEndpoint])
-                    let claim = try XCTUnwrap(store.claim(
-                        dispatchID: .autoWake(wakeID: UUID()), epoch: .init(endpoint: observer.domainEndpoint, allowsSupplement: true, providerContext: .claudeCode),
-                        inventory: inventory, passiveNotices: snapshot, routineQuietMode: .selfNoopTool, render: AgentSessionLinkPrompts.rendered
-                    ))
-                    store.accept(claim) // deterministic transport accepts the immutable actual batch
-                    try fixture.bridge.applyPassiveMonitorNoticeReceipt(XCTUnwrap(claim.passive?.receipt), observerEndpoint: observer.domainEndpoint)
-                }
-                let elapsed = milliseconds(start.duration(to: .now))
-                let measured = recorder.take()
-                let scanMS = measured.reduce(0.0) { $0 + milliseconds($1.elapsed) }
-                let recordVisits = measured.reduce(0) { $0 + $1.recordVisits }
-                let measuredFanout = try XCTUnwrap(currentFanout)
-                XCTAssertEqual(measured.count, 2, "one inherited inbound scan and one presentation pass")
-                XCTAssertEqual(recordVisits, linkCount * 2)
-                let affectedObservers = Set(links.filter { $0.1 == targetIndex }.map(\.0))
-                let affectedUnits = links.count(where: { affectedObservers.contains($0.0) })
-                XCTAssertEqual(sampleCount, affectedUnits, "reduction visits only affected observers' outbound units")
-                if warmup > 0 { warmup -= 1
-                    continue
-                }
-                fanout.append(milliseconds(measuredFanout))
-                scans.append(scanMS)
-                total.append(elapsed)
-                visits.append(recordVisits)
-                applied.append(sampleCount)
-            }
-            await fixture.authority.test_observeScans(nil)
-            fixture.bridge.test_onFactsFanout = nil
-            fixture.bridge.test_onPassiveSample = nil
-            XCTAssertEqual(fixture.host.candidateReadCount, discovery, "no hot all-chat discovery")
-            XCTAssertEqual(fixture.host.observationSnapshotCalls.values.reduce(0, +) - sourceReads, 72, "one exact producer frame per wake, independent of unrelated chats/links")
-            let scanSum = scans.reduce(0, +)
-            let fanoutSum = fanout.reduce(0, +)
-            let wakeSum = total.reduce(0, +)
-            let report: [String: Any] = [
-                "links": linkCount, "chatOwners": 300, "windows": 3, "overseers": 6, "samples": fanout.count, "warmup": 8,
-                "fanoutWallMS": stats(fanout), "authorityScanMS": stats(scans), "hostFakeWakeMS": stats(total),
-                "authorityVisitCounts": visits, "affectedSampleCounts": applied,
-                "scanShareOfHostFakeWake": scanSum / wakeSum,
-                "fanoutShareOfHostFakeWake": fanoutSum / wakeSum,
-                "rawFanoutWallMS": fanout, "rawAuthorityScanMS": scans, "rawHostFakeWakeMS": total
-            ]
-            let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
-            print("W0D_SCAN_FEASIBILITY " + String(decoding: data, as: UTF8.self))
-        }
     }
 }

@@ -1,4 +1,5 @@
 import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 /// Quick-access popover for sub-agent permission policy in Agent Mode.
@@ -20,11 +21,12 @@ import SwiftUI
 struct AgentPermissionsPopoverView: View {
     let windowID: Int
 
-    @StateObject private var subagentVM = AgentSubagentPermissionsSettingsViewModel()
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
+    @State private var permissionsOwner = SettingsModelOwner { AgentSubagentPermissionsSettingsViewModel() }
+    private var subagentVM: AgentSubagentPermissionsSettingsViewModel {
+        permissionsOwner.model
     }
+
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

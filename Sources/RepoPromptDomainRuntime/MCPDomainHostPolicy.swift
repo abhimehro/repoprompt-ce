@@ -152,18 +152,6 @@ package extension MCPDomainHost {
         )
     }
 
-    /// Reprove an already returned definition at an exact registration without rebuilding the catalog.
-    func advertisedTool(
-        named toolName: String, scope: MCPDomainToolRegistrationScope, request: MCPDomainCatalogAdvertisementRequest
-    ) async -> MCPDomainToolDefinition? {
-        let routeSupport = Self.catalogRouteSupport(toolName: toolName, request: request)
-        guard request.isGloballyEnabled,
-              Self.catalogHiddenReason(toolName, request: request, routeSupport: routeSupport) == nil,
-              let resolved = await registry.resolve(toolName: toolName, scope: scope)
-        else { return nil }
-        return Self.projectedCatalogDefinition(resolved.binding.definition, request: request, routeSupport: routeSupport)
-    }
-
     private static func catalogRouteSupport(toolName: String, request: MCPDomainCatalogAdvertisementRequest) -> MCPRouteToolSupport {
         MCPDomainToolCatalog.entry(named: toolName)?.scope == .window ? request.routeToolSupport : .unrestricted
     }
@@ -208,7 +196,7 @@ package extension MCPDomainHost {
         let hidesOwnedCleanup = definition.name == MCPWindowToolName.agentManage && !request.hasActiveAgentRoute
         let routeDefinition = hidesOwnedCleanup
             && definition.inputSchema.objectValue?["properties"]?.objectValue?["action"] != nil
-            ? MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup ?? definition
+            ? MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup
             : definition
         return routeSupport.project(surface.project(routeDefinition))
     }

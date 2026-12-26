@@ -11,7 +11,7 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 struct ChatSettingsView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    @Bindable var promptViewModel: PromptViewModel
     let windowID: Int
     var closeAction: (() -> Void)?
     @State private var editingPlanningPrompt: String = ""
@@ -19,8 +19,8 @@ struct ChatSettingsView: View {
     @State private var isAdvancedExpanded: Bool = false
 
     // MCP Model Presets — canonical storage lives in GlobalSettingsStore.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
-    @StateObject private var presetsManager = ModelPresetsManager.shared
+    private let globalSettings = GlobalSettingsStore.shared
+    private let presetsManager = ModelPresetsManager.shared
 
     private var showModelPresets: Bool {
         globalSettings.mcpShowModelPresets()

@@ -32,7 +32,7 @@ struct AgentComposerActions {
     /// Retained closures must refresh when an unbound draft changes destination without changing ID.
     var presentationIdentity: AnyHashable?
     var prepareReprompt: (AgentComposerSubmitTarget, String) -> Bool = { _, _ in false }
-    var queueMessage: (_ tabID: UUID, _ rawDraftSnapshot: String?) -> AgentModeViewModel.QueueComposerMessageResult = { _, _ in .notEligible }
+    var queueMessage: (AgentComposerSubmitTarget, String, Bool) -> AgentModeViewModel.QueueComposerMessageResult = { _, _, _ in .notEligible }
     var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) -> Bool = { _, _ in false }
     var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
     var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }
@@ -42,7 +42,7 @@ struct AgentComposerActions {
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
     let cancelRouting: (_ tabID: UUID) async -> Void
-    var beginAttachmentPaste: (UUID) -> AnyCancellable? = { _ in nil }
+    var beginAttachmentPaste: (UUID) -> AgentRuntimeSubscription? = { _ in nil }
     let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) async -> Void)?
     var acknowledgeAttachmentNotice: (AgentImageAttachmentNoticeProps) -> Void = { _ in }
     let removePendingAttachment: (_ tabID: UUID, _ attachmentID: UUID) -> Void
@@ -50,6 +50,7 @@ struct AgentComposerActions {
     let removeTaggedFile: (_ tabID: UUID, _ attachmentID: UUID) -> Void
     let agentWorkspaceLookupContext: (_ tabID: UUID?) async -> WorkspaceLookupContext
     let slashSkillSuggestions: (_ query: String) async -> [MentionSuggestion]
+    let modelMentionCandidates: (AgentProviderKind?) -> [AgentModelTagCandidate]
     let modelOptions: (_ agent: AgentProviderKind, _ includeClaudeEffortVariants: Bool) -> [AgentModelOption]
     let canSelectAgentInCurrentChat: (_ agent: AgentProviderKind) -> Bool
     let selectAgentModel: (_ agent: AgentProviderKind, _ rawModel: String) -> Void
@@ -117,8 +118,8 @@ struct AgentProviderSwitchComposerGeometry: Equatable {
 struct AgentInputBar: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let agentModeVM: AgentModeViewModel?
-    @ObservedObject var composerUI: AgentComposerUIStore
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let composerUI: AgentComposerUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     let openContextDrawerFiles: () -> Void
     let oracleViewModel: OracleViewModel?
     let promptManager: PromptViewModel?
@@ -138,7 +139,7 @@ struct AgentInputBar: View {
     @Binding var transcriptBottomClearance: CGFloat
 
     @FocusState var isFocused: Bool
-    @StateObject private var detachedRepromptStore = AgentRepromptUIStore()
+    @State private var detachedRepromptStore = AgentRepromptUIStore()
     @State private var providerSwitchBannerHeight: CGFloat = 0
     @State private var composerOnlyBottomInset: CGFloat = 0
     @State private var composerOnlyBottomClearance: CGFloat = 0
@@ -272,7 +273,8 @@ enum AgentFileMentionText {
     static func removingTaggedMention(
         displayName: String,
         relativePath: String,
-        from text: String
+        from text: String,
+        isEligibleModel: (String) -> Bool
     ) -> String {
         guard !text.isEmpty else { return text }
         var candidates: [String] = []
@@ -280,11 +282,16 @@ enum AgentFileMentionText {
         appendNonEmpty(relativePath, to: &candidates)
         guard !candidates.isEmpty else { return text }
 
-        var reduced = text
-        for candidate in candidates {
-            reduced = removingTaggedPath(candidate, from: reduced)
+        let paths = candidates.map { AgentSessionProviderInputRuntime.escapePathForAtCommand($0) }
+        let reduced = paths.reduce(text) { removingTaggedPath($1, from: $0) }
+        // A restored draft may also have a legacy file token. If both spellings
+        // occur, protect the plain one only when it names a current model.
+        return paths.filter { $0.contains("\\:") }.reduce(reduced) { result, path in
+            let legacy = path.replacingOccurrences(of: "\\:", with: ":")
+            let remaining = removingTaggedPath(legacy, from: result)
+            if reduced != text, remaining != result, isEligibleModel(legacy) { return result }
+            return remaining
         }
-        return reduced
     }
 
     private static func appendNonEmpty(_ value: String, to candidates: inout [String]) {
@@ -293,16 +300,15 @@ enum AgentFileMentionText {
         candidates.append(trimmed)
     }
 
-    private static func removingTaggedPath(_ relativePath: String, from text: String) -> String {
-        guard !relativePath.isEmpty, !text.isEmpty else { return text }
-        let escapedPath = AgentSessionProviderInputRuntime.escapePathForAtCommand(relativePath)
+    private static func removingTaggedPath(_ escapedPath: String, from text: String) -> String {
         // Consume one trailing horizontal space after the token when present.
         // `FileTagMentionHelper.commitHighlighted` inserts mentions as "@path " and without
         // consuming that space explicit chip removal would leave a visible gap.
-        let pattern = "(^|\\s)@\(NSRegularExpression.escapedPattern(for: escapedPath))(?=$|\\s)[ \\t]?"
+        let pattern = "(?<!\\S)@\(NSRegularExpression.escapedPattern(for: escapedPath))(?=$|\\s)[ \\t]?"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let range = NSRange(location: 0, length: (text as NSString).length)
-        let reduced = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1")
+        let reduced = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+        guard reduced != text else { return text }
         return reduced.replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
     }
 }

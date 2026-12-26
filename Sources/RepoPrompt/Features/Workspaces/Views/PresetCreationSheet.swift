@@ -4,16 +4,13 @@ import SwiftUI
 /// A simple sheet that asks the user for a preset name, then creates it via
 /// `WorkspaceManagerViewModel`.  UI intentionally matches the rename-preset sheet.
 struct PresetCreationSheet: View {
-    @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
+    @Environment(WorkspaceManagerViewModel.self) var workspaceManager
     /// Workspace in which the preset will be created
     let workspace: WorkspaceModel
 
     @Environment(\.dismiss) private var dismiss
     @State private var name: String = ""
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(spacing: 16) {

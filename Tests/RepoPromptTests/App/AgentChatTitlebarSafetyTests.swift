@@ -4,6 +4,8 @@ import Combine
 import Foundation
 import KeyboardShortcuts
 import MCP
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -18,6 +20,23 @@ import XCTest
 
 @MainActor
 final class AgentChatTitlebarSafetyTests: XCTestCase {
+    func testTitleClusterOnlyInvalidatesWhenTheDisplayedStateChanges() {
+        let titleCluster = AgentChatTitleClusterModel(title: "Initial")
+        let titleChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = titleCluster.state
+        } onChange: {
+            titleChanges.withLock { $0 += 1 }
+        }
+
+        titleCluster.update(title: "Initial", showsChatOptions: false)
+        XCTAssertEqual(titleChanges.withLock { $0 }, 0)
+        titleCluster.update(title: "Renamed", showsChatOptions: true)
+        XCTAssertEqual(titleChanges.withLock { $0 }, 1)
+        XCTAssertEqual(titleCluster.state.title, "Renamed")
+        XCTAssertTrue(titleCluster.state.showsChatOptions)
+    }
+
     func testButtonPointerStandardAndAccessibilityActivationUseTargetAction() throws {
         let probe = ButtonActionProbe()
         let button = AgentChatOptionsButton()
@@ -1368,7 +1387,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         )
         await resolveTitle(window)
         var published: [String] = []
-        let observation = window.$displayedWindowTitle.sink { published.append($0) }
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { published.append($0) }
         defer { observation.cancel() }
         let gate = TitleGapGate()
         window.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { id in
@@ -1497,12 +1516,20 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "titleColorSticker")
         await resolveTitle(window)
 
-        var windowPublishes = 0
-        let subscription = window.objectWillChange.sink { windowPublishes += 1 }
-        defer { subscription.cancel() }
-        var titlePublishes = 0
-        let titleSubscription = window.agentChatTitleCluster.objectWillChange.sink { titlePublishes += 1 }
-        defer { titleSubscription.cancel() }
+        let windowPublishes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.kind
+            _ = window.activeWorkspaceRuntime
+            _ = window.workspaceInstanceAssignment
+        } onChange: {
+            windowPublishes.withLock { $0 += 1 }
+        }
+        let titlePublishes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.agentChatTitleCluster.state
+        } onChange: {
+            titlePublishes.withLock { $0 += 1 }
+        }
         let repainted = expectation(description: "title re-resolved for the colour change")
         window.setWindowTitleResolutionDidCompleteHandlerForTesting {
             guard window.workspaceAccent.state.color == .violet else { return }
@@ -1513,8 +1540,96 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         choose(.violet)
         await fulfillment(of: [repainted], timeout: 5)
         XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: .violet))
-        XCTAssertEqual(windowPublishes, 0)
-        XCTAssertEqual(titlePublishes, 0, "the title cluster carries no colour")
+        XCTAssertEqual(windowPublishes.withLock { $0 }, 0)
+        XCTAssertEqual(titlePublishes.withLock { $0 }, 0, "the title cluster carries no colour")
+    }
+
+    func testWindowStateObservationTracksPropertiesIndependentlyAndIgnoresInternalState() async throws {
+        let fixture = try await makeFixture(systemNumber: 6)
+        let window = fixture.window
+        let target = fixture.outgoing
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceID, target.id)
+        let initialAssignment = WorkspaceInstanceAssignment(workspaceID: target.id, number: 6)
+        window.setWorkspaceInstanceAssignment(initialAssignment)
+        XCTAssertEqual(window.workspaceInstanceAssignment, initialAssignment)
+
+        let kindChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.kind
+            _ = window.wantsAgentTitlebarAccessory
+            _ = window.isAgentSidebarCollapsed
+            _ = window.lastAppliedWindowTitle
+        } onChange: {
+            kindChanges.withLock { $0 += 1 }
+        }
+
+        let assignmentChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.workspaceInstanceAssignment
+        } onChange: {
+            assignmentChanges.withLock { $0 += 1 }
+        }
+
+        // Internal @ObservationIgnored mutations and duplicate assignment installs must not invalidate observers.
+        window.wantsAgentTitlebarAccessory.toggle()
+        window.isAgentSidebarCollapsed.toggle()
+        window.lastAppliedWindowTitle = "Transient"
+        window.setWorkspaceInstanceAssignment(initialAssignment)
+        XCTAssertEqual(kindChanges.withLock { $0 }, 0)
+        XCTAssertEqual(assignmentChanges.withLock { $0 }, 0)
+
+        // Mutating kind invalidates only kind observers.
+        window.kind = .contextBuilder
+        XCTAssertEqual(kindChanges.withLock { $0 }, 1)
+        XCTAssertEqual(assignmentChanges.withLock { $0 }, 0)
+
+        // Mutating workspaceInstanceAssignment invalidates assignment observers independently.
+        let rearmedKindChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.kind
+        } onChange: {
+            rearmedKindChanges.withLock { $0 += 1 }
+        }
+        window.setWorkspaceInstanceAssignment(WorkspaceInstanceAssignment(workspaceID: target.id, number: 2))
+        XCTAssertEqual(assignmentChanges.withLock { $0 }, 1)
+        XCTAssertEqual(rearmedKindChanges.withLock { $0 }, 0)
+    }
+
+    func testRuntimeObservationDistinguishesReinstallReplacementAndClear() async throws {
+        let fixture = try await makeFixture(systemNumber: 1)
+        let window = fixture.window
+        let previous = window.activeWorkspaceRuntime
+        defer { window.setActiveWorkspaceRuntime(previous) }
+
+        @MainActor func runtime(_ generation: UInt64) -> WorkspaceRuntime {
+            WorkspaceRuntime(
+                workspaceID: fixture.outgoing.id,
+                lifecycleGeneration: generation,
+                fileContextStore: window.workspaceFileContextStore,
+                searchService: window.workspaceSearchService
+            )
+        }
+        let original = runtime(1)
+        let replacement = runtime(2)
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        @MainActor func observeRuntime() -> WorkspaceRuntime? {
+            withObservationTracking {
+                window.activeWorkspaceRuntime
+            } onChange: {
+                changes.withLock { $0 += 1 }
+            }
+        }
+
+        window.setActiveWorkspaceRuntime(original)
+        XCTAssertTrue(observeRuntime() === original)
+        window.setActiveWorkspaceRuntime(original)
+        XCTAssertEqual(changes.withLock { $0 }, 0)
+        window.setActiveWorkspaceRuntime(replacement)
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertTrue(observeRuntime() === replacement)
+        window.setActiveWorkspaceRuntime(nil)
+        XCTAssertEqual(changes.withLock { $0 }, 2)
+        XCTAssertNil(window.activeWorkspaceRuntime)
     }
 
     func testTitleWorkspaceColorWithStaleExpectedWorkspaceWritesNothing() async throws {
@@ -1644,7 +1759,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             name: "Registered \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
         var published: [String] = []
-        let observation = window.$displayedWindowTitle.sink { published.append($0) }
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { published.append($0) }
         defer { observation.cancel() }
         let gate = TitleGapGate()
         window.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { id in
@@ -1680,12 +1795,12 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         )
         let outgoingTitle = await resolveTitle(window)
         var publications: [(title: String, pending: Bool)] = []
-        let observation = window.$displayedWindowTitle.sink { title in
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { title in
             publications.append((title, viewModel.hasPendingOwnerAdoption(forWorkspaceID: target.id)))
         }
         defer { observation.cancel() }
         var paneOwners: [AgentTranscriptPaneTarget.Owner] = []
-        let paneObservation = viewModel.ui.transcript.$snapshot.sink { paneOwners.append($0.paneTarget.owner) }
+        let paneObservation = viewModel.ui.transcript.paneTargetChanges.sink { paneOwners.append($0.owner) }
         defer { paneObservation.cancel() }
         var atQueued: (pending: Bool, number: Int?, displayed: String, label: String)?
         let token = window.workspaceManager.addWorkspaceDidSwitchListener(label: "issue1112QueuedProbe") { workspace in
@@ -1939,14 +2054,24 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         await resolveTitle(window)
         let coherentTitle = window.displayedWindowTitle
         var published: [String] = []
-        let observation = window.$displayedWindowTitle.sink { published.append($0) }
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { published.append($0) }
         defer { observation.cancel() }
+
+        // The root can start before or after the saved tab is restored. Observe both
+        // milestones before switching so neither can be missed while waiting for the other.
+        let rootStarted = XCTestExpectation(description: "Target root started loading")
+        let hydrating = XCTestExpectation(description: "Switch reached the post-compose hydration phase")
+        let phaseObservation = window.workspaceManager.events.activeWorkspaceSwitchChanges
+            .first { $0?.targetWorkspaceID == target.id && $0?.phase == .hydratingRoots }
+            .sink { _ in hydrating.fulfill() }
+        defer { phaseObservation.cancel() }
 
         let rootName = fixture.rootURL.lastPathComponent
         let gate = TitleGapGate()
         let store = window.workspaceFileContextStore
         await store.setRootLoadWillStartHandler { path in
-            guard path.hasSuffix(rootName) else { return }
+            guard URL(fileURLWithPath: path).lastPathComponent == rootName else { return }
+            rootStarted.fulfill()
             await gate.hold()
         }
         addTeardownBlock { @MainActor in
@@ -1956,16 +2081,22 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             window.setAgentTitlebarAccessoryVisible(false)
         }
         let switchTask = Task { @MainActor in
-            _ = await window.workspaceManager.switchWorkspace(
+            await window.workspaceManager.switchWorkspace(
                 to: target, saveState: false, reason: "workspaceRestorationTitleTests"
             )
         }
-        await gate.waitUntilHeld()
-        for await activity in window.workspaceManager.$activeWorkspaceSwitch.values
-            where activity?.phase == .hydratingRoots
-        {
-            break
+        guard await XCTWaiter.fulfillment(of: [rootStarted, hydrating], timeout: 15) == .completed else {
+            let phase = window.workspaceManager.activeWorkspaceSwitch?.phase.rawValue ?? "none"
+            XCTFail("Missing target root or post-compose hydration checkpoint. Last switch phase was \(phase).")
+            switchTask.cancel()
+            await gate.release()
+            _ = await switchTask.value
+            return
         }
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceSwitch?.targetWorkspaceID, target.id)
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceSwitch?.phase, .hydratingRoots)
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceID, target.id)
+        XCTAssertNil(window.workspaceInstanceNumber)
         XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
         _ = window.agentModeViewModel.session(for: tab.id)
         window.agentModeViewModel.setAgentModeActive(true)
@@ -1989,7 +2120,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertEqual(clipboardWrites, 0)
 
         await gate.release()
-        await switchTask.value
+        let result = await switchTask.value
+        XCTAssertEqual(result, .switched)
         await resolveTitle(window)
         XCTAssertEqual(window.displayedWindowTitle, "\(target.name) — Saved chat")
         XCTAssertEqual(fixture.nsWindow.title, window.displayedWindowTitle)
@@ -2018,7 +2150,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let coherentTitle = window.displayedWindowTitle
         let coherentLabel = window.workspaceDisplayName
         var published: [String] = []
-        let observation = window.$displayedWindowTitle.sink { published.append($0) }
+        let observation = window.chromePresentation.observeDisplayedWindowTitle { published.append($0) }
         defer { observation.cancel() }
 
         let gate = TitleGapGate()
@@ -2345,16 +2477,33 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
         let name = KeyboardShortcuts.Name.newWorkspaceWindow
         let original = KeyboardShortcuts.getShortcut(for: name)
         let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
-        let shortcut = KeyboardShortcuts.Shortcut(.n, modifiers: [.command, .control, .shift])
+        let preferred = KeyboardShortcuts.Shortcut(.n, modifiers: [.command, .control, .shift])
+        let shortcut = original == preferred ? KeyboardShortcuts.Shortcut(.n, modifiers: [.command, .control]) : preferred
+        display.refresh()
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = display.labels[name]
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
         let changed = expectation(description: "Binding display refreshed from defaults notification")
-        let observation = display.$labels.dropFirst().first { $0[name] == shortcut.description }.sink { _ in changed.fulfill() }
+        var fulfilled = false
+        let observation = display.observeChanges {
+            guard !fulfilled, display.labels[name] == shortcut.description else { return }
+            fulfilled = true
+            changed.fulfill()
+        }
         defer {
             observation.cancel()
             KeyboardShortcuts.setShortcut(original, for: name)
             display.refresh()
         }
+        display.refresh()
+        XCTAssertEqual(invalidations.withLock { $0 }, 0)
         KeyboardShortcuts.setShortcut(shortcut, for: name)
         await fulfillment(of: [changed], timeout: 3)
+        XCTAssertEqual(invalidations.withLock { $0 }, 1)
+        XCTAssertEqual(display.labels[name], shortcut.description)
     }
 
     func testAutomaticCloseAdapterOnlyRemovesStandardCloseEquivalent() {

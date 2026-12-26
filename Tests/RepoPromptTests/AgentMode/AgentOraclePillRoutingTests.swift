@@ -2,6 +2,8 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import Observation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -140,6 +142,28 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous, AIChatMessage(content: "next", isUser: true)], activeQueryID: nil, isStreaming: false))
     }
 
+    func testForkPersistsOnlyTheRequestedPrefixBeforeBecomingCurrent() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let question = AIChatMessage(content: "Question", isUser: true, isFinalized: true)
+        let reply = AIChatMessage(content: "Answer", isUser: false, isFinalized: true, sequenceIndex: 1)
+        let source = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Source")
+        oracle.sessions = [source]
+        oracle.currentSessionID = source.id
+        oracle.withSessionMessages(source.id) { $0 = [question, reply] }
+
+        let created = await oracle.forkChatSession(from: question.id, in: source.id)
+        let forkID = try XCTUnwrap(created)
+        XCTAssertNotEqual(forkID, source.id)
+        XCTAssertEqual(oracle.currentSessionID, forkID)
+        XCTAssertNotNil(oracle.currentSession?.fileURL)
+        let stored = try await oracle.chatData.oracleSession(id: forkID, workspace: fixture.workspace)
+        XCTAssertEqual(stored?.messages.map(\.id), [question.id])
+        XCTAssertEqual(stored?.messages.map(\.rawText), ["Question"])
+        await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+    }
+
     func testSingleOracleModelLabelSurvivesReloadAndSelectionChange() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
@@ -157,6 +181,52 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(pill.popoverModelName(for: session), "Recorded Model")
     }
 
+    func testOracleSnapshotObservesLiveTurnBoundariesButNotStreamingText() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let session = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Live", messages: [])
+        let query = UUID()
+        vm.sessions = [session]
+        let began = observeStructure { _ = vm.messagesSnapshot(for: session.id) }
+        vm.receiveConversationChange(
+            .turnStarted(session, queryID: query, message: "Ask", modelName: "Model", presenter: nil, cancel: {}),
+            workspaceID: fixture.workspace.id
+        )
+        XCTAssertTrue(began.withLock { $0 })
+        XCTAssertEqual(vm.messagesSnapshot(for: session.id).last?.id, query)
+
+        let ended = observeStructure { _ = vm.messagesSnapshot(for: session.id) }
+        vm.receiveConversationChange(
+            .turnProgress(sessionID: session.id, queryID: query, text: "Streaming", reasoning: nil),
+            workspaceID: fixture.workspace.id
+        )
+        XCTAssertFalse(ended.withLock { $0 })
+        XCTAssertEqual(vm.messagesSnapshot(for: session.id).last?.content, "Streaming")
+        vm.receiveConversationChange(.turnFinished(sessionID: session.id, queryID: query), workspaceID: fixture.workspace.id)
+        XCTAssertTrue(ended.withLock { $0 })
+        XCTAssertTrue(vm.messagesSnapshot(for: session.id).isEmpty)
+    }
+
+    func testClearingSessionStorageInvalidatesBackgroundTranscriptAndCount() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let id = UUID()
+        let inserted = observeStructure { _ = vm.messagesSnapshot(for: id) }
+        vm.withSessionMessages(id) { $0.append(AIChatMessage(content: "Saved", isUser: true)) }
+        XCTAssertTrue(inserted.withLock { $0 })
+        XCTAssertEqual(vm.liveMessageCount(for: id), 1)
+
+        let cleared = observeStructure { _ = vm.messagesSnapshot(for: id) }
+        let countChanged = observeStructure { _ = vm.liveMessageCount(for: id) }
+        vm.clearAllSessionStorage()
+        XCTAssertTrue(cleared.withLock { $0 })
+        XCTAssertTrue(countChanged.withLock { $0 })
+        XCTAssertTrue(vm.messagesSnapshot(for: id).isEmpty)
+        XCTAssertNil(vm.liveMessageCount(for: id))
+    }
+
     func testOracleTranscriptPublishesBackgroundChangesOnlyToTheirLane() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
@@ -171,11 +241,9 @@ final class AgentOraclePillRoutingTests: XCTestCase {
 
         var selectedPublications = 0
         var siblingPublications = 0
-        var wholeModelPublications = 0
         let observers = [
             vm.transcriptChanges(for: selected.id).sink { _ in selectedPublications += 1 },
-            vm.transcriptChanges(for: sibling.id).sink { _ in siblingPublications += 1 },
-            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+            vm.transcriptChanges(for: sibling.id).sink { _ in siblingPublications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -191,21 +259,26 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(selectedPublications, 1)
         XCTAssertEqual(siblingPublications, 1)
 
-        wholeModelPublications = 0
+        let selectedChanged = observeStructure { _ = vm.messagesSnapshot(for: selected.id) }
+        let countChanged = observeStructure { _ = vm.liveMessageCount(for: selected.id) }
         vm.updateMessage(withId: siblingAnswer.id) { $0.updateContent("Sibling delta") }
-        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertFalse(selectedChanged.withLock { $0 })
+        XCTAssertFalse(countChanged.withLock { $0 })
         XCTAssertEqual(siblingPublications, 2)
         XCTAssertEqual(selectedPublications, 1)
         XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.content, "Retained answer")
 
         vm.updateMessage(withId: retainedAnswer.id) { $0.updateReasoningContent("Selected reasoning delta") }
-        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertFalse(selectedChanged.withLock { $0 })
+        XCTAssertFalse(countChanged.withLock { $0 })
         XCTAssertEqual(siblingPublications, 2)
         XCTAssertEqual(selectedPublications, 2)
         XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.reasoningRevisionCount, 1)
         XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.reasoningContent, "Selected reasoning delta")
 
         vm.purgeSessionStorage(selected.id)
+        XCTAssertTrue(selectedChanged.withLock { $0 })
+        XCTAssertTrue(countChanged.withLock { $0 })
         XCTAssertEqual(selectedPublications, 3)
         XCTAssertEqual(siblingPublications, 2)
         XCTAssertTrue(vm.messagesSnapshot(for: selected.id).isEmpty)
@@ -713,7 +786,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertNil(wrongWorkspace)
     }
 
-    func testAggregateOraclePillCountAndLabelsUseConfiguredOrLatestRequest() {
+    func testAggregateOraclePillCountAndLabelsUseSelectedRequest() throws {
         let historical = ChatSession(
             oracleGroupID: UUID(),
             oracleLaneIndex: 0,
@@ -748,34 +821,38 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             savedAt: Date(timeIntervalSince1970: 400)
         )
 
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(
-                configuredAdditionalCount: 2,
-                sessions: [historical, latestSingle]
-            ),
-            1
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(
-                configuredAdditionalCount: 4,
-                sessions: [historical, staleSiblingProjection, latestProjected]
-            ),
-            4
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(configuredAdditionalCount: 2, sessions: []),
-            3
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(configuredAdditionalCount: 0, sessions: [invalidProjected]),
-            5
-        )
+        let single = try XCTUnwrap(AgentOraclePillLogic.latestSession(in: [historical, latestSingle], streamingSessionIDs: []))
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: single), 1)
+        let group = try XCTUnwrap(AgentOraclePillLogic.latestSession(
+            in: [historical, staleSiblingProjection, latestProjected],
+            streamingSessionIDs: []
+        ))
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: group), 4)
+        XCTAssertNil(AgentOraclePillLogic.latestSession(in: [], streamingSessionIDs: []))
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: invalidProjected), 5)
         XCTAssertFalse(AgentOraclePillLogic.canCopyAll(latestSingle))
         XCTAssertTrue(AgentOraclePillLogic.canCopyAll(latestProjected))
         XCTAssertEqual(
             (0 ... 4).map(OracleConversationExecution.oracleLabel(laneIndex:)),
             ["Oracle", "Oracle 2", "Oracle 3", "Oracle 4", "Oracle 5"]
         )
+    }
+
+    func testStreamingOracleGroupKeepsItsCountWhenANewerSingleSessionExists() throws {
+        let group = ChatSession(
+            oracleGroupID: UUID(),
+            oracleLaneIndex: 0,
+            oracleGroupSize: 3,
+            name: "Streaming",
+            savedAt: Date(timeIntervalSince1970: 100)
+        )
+        let later = ChatSession(name: "Settled", savedAt: Date(timeIntervalSince1970: 200))
+        let selected = try XCTUnwrap(AgentOraclePillLogic.latestSession(
+            in: [group, later],
+            streamingSessionIDs: [group.id]
+        ))
+        XCTAssertEqual(selected.id, group.id)
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: selected), 3)
     }
 
     func testAggregateOraclePillCountUsesPrimaryOnlyRequestInsteadOfConfiguredOracles() {
@@ -787,7 +864,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
 
         XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(configuredAdditionalCount: 2, sessions: [primaryOnly]),
+            AgentOraclePillLogic.aggregateOracleCount(for: primaryOnly),
             1
         )
     }
@@ -1399,13 +1476,12 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                 activeAgentSessionID: nil, activeRunID: nil
             )
             let key = try XCTUnwrap(OracleGroupPresentation.Key(session: selected))
-            var observed: [OracleMemberPresentation.Status] = []
-            let observation = vm.$oracleGroupPresentations.sink { snapshots in
-                observed.append(snapshots[key]?.member(selected).status ?? .unknown)
-            }
-            defer { observation.cancel() }
             await vm.loadOracleGroupPresentation(containing: selected)
             XCTAssertEqual(pill.memberDotState(for: selected), .unknown)
+            let delivered = expectation(description: "Open Oracle member receives its terminal status")
+            Self.observeOutcome(on: vm, until: { model in
+                model.oracleGroupPresentations[key]?.member(selected).status == expected
+            }, delivered: delivered)
             var sawPrepared = false
             let invocation = Task { @MainActor in
                 do {
@@ -1448,8 +1524,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                 canonical.turns.last?.results.map(\.status),
                 expected == .cancelled ? [.cancelled, .cancelled] : [.failed, .failed]
             )
-            XCTAssertEqual(observed.first, .unknown)
-            XCTAssertEqual(observed.last, expected, "existing subscriber sees actual publication")
+            await fulfillment(of: [delivered], timeout: 5)
             XCTAssertEqual(pill.memberDotState(for: selected), expected, "same presentation, without a reload call")
             XCTAssertNotNil(vm.oracleMemberPresentation(for: selected).errorMessage)
             XCTAssertTrue(vm.sessions.allSatisfy(\.messages.isEmpty), "no fabricated error transcript")
@@ -2143,13 +2218,13 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         vm.setSessionStreaming(lane0.id, queryId: lane0MessageID, streamId: nil)
         defer { vm.clearSessionStreaming(lane0.id) }
 
+        let currentChanged = observeStructure { _ = vm.messagesSnapshot(for: nil) }
+        let countChanged = observeStructure { _ = vm.liveMessageCount(for: lane0.id) }
         var lane0Publications = 0
         var lane1Publications = 0
-        var wholeModelPublications = 0
         let observers = [
             vm.transcriptChanges(for: lane0.id).sink { _ in lane0Publications += 1 },
-            vm.transcriptChanges(for: lane1.id).sink { _ in lane1Publications += 1 },
-            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+            vm.transcriptChanges(for: lane1.id).sink { _ in lane1Publications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -2160,17 +2235,22 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             }
         }
 
-        XCTAssertEqual(wholeModelPublications, 0, "In-place streaming deltas on currentSessionID must not broadcast objectWillChange to unrelated Oracle popover lanes")
+        XCTAssertFalse(currentChanged.withLock { $0 })
+        XCTAssertFalse(countChanged.withLock { $0 })
         XCTAssertEqual(lane1Publications, 0)
         XCTAssertEqual(lane0Publications, 30)
         XCTAssertEqual(vm.messages.last?.content, "Lane 0 streaming token 30")
         XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).last?.content, "Retained lane 1 answer")
 
-        // Structural changes (appending a new message) must still notify objectWillChange.
+        // A single publication refreshes the displayed list and the pill count.
+        let beforeAppend = vm.sessionMessageStructureRevision
         vm.withSessionMessages(lane0.id) { messages in
             messages.append(AIChatMessage(content: "Follow-up", isUser: true))
         }
-        XCTAssertEqual(wholeModelPublications, 1)
+        XCTAssertEqual(vm.sessionMessageStructureRevision, beforeAppend &+ 1)
+        XCTAssertTrue(currentChanged.withLock { $0 })
+        XCTAssertTrue(countChanged.withLock { $0 })
+        XCTAssertEqual(vm.liveMessageCount(for: lane0.id), 2)
     }
 
     func testChatTranscriptNearBottomZoneHysteresisPreventsScrollFlicker() {
@@ -2335,13 +2415,12 @@ final class AgentOraclePillRoutingTests: XCTestCase {
 
         // Check the view's streaming inputs directly. AppKit can also perform deferred
         // layout from scrolling, independently of whether Lane 1 receives an update.
+        let siblingChanged = observeStructure { _ = vm.messagesSnapshot(for: lane1.id) }
         var sourcePublications = 0
         var siblingPublications = 0
-        var wholeModelPublications = 0
         let observers = [
             vm.transcriptChanges(for: lane0.id).sink { _ in sourcePublications += 1 },
-            vm.transcriptChanges(for: lane1.id).sink { _ in siblingPublications += 1 },
-            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+            vm.transcriptChanges(for: lane1.id).sink { _ in siblingPublications += 1 }
         ]
         for step in 1 ... 20 {
             vm.updateMessage(withId: lane0MessageID) { msg in
@@ -2351,10 +2430,38 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         observers.forEach { $0.cancel() }
         XCTAssertEqual(sourcePublications, 20)
         XCTAssertEqual(siblingPublications, 0)
-        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertFalse(siblingChanged.withLock { $0 })
         let postStreamLayoutCount = try await awaitQuiescentLayout(after: "sibling streaming")
         XCTAssertLessThan(postStreamLayoutCount, layoutPassBudget, "Sibling streaming must keep layout passes bounded")
         XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).map(\.content), [lane1Question, longMarkdown])
+    }
+
+    private func observeStructure(_ read: () -> Void) -> OSAllocatedUnfairLock<Bool> {
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking(read) {
+            changed.withLock { $0 = true }
+        }
+        return changed
+    }
+
+    private static func observeOutcome(
+        on model: OracleViewModel,
+        until matches: @escaping @MainActor @Sendable (OracleViewModel) -> Bool,
+        delivered: XCTestExpectation
+    ) {
+        // Observation fires before mutation. Read the committed value on the next main-actor turn.
+        withObservationTracking {
+            _ = matches(model)
+        } onChange: { [weak model] in
+            Task { @MainActor in
+                guard let model else { return }
+                if matches(model) {
+                    delivered.fulfill()
+                } else {
+                    observeOutcome(on: model, until: matches, delivered: delivered)
+                }
+            }
+        }
     }
 
     @MainActor
@@ -2488,6 +2595,61 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
     override func tearDownWithError() throws {
         if let workspaceDirectory {
             try? FileManager.default.removeItem(at: workspaceDirectory)
+        }
+    }
+
+    func testLateQueuedReceiptCannotAdoptReinstalledSessionObject() async throws {
+        let vm = makeViewModel()
+        let root = workspaceDirectory.appendingPathComponent("attachments")
+        vm.sessionAttachmentsRootOverride = { root }
+        let session = vm.session(for: UUID())
+        session.testInstallPersistentSessionBinding(sessionID: UUID())
+        let runtime = vm.attachmentRuntime
+        let url = try writeTemporaryImage()
+        let file = AgentFileAttachment(source: .localFile(path: url.path))
+        session.appendItem(.user("look", attachments: [file]))
+        let id = try XCTUnwrap(runtime.reserveAttachmentsForTurn([file], session: session))
+        runtime.protectQueuedFiles(session, reservationID: id)
+        runtime.finalizeAttachmentsForTurn(for: session, reservationID: id, disposition: .deleteFiles)
+        XCTAssertTrue(runtime.hasUnsettledFiles(for: session))
+        let scope = vm.runtimeSessionStore
+        let original = scope.sessions
+        scope.replaceSessions([:])
+        scope.replaceSessions(original)
+        runtime.settleQueuedFiles(session, reservationID: id, sent: true)
+        await runtime.waitForRetention()
+        XCTAssertFalse(runtime.hasUnsettledFiles(for: session))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(session.items.last?.attachments.first?.source, file.source)
+    }
+
+    func testQueuedReceiptAfterTerminalLeavesSuccessorReservationIntact() async throws {
+        for sent in [false, true] {
+            let vm = makeViewModel()
+            let root = workspaceDirectory.appendingPathComponent("attachments")
+            vm.sessionAttachmentsRootOverride = { root }
+            let session = vm.session(for: UUID())
+            session.testInstallPersistentSessionBinding(sessionID: UUID())
+            let runtime = vm.attachmentRuntime
+            let url = try writeTemporaryImage()
+            let file = AgentFileAttachment(source: .localFile(path: url.path))
+            session.appendItem(.user("look", attachments: [file]))
+            let id = try XCTUnwrap(runtime.reserveAttachmentsForTurn([file], session: session))
+            runtime.protectQueuedFiles(session, reservationID: id)
+            let next = AgentFileAttachment(source: .localFile(path: "/other.png"))
+            session.attachmentsPendingProviderConsumptionCleanup = [file, next]
+            runtime.finalizeAttachmentsForTurn(for: session, reservationID: id, disposition: .deleteFiles)
+            XCTAssertTrue(runtime.sweepProtection.temporaryPaths.contains(url.path))
+            let successor = try XCTUnwrap(runtime.reserveAttachmentsForTurn([next], session: session))
+            runtime.settleQueuedFiles(session, reservationID: id, sent: sent)
+            await runtime.waitForRetention()
+            XCTAssertEqual(session.attachmentsPendingProviderConsumptionCleanup, [next])
+            guard case let .reserved(current, files) = session.attachmentTurnState else { return XCTFail("Lost successor") }
+            XCTAssertEqual(current, successor)
+            XCTAssertEqual(files, [next])
+            XCTAssertEqual(FileManager.default.fileExists(atPath: url.path), !sent)
+            XCTAssertFalse(runtime.hasUnsettledFiles(for: session))
+            XCTAssertEqual(session.items.last?.attachments.first?.source == file.source, !sent)
         }
     }
 
@@ -3368,6 +3530,37 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         XCTAssertFalse(controller.isOverlayVisible)
     }
 
+    func testAttachmentDropControllerObservationTracksOverlayStateIndependently() {
+        let controller = AgentAttachmentDropController()
+        let paneChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = controller.isPaneHighlighted
+        } onChange: {
+            paneChanges.withLock { $0 += 1 }
+        }
+
+        let textViewChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = controller.isTextViewAttachmentDragActive
+        } onChange: {
+            textViewChanges.withLock { $0 += 1 }
+        }
+
+        // No-op write must not invalidate either tracker.
+        controller.setTextViewAttachmentDragActive(false)
+        XCTAssertEqual(paneChanges.withLock { $0 }, 0)
+        XCTAssertEqual(textViewChanges.withLock { $0 }, 0)
+
+        // Text-view drag invalidates only text-view observers.
+        controller.setTextViewAttachmentDragActive(true)
+        XCTAssertEqual(textViewChanges.withLock { $0 }, 1)
+        XCTAssertEqual(paneChanges.withLock { $0 }, 0)
+
+        // Pane highlight invalidates pane observers independently.
+        controller.paneDragEntered(typeIdentifiers: ["public.file-url"], currentTabID: UUID())
+        XCTAssertEqual(paneChanges.withLock { $0 }, 1)
+    }
+
     // MARK: - Helpers
 
     private func compactedTranscript(for request: AgentChatItem) -> AgentTranscript {
@@ -3413,4 +3606,147 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
             }
         )
     }
+}
+
+/// Drives the pane's drop delegate through SwiftUI's real dragging destination.
+@MainActor
+final class AgentAttachmentPaneDropHoverTests: XCTestCase {
+    /// AppKit throws if a file promise is received before the drop, so hovering must not start receipt.
+    func testImagePromiseHoverHighlightsAndStaysDroppableWithoutReceivingThePromise() throws {
+        let pane = try makePane(promising: .jpeg)
+        let receipts = try FilePromiseReceiptSpy.install()
+        defer { receipts.uninstall() }
+
+        XCTAssertEqual(pane.destination.draggingEntered(pane.drag), .copy)
+        XCTAssertEqual(pane.destination.draggingUpdated(pane.drag), .copy)
+
+        XCTAssertEqual(receipts.count, 0, "Hovering must not receive the file promise")
+        XCTAssertTrue(pane.controller.isOverlayVisible)
+        XCTAssertTrue(pane.controller.acceptsPaneDrop)
+    }
+
+    func testPromiseThePaneCannotAttachIsNotClaimedOnHover() throws {
+        let pane = try makePane(promising: .pdf)
+
+        XCTAssertEqual(pane.destination.draggingEntered(pane.drag), [])
+
+        XCTAssertFalse(pane.controller.isOverlayVisible)
+        XCTAssertFalse(pane.controller.acceptsPaneDrop)
+    }
+
+    // MARK: - Helpers
+
+    private struct Pane {
+        let controller: AgentAttachmentDropController
+        let destination: NSView
+        let drag: PaneDraggingInfo
+    }
+
+    private func makePane(promising type: UTType) throws -> Pane {
+        let controller = AgentAttachmentDropController()
+        let delegate = AgentAttachmentPaneDropDelegate(
+            controller: controller,
+            currentTabID: { nil },
+            prepareAttach: { _ in { _, _ in } }
+        )
+        let frame = NSRect(x: 0, y: 0, width: 200, height: 200)
+        let content = Color.clear
+            .frame(width: frame.width, height: frame.height)
+            .contentShape(Rectangle())
+            .onDrop(of: AgentAttachmentPaneDropDelegate.acceptedTypes, delegate: delegate)
+        let host = NSHostingView(rootView: content)
+        host.frame = frame
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+
+        let promiseWriter = PromiseWriter()
+        let pasteboard = NSPasteboard.withUniqueName()
+        addTeardownBlock { @MainActor in
+            withExtendedLifetime(promiseWriter) { pasteboard.releaseGlobally() }
+            window.close()
+        }
+        XCTAssertTrue(pasteboard.writeObjects([NSFilePromiseProvider(fileType: type.identifier, delegate: promiseWriter)]))
+        return try Pane(
+            controller: controller,
+            destination: XCTUnwrap(dropDestination(in: host), "SwiftUI did not install a dragging destination"),
+            drag: PaneDraggingInfo(window: window, pasteboard: pasteboard)
+        )
+    }
+
+    private func dropDestination(in view: NSView) -> NSView? {
+        if !view.registeredDraggedTypes.isEmpty { return view }
+        return view.subviews.lazy.compactMap { self.dropDestination(in: $0) }.first
+    }
+}
+
+/// Counts promise receipts, which AppKit offers no public way to observe from the destination side.
+private struct FilePromiseReceiptSpy {
+    let uninstall: () -> Void
+    private let received: OSAllocatedUnfairLock<Int>
+
+    var count: Int {
+        received.withLock { $0 }
+    }
+
+    static func install() throws -> FilePromiseReceiptSpy {
+        let selector = #selector(NSFilePromiseReceiver.receivePromisedFiles(atDestination:options:operationQueue:reader:))
+        let method = try XCTUnwrap(class_getInstanceMethod(NSFilePromiseReceiver.self, selector))
+        let received = OSAllocatedUnfairLock(initialState: 0)
+        // AppKit does not isolate this method to the main thread, so the counter is locked.
+        let block: @convention(block) (AnyObject, NSURL?, NSDictionary?, OperationQueue?, AnyObject?) -> Void = { _, _, _, _, _ in
+            received.withLock { $0 += 1 }
+        }
+        let original = method_setImplementation(method, imp_implementationWithBlock(block))
+        return FilePromiseReceiptSpy(
+            uninstall: { imp_removeBlock(method_setImplementation(method, original)) },
+            received: received
+        )
+    }
+}
+
+private final class PromiseWriter: NSObject, NSFilePromiseProviderDelegate {
+    func filePromiseProvider(_: NSFilePromiseProvider, fileNameForType _: String) -> String {
+        "promised"
+    }
+
+    func filePromiseProvider(
+        _: NSFilePromiseProvider,
+        writePromiseTo _: URL,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        completionHandler(CocoaError(.fileWriteUnknown))
+    }
+}
+
+@MainActor
+private final class PaneDraggingInfo: NSObject, NSDraggingInfo {
+    let draggingDestinationWindow: NSWindow?
+    let draggingPasteboard: NSPasteboard
+    let draggingSourceOperationMask: NSDragOperation = .copy
+    let draggingLocation = NSPoint(x: 100, y: 100)
+    let draggedImageLocation = NSPoint(x: 100, y: 100)
+    let draggedImage: NSImage? = nil
+    let draggingSource: Any? = nil
+    let draggingSequenceNumber = 1
+    let springLoadingHighlight: NSSpringLoadingHighlight = .none
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+
+    init(window: NSWindow, pasteboard: NSPasteboard) {
+        draggingDestinationWindow = window
+        draggingPasteboard = pasteboard
+    }
+
+    func slideDraggedImage(to _: NSPoint) {}
+    func resetSpringLoading() {}
+    func enumerateDraggingItems(
+        options _: NSDraggingItemEnumerationOptions,
+        for _: NSView?,
+        classes _: [AnyClass],
+        searchOptions _: [NSPasteboard.ReadingOptionKey: Any],
+        using _: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+    ) {}
 }

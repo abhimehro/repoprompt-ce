@@ -1,9 +1,9 @@
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 
 // MARK: - Connection Management Components
 
-import Combine
 import CryptoKit
 import Darwin
 import Dispatch
@@ -142,6 +142,7 @@ extension ServerNetworkManager {
         if hasLiveRunAuthority {
             runRoutingAuthorityGenerationByRunID[runID, default: 0] &+= 1
             revocationFenceGenerationByRunID[runID] = runRoutingAuthorityGenerationByRunID[runID]
+            antigravityToolListPacer.dropWaiters(runID: runID)
         }
         #if DEBUG
             debugRecordRunRoutingEvent(
@@ -537,6 +538,9 @@ extension ServerNetworkManager {
         if let current = runPolicyStateByRunID[runID], current.hasSameAdmissionPolicy(as: state) {
             next.admissionRevision = current.admissionRevision
         } else {
+            if runPolicyStateByRunID[runID] != nil {
+                antigravityToolListPacer.dropWaiters(runID: runID)
+            }
             next.admissionRevision = UUID()
             advanceRunCatalogCausalWatermark(for: runID)
         }
@@ -965,6 +969,7 @@ extension ServerNetworkManager {
         if ownsRun {
             // All synchronous network mutations precede publication/route actor hops. A later
             // installer cannot have its policy or connection state removed by this cleanup.
+            antigravityToolListPacer.dropWaiters(runID: runID)
             runPolicyStateByRunID.removeValue(forKey: runID)
             admittedPolicyRunIDs.remove(runID)
             presentationWindowByRun.removeValue(forKey: runID)
@@ -977,7 +982,7 @@ extension ServerNetworkManager {
             runCatalogCausalWatermarkByRunID.removeValue(forKey: runID)
             await terminateRunCatalogObservation(runID: runID)
         }
-        await routeOwner.toolExecutionRuntime.cancelActiveTools(ownedBy: receipt, reason: "originating_registration_cleanup")
+        routeOwner.toolExecutionRuntime.cancelActiveTools(ownedBy: receipt, reason: "originating_registration_cleanup")
         await routeOwner.consumeCleanup(receipt)
         // Owned bootstrap registrations supply their original waiter generation. Absence is not
         // permission to resolve today's generation or invoke the legacy run-ID-only cleanup.
@@ -1027,6 +1032,7 @@ extension ServerNetworkManager {
             }
         }
         guard stillOwnsOriginalRegistration() else { return }
+        antigravityToolListPacer.dropWaiters(runID: runID)
         runPolicyStateByRunID.removeValue(forKey: runID)
         admittedPolicyRunIDs.remove(runID)
         presentationWindowByRun.removeValue(forKey: runID)

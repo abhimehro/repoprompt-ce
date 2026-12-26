@@ -23,39 +23,44 @@ import RepoPromptSettingsCore
 
 import Combine
 import Foundation
+import Observation
 import OSLog
 import RepoPromptDomainRuntime
 import SwiftUI
 
 @MainActor
-final class AgentModelsSettingsViewModel: ObservableObject {
+@Observable
+final class AgentModelsSettingsViewModel {
     // MARK: - Dependencies
 
-    let apiSettingsVM: APISettingsViewModel
-    private let settingsManager: any SettingsManaging
-    private let notificationCenter: NotificationCenter
-    private let engine: AutoRecommendationEngine
+    @ObservationIgnored let apiSettingsVM: APISettingsViewModel
+    @ObservationIgnored private let settingsManager: any AgentModelsSettingsManaging & SettingsStoreProviding
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private let engine: AutoRecommendationEngine
 
-    // MARK: - Published state
+    // MARK: - Observed state
 
-    @Published private(set) var workspaceID: UUID?
-    @Published private(set) var workspaceName: String?
-    @Published private(set) var inheritanceMode: AgentModelsInheritanceMode
-    @Published private(set) var profileSnapshot: AgentModelsSettingsProfile
-    @Published var repromptGuidanceDraft: String
-    @Published var repromptModelDraft: String
-    @Published var repromptModeDraft: AgentRepromptMode
-    @Published var repromptRecentChatDraft: Bool
+    private(set) var workspaceID: UUID?
+    private(set) var workspaceName: String?
+    private(set) var inheritanceMode: AgentModelsInheritanceMode
+    private(set) var profileSnapshot: AgentModelsSettingsProfile
+    var repromptGuidanceDraft: String
+    var repromptModelDraft: String
+    var repromptModeDraft: AgentRepromptMode
+    var repromptRecentChatDraft: Bool
     private var repromptModeBaseline: AgentRepromptMode?
     private var repromptRecentChatBaseline: Bool?
-    let repromptCurrentProvider: () -> AgentProviderKind?
+    @ObservationIgnored let repromptCurrentProvider: () -> AgentProviderKind?
     private var repromptDraftScope: AgentModelsEditingScope
     private var repromptGuidanceBaseline: String?
     private var repromptModelBaseline: String?
-    @Published var oracleReconciliationGuidanceDraft: String
-    @Published private(set) var recommendations: RecommendationSet = .init()
-    @Published private(set) var isApplyingAll: Bool = false
-    @Published var syncChatWithOracle: Bool {
+    var oracleReconciliationGuidanceDraft: String
+    // The draft depends only on guidance and scope; unrelated refreshed profile edits are safe.
+    private var oracleGuidanceDraftScope: AgentModelsEditingScope
+    private var oracleGuidanceDraftBaseline: String?
+    private(set) var recommendations: RecommendationSet = .init()
+    private(set) var isApplyingAll: Bool = false
+    var syncChatWithOracle: Bool {
         didSet {
             guard !isReloadingScopedState, oldValue != syncChatWithOracle else { return }
             updateSelectedProfile(reason: "agent_models.sync_toggle") { profile in
@@ -80,7 +85,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     ///
     /// SEARCH-HELPER: restrict MCP discovery catalog, role-label mappings,
     /// MCP list_agents filtering, hide non-role model IDs
-    @Published var restrictMCPAgentDiscoveryToRoleLabels: Bool {
+    var restrictMCPAgentDiscoveryToRoleLabels: Bool {
         didSet {
             guard !isReloadingScopedState, oldValue != restrictMCPAgentDiscoveryToRoleLabels else { return }
             updateSelectedProfile(reason: "agent_models.hide_non_role_toggle") { profile in
@@ -93,11 +98,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "AgentModelsSettings")
 
-    private var cancellables = Set<AnyCancellable>()
-    private var isReloadingScopedState = false
-    // The draft depends only on guidance and scope; unrelated refreshed profile edits are safe.
-    private var oracleGuidanceDraftScope: AgentModelsEditingScope
-    private var oracleGuidanceDraftBaseline: String?
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var isReloadingScopedState = false
 
     // MARK: - Init
 
@@ -105,7 +107,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         apiSettingsVM: APISettingsViewModel,
         workspaceID: UUID? = nil,
         workspaceName: String? = nil,
-        settingsManager: (any SettingsManaging)? = nil,
+        settingsManager: (any AgentModelsSettingsManaging & SettingsStoreProviding)? = nil,
         settingsStore: GlobalSettingsStore? = nil,
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
@@ -972,7 +974,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     private static func inheritanceMode(
-        settingsManager: any SettingsManaging,
+        settingsManager: any AgentModelsSettingsManaging,
         workspaceID: UUID?
     ) -> AgentModelsInheritanceMode {
         guard let workspaceID else { return .useGlobalSettings }
@@ -980,7 +982,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     private static func profile(
-        settingsManager: any SettingsManaging,
+        settingsManager: any AgentModelsSettingsManaging,
         workspaceID: UUID?,
         inheritanceMode: AgentModelsInheritanceMode
     ) -> AgentModelsSettingsProfile {
@@ -998,7 +1000,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// `updateSelectedProfile` meaningful: two different read paths could report a difference
     /// that is not really there and reject every edit.
     private static func liveScopedState(
-        settingsManager: any SettingsManaging,
+        settingsManager: any AgentModelsSettingsManaging,
         workspaceID: UUID?
     ) -> (inheritanceMode: AgentModelsInheritanceMode, profile: AgentModelsSettingsProfile) {
         let inheritanceMode = Self.inheritanceMode(
@@ -1136,18 +1138,30 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         var profile = live.profile
         mutation(&profile)
 
+        // A store without the application bridge still needs the queued refresh as a fallback.
+        let store = settingsManager.globalSettingsStore
+        let expected = AgentModelsSettingsNotification.userInfo(scope: liveScope) as NSDictionary
+        var deliveredStore: ObjectIdentifier?
+        let delivery = notificationCenter.publisher(for: .agentModelsSettingsDidChange).sink { notice in
+            guard notice.object as? GlobalSettingsStore === store,
+                  let info = notice.userInfo,
+                  expected.isEqual(to: info)
+            else { return }
+            deliveredStore = ObjectIdentifier(store)
+        }
         switch liveScope {
         case .global:
-            guard settingsManager.globalSettingsStore.setGlobalAgentModelsProfileWithDeferredSave(
+            guard store.setGlobalAgentModelsProfileWithDeferredSave(
                 profile,
                 contextBuilderWriteIntent: contextBuilderWriteIntent
             ) else { return false }
         case let .workspace(workspaceID):
             settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
         }
+        delivery.cancel()
         reloadScopedState()
         refresh()
-        postShouldRefresh(reason: reason, scope: liveScope)
+        postShouldRefresh(reason: reason, scope: liveScope, deliveredStore: deliveredStore)
         return true
     }
 
@@ -1159,15 +1173,11 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// erase a pin written by the role-defaults popover.
     @discardableResult
     private func updateRoleDefaultOverrides(_ edit: (inout [String: String]) -> Void) -> Bool {
-        let committed = updateSelectedProfile(reason: "agent_models.role_defaults") { profile in
+        updateSelectedProfile(reason: "agent_models.role_defaults") { profile in
             var overrides = profile.mcpAgentRoleOverrides ?? [:]
             edit(&overrides)
             profile.mcpAgentRoleOverrides = overrides.isEmpty ? nil : overrides
         }
-        if committed {
-            postAgentRoleDefaultsChanged()
-        }
-        return committed
     }
 
     private func setContextBuilderSelection(agent: AgentProviderKind, modelRaw: String) {
@@ -1180,7 +1190,11 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         }
     }
 
-    private func postShouldRefresh(reason: String, scope: AgentModelsEditingScope) {
+    private func postShouldRefresh(
+        reason: String,
+        scope: AgentModelsEditingScope,
+        deliveredStore: ObjectIdentifier? = nil
+    ) {
         // A workspace switch before delivery must not redirect the accepted edit.
         let sourceWorkspaceID = workspaceID
         DispatchQueue.main.async { [weak self] in
@@ -1190,6 +1204,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 sourceWorkspaceID: sourceWorkspaceID
             )
             userInfo["reason"] = reason
+            userInfo[AgentModelsSettingsNotification.deliveredStoreKey] = deliveredStore
             notificationCenter.post(
                 name: .recommendationsShouldRefresh,
                 object: nil,

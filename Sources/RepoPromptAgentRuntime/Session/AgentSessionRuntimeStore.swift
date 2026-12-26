@@ -2,6 +2,127 @@ import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
+/// Typed lifetime owner retained by `AgentSessionHostDrainRuntime` through retirement/recovery.
+package protocol AgentSessionDrainOwner: AnyObject {}
+
+/// Typed executable host owner attached to an `AgentSessionRuntimeStore.Scope`.
+package protocol AgentSessionExecutableHost: AgentSessionDrainOwner {}
+
+/// Typed app-layer capability delegate consumed by runtime store, settlement, persistence,
+/// save, drain, and observation without pulling app sub-runtimes into `RepoPromptAgentRuntime`.
+@MainActor
+package protocol AgentSessionScopeAppDelegate: AnyObject {
+    var retainedCarrierSessionID: UUID? { get }
+    func applyPermissionProfileChange(to session: AgentTabSession)
+    func installSessionStateObservation(for session: AgentTabSession)
+    func adoptReadyApprovalPayload(for session: AgentTabSession)
+    func providerSwitchBlocksSave(for session: AgentTabSession) -> Bool
+    func submitDirectFollowUp(_ input: AgentDirectSendQueue.Input, to session: AgentTabSession) async
+    func protectQueuedFiles(for session: AgentTabSession, reservationID: UUID)
+    func settleQueuedFiles(for session: AgentTabSession, reservationID: UUID, sent: Bool)
+    func pendingAttachmentSweepProtection() -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>)
+    func hasPendingAttachmentRetention() -> Bool
+    func hasPendingAttachmentRetention(for session: AgentTabSession) -> Bool
+    func hasPendingWorktreeTransitions() -> Bool
+    func hasPendingInteractionEffects() -> Bool
+    func hasPendingInteractionEffects(for session: AgentTabSession) -> Bool
+    func hasPendingLinkSendOrStopEffects() -> Bool
+    func hasPendingLinkSelfCompactEffects() -> Bool
+    func hasPendingLinkEffects(forSessionIdentity identity: ObjectIdentifier) -> Bool
+    func hasInstalledLinkOrExecutionOwner() -> Bool
+    func providerSwitchTerminalIsSettled(for session: AgentTabSession) -> Bool
+    func hasBlockingContextBuilderRun(forSessionIdentity identity: ObjectIdentifier) -> Bool
+    func shouldCheckDetachedFinalSaveFailureOnSettlement() -> Bool
+    func onObservedMCPStateChange(for session: AgentTabSession)
+    func onSignalMCPInstructionDelivered(for session: AgentTabSession) async
+    func drainAttachmentRetention() async
+    func drainAttachmentRetention(for session: AgentTabSession) async
+    func drainInteractionEffects() async
+    func drainInteractionEffects(for session: AgentTabSession) async
+    func drainLinkSendAndStopEffects() async
+    func drainLinkSendEffects(for session: AgentTabSession) async
+    func drainLinkStopEffects(for session: AgentTabSession) async
+    func drainWorktreeTransitions() async
+}
+
+package extension AgentSessionScopeAppDelegate {
+    var retainedCarrierSessionID: UUID? {
+        nil
+    }
+
+    func applyPermissionProfileChange(to _: AgentTabSession) {}
+    func installSessionStateObservation(for _: AgentTabSession) {}
+    func adoptReadyApprovalPayload(for _: AgentTabSession) {}
+    func providerSwitchBlocksSave(for _: AgentTabSession) -> Bool {
+        false
+    }
+
+    func protectQueuedFiles(for _: AgentTabSession, reservationID _: UUID) {}
+    func settleQueuedFiles(for _: AgentTabSession, reservationID _: UUID, sent _: Bool) {}
+    func pendingAttachmentSweepProtection() -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) {
+        ([], [])
+    }
+
+    func hasPendingAttachmentRetention() -> Bool {
+        false
+    }
+
+    func hasPendingAttachmentRetention(for _: AgentTabSession) -> Bool {
+        false
+    }
+
+    func hasPendingWorktreeTransitions() -> Bool {
+        false
+    }
+
+    func hasPendingInteractionEffects() -> Bool {
+        false
+    }
+
+    func hasPendingInteractionEffects(for _: AgentTabSession) -> Bool {
+        false
+    }
+
+    func hasPendingLinkSendOrStopEffects() -> Bool {
+        false
+    }
+
+    func hasPendingLinkSelfCompactEffects() -> Bool {
+        false
+    }
+
+    func hasPendingLinkEffects(forSessionIdentity _: ObjectIdentifier) -> Bool {
+        false
+    }
+
+    func hasInstalledLinkOrExecutionOwner() -> Bool {
+        false
+    }
+
+    func providerSwitchTerminalIsSettled(for _: AgentTabSession) -> Bool {
+        false
+    }
+
+    func hasBlockingContextBuilderRun(forSessionIdentity _: ObjectIdentifier) -> Bool {
+        false
+    }
+
+    func shouldCheckDetachedFinalSaveFailureOnSettlement() -> Bool {
+        false
+    }
+
+    func onObservedMCPStateChange(for _: AgentTabSession) {}
+    func onSignalMCPInstructionDelivered(for _: AgentTabSession) async {}
+    func drainAttachmentRetention() async {}
+    func drainAttachmentRetention(for _: AgentTabSession) async {}
+    func drainInteractionEffects() async {}
+    func drainInteractionEffects(for _: AgentTabSession) async {}
+    func drainLinkSendAndStopEffects() async {}
+    func drainLinkSendEffects(for _: AgentTabSession) async {}
+    func drainLinkStopEffects(for _: AgentTabSession) async {}
+    func drainWorktreeTransitions() async {}
+}
+
 /// Process-owned live-object authority. Scopes retain objects; legacy scopes remain weak so
 /// presentation disposal cannot leave phantom claims. Explicit executable activations retain
 /// their actual host in that same census until full retirement acknowledgement, independently
@@ -109,9 +230,9 @@ package final class AgentSessionRuntimeStore {
             identity = command.identity
         }
 
-        package func currentExecutableHostStorage(for session: AgentTabSession) -> AnyObject? {
+        package func currentExecutableHostHandle(for session: AgentTabSession) -> (any AgentSessionExecutableHost)? {
             guard disposition(for: session) == .current else { return nil }
-            return scope?.executableHostStorage
+            return scope?.executableHostHandle
         }
 
         package func disposition(for session: AgentTabSession) -> Disposition {
@@ -213,49 +334,118 @@ package final class AgentSessionRuntimeStore {
         }
     }
 
-    /// Narrow app-owned capability hooks consumed by runtime store, settlement, persistence,
-    /// save, and observation without pulling app sub-runtimes into `RepoPromptAgentRuntime`.
-    @MainActor
-    package struct ScopeAppHooks {
-        package var applyPermissionProfileChange: (AgentTabSession) -> Void = { _ in }
-        package var installSessionStateObservation: (AgentTabSession) -> Void = { _ in }
-        package var adoptReadyApprovalPayload: (AgentTabSession) -> Void = { _ in }
-        package var providerSwitchBlocksSave: (AgentTabSession) -> Bool = { _ in false }
-        package var pendingAttachmentSweepProtection: () -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) = { ([], []) }
-        package var hasPendingAttachmentRetention: () -> Bool = { false }
-        package var hasPendingAttachmentRetentionForSession: (AgentTabSession) -> Bool = { _ in false }
-        package var hasPendingWorktreeTransitions: () -> Bool = { false }
-        package var hasPendingInteractionEffects: () -> Bool = { false }
-        package var hasPendingInteractionEffectsForSession: (AgentTabSession) -> Bool = { _ in false }
-        package var hasPendingLinkSendOrStopEffects: () -> Bool = { false }
-        package var hasPendingLinkSelfCompactEffects: () -> Bool = { false }
-        package var hasPendingLinkEffectsForSession: (ObjectIdentifier) -> Bool = { _ in false }
-        package var hasInstalledLinkOrExecutionOwner: () -> Bool = { false }
-        package var providerSwitchTerminalIsSettled: (AgentTabSession) -> Bool = { _ in false }
-        package var hasBlockingContextBuilderRun: (ObjectIdentifier) -> Bool = { _ in false }
-        package var shouldCheckDetachedFinalSaveFailureOnSettlement: () -> Bool = { false }
-        package var onObservedMCPStateChange: (AgentTabSession) -> Void = { _ in }
-        package var onSignalMCPInstructionDelivered: (AgentTabSession) async -> Void = { _ in }
-        package var drainAttachmentRetention: () async -> Void = {}
-        package var drainAttachmentRetentionForSession: (AgentTabSession) async -> Void = { _ in }
-        package var drainInteractionEffects: () async -> Void = {}
-        package var drainInteractionEffectsForSession: (AgentTabSession) async -> Void = { _ in }
-        package var drainLinkSendAndStopEffects: () async -> Void = {}
-        package var drainLinkSendEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
-        package var drainLinkStopEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
-        package var drainWorktreeTransitions: () async -> Void = {}
-
-        package init() {}
-    }
-
     private struct WeakScope {
         weak var value: Scope?
         /// Strong ownership is explicit for executable activations only. Legacy presentation
         /// scopes remain weak; retaining an activation neither retires it nor fences commands.
-        var retainedHostStorage: AnyObject?
+        var retainedHost: (any AgentSessionExecutableHost)?
     }
 
     private var scopes: [UUID: WeakScope] = [:]
+    // Only index membership. The installed session remains the sole source of run state.
+    private var scopeIDsBySessionID: [UUID: Set<UUID>] = [:]
+    var writerChanges = WriterChanges()
+
+    /// Only outstanding startup projections, keyed like writer invalidation. Withdraw synchronously,
+    /// before the coalesced presentation signal, including when another scope claims this ID.
+    private var startupWithdrawals: [UUID: () -> Void] = [:]
+
+    package func observeStartupWriter(sessionID: UUID, withdraw: @escaping () -> Void) {
+        withdrawStartupCatalog(sessionID: sessionID)
+        startupWithdrawals[sessionID] = withdraw
+    }
+
+    func withdrawStartupCatalog(sessionID: UUID) {
+        startupWithdrawals.removeValue(forKey: sessionID)?()
+    }
+
+    private func removeScope(_ id: UUID, from sessionID: UUID) {
+        scopeIDsBySessionID[sessionID]?.remove(id)
+        if scopeIDsBySessionID[sessionID]?.isEmpty == true { scopeIDsBySessionID.removeValue(forKey: sessionID) }
+        invalidateWriterRunState(sessionID: sessionID)
+    }
+
+    package struct WriterRunState: Equatable {
+        package let identity: WriterIdentity
+        package let state: AgentSessionRunState
+        package let parentSessionID: UUID?
+    }
+
+    let indexCommits = IndexCommits()
+
+    private func indexedWriter(workspaceID: UUID, sessionID: UUID) -> Writer? {
+        guard deletionStatus(sessionID) == .live, let ids = scopeIDsBySessionID[sessionID],
+              case let .unique(writer) = resolveWriter(
+                  sessionID: sessionID, expectedWorkspaceID: workspaceID, candidates: ids.compactMap { scopes[$0] }
+              ) else { return nil }
+        return writer
+    }
+
+    /// Snapshot only the fields needed by the census. No session, scope or
+    /// writer capability escapes into the counts or the presentation cache.
+    private func censusInput(
+        _ session: AgentTabSession, sessionID: UUID, writer: WriterIdentity?
+    ) -> AgentSessionLinkSubagentCensus.LiveInput {
+        .init(
+            sessionID: sessionID, tabID: session.tabID, writer: writer, parent: session.parentSessionID,
+            loaded: session.hasLoadedPersistedState, running: session.runState.isActive, activity: session.lastActivityAt
+        )
+    }
+
+    /// An attempted deletion can still roll back. Commands and presentation
+    /// admission continue to require a live writer.
+    package func censusWriter(
+        workspaceID: UUID, sessionID: UUID, includingUnscoped: (AgentTabSession) -> Bool = { _ in false }
+    ) -> AgentSessionLinkSubagentCensus.LiveInput? {
+        guard let ids = scopeIDsBySessionID[sessionID], deletionStatus(sessionID) != .deleted else { return nil }
+        let candidates = ids.compactMap { scopes[$0] }
+        switch resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID, candidates: candidates) {
+        case let .unique(writer):
+            return censusInput(writer.session, sessionID: sessionID, writer: writer.identity)
+        case .unavailable(.unscopedBinding):
+            for scope in candidates.compactMap(\.value) {
+                for tabID in scope.liveSessionTabIDs(for: sessionID) {
+                    guard let session = scope.sessions[tabID], session.activeAgentSessionID == sessionID,
+                          !session.bindingTransitionInProgress, includingUnscoped(session) else { continue }
+                    return censusInput(session, sessionID: sessionID, writer: nil)
+                }
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    /// Full snapshots and individual invalidations must agree when a conflicting
+    /// claim disappears and a local child becomes the only remaining writer.
+    package func censusSessions(
+        workspaceID: UUID, includingUnscoped: (AgentTabSession) -> Bool = { _ in false }
+    ) -> [AgentSessionLinkSubagentCensus.LiveInput] {
+        scopeIDsBySessionID.keys.compactMap {
+            censusWriter(workspaceID: workspaceID, sessionID: $0, includingUnscoped: includingUnscoped)
+        }
+    }
+
+    private func retainedParent(of writer: Writer) -> UUID? {
+        guard writer.scope.appDelegate?.retainedCarrierSessionID == writer.identity.sessionID,
+              let parent = writer.session.parentSessionID, parent != writer.identity.sessionID else { return nil }
+        return parent
+    }
+
+    func indexedRetainedChild(workspaceID: UUID, sessionID: UUID) -> Writer? {
+        guard let writer = indexedWriter(workspaceID: workspaceID, sessionID: sessionID),
+              retainedParent(of: writer) != nil else { return nil }
+        return writer
+    }
+
+    package func writerRunState(workspaceID: UUID, tabID: UUID, sessionID: UUID) -> WriterRunState? {
+        guard let writer = indexedWriter(workspaceID: workspaceID, sessionID: sessionID),
+              writer.session.tabID == tabID, writer.binding.tabID == tabID,
+              !writer.scope.isRetiring, !writer.scope.isAwaitingWorkspaceAdoption,
+              writer.scope.sessionRemovalDrains[ObjectIdentifier(writer.session)] == nil,
+              laneArchiveTargets[sessionID] == nil else { return nil }
+        return WriterRunState(identity: writer.identity, state: writer.session.runState, parentSessionID: retainedParent(of: writer))
+    }
 
     /// Retain the executable owner, not merely the weak writer census, through recovery.
     private var drainingHosts: [UUID: AgentSessionHostDrainRuntime] = [:]
@@ -273,21 +463,21 @@ package final class AgentSessionRuntimeStore {
         if drainingHosts[scope.id]?.outcome == .released {
             // The drain publishes released only after its resource-release producer completes.
             // A cancelled observer or failed/manual recovery acknowledgement cannot drop this.
-            scopes[scope.id]?.retainedHostStorage = nil
+            scopes[scope.id]?.retainedHost = nil
         }
         drainingHosts[scope.id] = nil
     }
 
-    package func retainExecutableHostStorage(_ host: AnyObject, for scope: Scope) {
+    package func retainExecutableHost(_ host: any AgentSessionExecutableHost, for scope: Scope) {
         precondition(scopes[scope.id]?.value === scope)
-        precondition(scopes[scope.id]?.retainedHostStorage == nil || scopes[scope.id]?.retainedHostStorage === host)
-        scopes[scope.id]?.retainedHostStorage = host
+        precondition(scopes[scope.id]?.retainedHost == nil || scopes[scope.id]?.retainedHost === host)
+        scopes[scope.id]?.retainedHost = host
     }
 
     /// Shutdown/lifetime composition snapshots the same executable owners that ordinary
     /// presentation detachment preserves. This census creates no writer or command authority.
-    package var retainedExecutionHostStorage: [AnyObject] {
-        scopes.values.compactMap(\.retainedHostStorage)
+    package var retainedExecutableHosts: [any AgentSessionExecutableHost] {
+        scopes.values.compactMap(\.retainedHost)
     }
 
     package var retainedDrains: [AgentSessionHostDrainRuntime] {
@@ -295,7 +485,7 @@ package final class AgentSessionRuntimeStore {
     }
 
     package var retainedSessionRemovalDrains: [AgentSessionHostDrainRuntime] {
-        scopes.values.compactMap { $0.retainedHostStorage != nil ? $0.value : nil }
+        scopes.values.compactMap { $0.retainedHost != nil ? $0.value : nil }
             .flatMap(\.sessionRemovalDrains.values)
     }
 
@@ -328,6 +518,7 @@ package final class AgentSessionRuntimeStore {
             guard !isHeld, targets.allSatisfy({ store.laneArchiveTargets[$0.sessionID] == nil }) else { return false }
             for target in targets {
                 store.laneArchiveTargets[target.sessionID] = target
+                store.invalidateWriterRunState(sessionID: target.sessionID)
             }
             isHeld = true
             return true
@@ -337,6 +528,7 @@ package final class AgentSessionRuntimeStore {
             guard isHeld else { return }
             for target in targets {
                 store.laneArchiveTargets.removeValue(forKey: target.sessionID)
+                store.invalidateWriterRunState(sessionID: target.sessionID)
             }
             isHeld = false
         }
@@ -365,8 +557,14 @@ package final class AgentSessionRuntimeStore {
         #if DEBUG
             test_onWriterResolution?()
         #endif
+        return resolveWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID, candidates: scopes.values)
+    }
+
+    private func resolveWriter(
+        sessionID: UUID, expectedWorkspaceID: UUID?, candidates: some Sequence<WeakScope>
+    ) -> WriterResolution {
         var match: (Scope, AgentTabSession)?
-        for reference in scopes.values {
+        for reference in candidates {
             #if DEBUG
                 test_onWriterScopeVisit?()
             #endif
@@ -416,12 +614,22 @@ package final class AgentSessionRuntimeStore {
         var sessionIDs: Set<UUID> = []
         var paths: Set<String> = []
         for scope in scopes.values.compactMap(\.value) {
-            let pending = scope.appHooks.pendingAttachmentSweepProtection()
-            sessionIDs.formUnion(pending.sessionIDs)
-            paths.formUnion(pending.temporaryPaths)
+            if let pending = scope.appDelegate?.pendingAttachmentSweepProtection() {
+                sessionIDs.formUnion(pending.sessionIDs)
+                paths.formUnion(pending.temporaryPaths)
+            }
             for session in scope.sessions.values {
                 if let sessionID = session.activeAgentSessionID { sessionIDs.insert(sessionID) }
                 var attachments = session.pendingFileAttachments + session.attachmentsPendingProviderConsumptionCleanup
+                attachments += session.pendingInstructions.flatMap(\.followUpAttachments)
+                attachments += session.composerState.recoveredQueue.flatMap(\.attachments)
+                attachments += session.pendingACPSteeringInstructions.flatMap(\.attachments)
+                attachments += session.pendingClaudeSteeringInstructions.flatMap(\.attachments)
+                if let scheduled = session.scheduledACPFollowUp {
+                    attachments += scheduled.instruction.followUpAttachments
+                    attachments += scheduled.queuedInstructions.flatMap(\.instruction.followUpAttachments)
+                }
+                attachments += session.composerState.dispatchingTurns.flatMap(\.instruction.followUpAttachments)
                 switch session.attachmentTurnState {
                 case .idle: break
                 case let .reserved(_, turnAttachments), let .consumed(_, turnAttachments):
@@ -436,6 +644,8 @@ package final class AgentSessionRuntimeStore {
     private func refreshBindingObservation(for session: AgentTabSession) {
         let owners = scopes.values.compactMap(\.value).filter { $0.sessions[session.tabID] === session }
         guard !owners.isEmpty else {
+            session.withdrawStartupCatalog()
+            session.writerStore = nil
             session.persistentSessionBindingDidChange = nil
             session.permissionProfileDidChange = nil
             session.workspaceAdoptionPending = { false }
@@ -450,9 +660,10 @@ package final class AgentSessionRuntimeStore {
         session.permissionProfileDidChange = { [weak session] in
             guard let session else { return }
             for reference in references {
-                reference.value?.appHooks.applyPermissionProfileChange(session)
+                reference.value?.appDelegate?.applyPermissionProfileChange(to: session)
             }
         }
+        session.writerStore = self
         session.persistentSessionBindingDidChange = { [weak self, weak session] discardedRecovery in
             guard let self, let session else { return }
             for reference in scopes.values {
@@ -474,25 +685,22 @@ package final class AgentSessionRuntimeStore {
 
         /// Composition lookup only. Writer resolution/admission remains with this store; a saved
         /// load returning another scope must reuse its actual host rather than wrap it again.
-        package weak var executableHostStorage: AnyObject?
+        package weak var executableHostHandle: (any AgentSessionExecutableHost)?
 
-        /// Opaque storage box for app-owned sub-runtimes (`AgentSessionAppScopeServices`).
-        package var appServicesStorage: AnyObject?
+        /// Typed app-layer capability delegate and service box (`AgentSessionAppScopeServices`).
+        package var appDelegate: (any AgentSessionScopeAppDelegate)?
 
-        /// Narrow app-owned capability hooks installed by app composition/lazy app service box.
-        package var appHooks = ScopeAppHooks()
-
-        package func installExecutableHostStorage(_ host: AnyObject) {
-            precondition(executableHostStorage == nil)
-            executableHostStorage = host
+        package func installExecutableHostHandle(_ host: any AgentSessionExecutableHost) {
+            precondition(executableHostHandle == nil)
+            executableHostHandle = host
         }
 
         /// Opt in only when canonical host composition is ready to own the activation. Losing
         /// a presenter then leaves this exact scope admitted; no drain/Stop is implied.
         package func retainExecutableHost() {
-            guard let executableHostStorage else { preconditionFailure("An executable scope requires its actual host") }
+            guard let executableHostHandle else { preconditionFailure("An executable scope requires its actual host") }
             precondition(!hasReleasedWriterClaims && !isRetiring)
-            store.retainExecutableHostStorage(executableHostStorage, for: self)
+            store.retainExecutableHost(executableHostHandle, for: self)
         }
 
         package var retainedDrain: AgentSessionHostDrainRuntime? {
@@ -562,6 +770,13 @@ package final class AgentSessionRuntimeStore {
 
         deinit {
             detachedNotificationCleanup?()
+            let ids = Array(incarnations.sessionIDs)
+            guard !ids.isEmpty else { return }
+            DispatchQueue.main.async { [weak store, id] in
+                for sessionID in ids {
+                    store?.removeScope(id, from: sessionID)
+                }
+            }
         }
 
         package lazy var turnTiming = AgentSessionTurnTimingRuntime(presentation: presentation)
@@ -602,14 +817,14 @@ package final class AgentSessionRuntimeStore {
         /// the runtime map. Do not infer that the host is idle from an empty map alone.
         package var hasPendingHostEffects: Bool {
             !saveQueue.inFlightSessionIDs.isEmpty
-                || appHooks.hasPendingAttachmentRetention()
-                || appHooks.hasPendingWorktreeTransitions()
+                || appDelegate?.hasPendingAttachmentRetention() == true
+                || appDelegate?.hasPendingWorktreeTransitions() == true
                 || continuation.hasPendingStarts
-                || appHooks.hasPendingInteractionEffects()
+                || appDelegate?.hasPendingInteractionEffects() == true
                 || !sessionRemovalDrains.isEmpty
                 || messageDelivery.hasPending()
-                || appHooks.hasPendingLinkSendOrStopEffects()
-                || appHooks.hasPendingLinkSelfCompactEffects()
+                || appDelegate?.hasPendingLinkSendOrStopEffects() == true
+                || appDelegate?.hasPendingLinkSelfCompactEffects() == true
         }
 
         /// The host fences readiness synchronously when destructive owner adoption is queued,
@@ -617,7 +832,11 @@ package final class AgentSessionRuntimeStore {
         package private(set) var isAwaitingWorkspaceAdoption = false
 
         package func setWorkspaceAdoptionPending(_ pending: Bool) {
+            guard pending != isAwaitingWorkspaceAdoption else { return }
             isAwaitingWorkspaceAdoption = pending
+            for id in incarnations.sessionIDs {
+                store.invalidateWriterRunState(sessionID: id)
+            }
         }
 
         package private(set) var isRetiring = false
@@ -627,10 +846,14 @@ package final class AgentSessionRuntimeStore {
         package func beginRetirement() {
             guard !isRetiring else { return }
             isRetiring = true
+            for id in incarnations.sessionIDs {
+                store.invalidateWriterRunState(sessionID: id)
+            }
             // No successor can start in this scope. Park only user-queued turns before
             // cancellation or a failed run can strand them behind the drain's start barrier.
             for session in sessions.values {
-                let drafts = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
+                session.withdrawDirectSends()
+                let drafts = AgentSessionPayloadBuilder.queuedDrafts(session, includingDispatches: false) ?? []
                 let changed = drafts != session.composerState.recoveredQueue
                 session.composerState.retire(with: drafts)
                 if session.runLifecycle.queuedFollowUpReservation?.composerTurnID != nil {
@@ -639,6 +862,7 @@ package final class AgentSessionRuntimeStore {
                 session.pendingInstructions.removeAll { $0.queuedTurn != nil }
                 if changed { session.isDirty = true }
             }
+            presentation.notifyTranscriptReaders()
         }
 
         /// Legacy prepared-owner compatibility. Its existing callers have not installed the
@@ -646,10 +870,10 @@ package final class AgentSessionRuntimeStore {
         @discardableResult
         package func releaseWriterClaimsAfterDrain() -> Bool {
             guard isRetiring, saveQueue.inFlightSessionIDs.isEmpty,
-                  !appHooks.hasPendingAttachmentRetention(),
-                  !appHooks.hasPendingWorktreeTransitions(),
+                  appDelegate?.hasPendingAttachmentRetention() != true,
+                  appDelegate?.hasPendingWorktreeTransitions() != true,
                   !continuation.hasPendingStarts,
-                  !appHooks.hasPendingLinkSendOrStopEffects(),
+                  appDelegate?.hasPendingLinkSendOrStopEffects() != true,
                   sessions.values.allSatisfy({ settlement(for: $0).legacyDrainCanRelease }) else { return false }
             replaceSessions([:])
             hasReleasedWriterClaims = true
@@ -659,8 +883,8 @@ package final class AgentSessionRuntimeStore {
         /// A never-published candidate rejected before it had a link runtime owns no link
         /// effects. Verify that there is nothing admitted before releasing any of its resources.
         package func releaseUnpublishedWriterClaims() -> Bool {
-            guard sessions.isEmpty, !appHooks.hasInstalledLinkOrExecutionOwner(),
-                  retainedDrain == nil, !appHooks.hasPendingInteractionEffects()
+            guard sessions.isEmpty, appDelegate?.hasInstalledLinkOrExecutionOwner() != true,
+                  retainedDrain == nil, appDelegate?.hasPendingInteractionEffects() != true
             else { return false }
             return releaseWriterClaimsAfterDrain()
         }
@@ -671,7 +895,7 @@ package final class AgentSessionRuntimeStore {
         package func releaseWriterClaimsAfterHostDrain() -> Bool {
             guard retainedDrain?.hasEffectCapabilities == true,
                   retainedDrain?.hasPendingScopeEffects == false,
-                  sessions.isEmpty, !appHooks.hasPendingInteractionEffects() else { return false }
+                  sessions.isEmpty, appDelegate?.hasPendingInteractionEffects() != true else { return false }
             return releaseWriterClaimsAfterDrain()
         }
 
@@ -685,7 +909,7 @@ package final class AgentSessionRuntimeStore {
                           store.deletionStatus(id) == .deleted else { return false }
                 }
             } else if !isRetiring { return false }
-            guard !appHooks.hasPendingWorktreeTransitions(), settlement(for: session).isSettled else { return false }
+            guard appDelegate?.hasPendingWorktreeTransitions() != true, settlement(for: session).isSettled else { return false }
             var remaining = sessions
             remaining.removeValue(forKey: session.tabID)
             if isRetiring { releasedSessionTabIDs.insert(session.tabID) }
@@ -741,16 +965,22 @@ package final class AgentSessionRuntimeStore {
                     }
                 }
             }
+            var changedTabs: [UUID] = []
             for (tabID, session) in previous where sessions[tabID] !== session {
+                if sessions[tabID] == nil { changedTabs.append(tabID) }
                 store.refreshBindingObservation(for: session)
                 updateLiveSessionBindingIndex(tabID: tabID)
             }
             for (tabID, session) in sessions where previous[tabID] !== session {
+                changedTabs.append(tabID)
                 store.refreshBindingObservation(for: session)
                 updateLiveSessionBindingIndex(tabID: tabID)
             }
             presentation.refreshDetachedState()
             noteSettlementChanged()
+            for tabID in changedTabs {
+                observation.membershipDidChange(for: tabID)
+            }
         }
 
         fileprivate func holdsSlot(session: AgentTabSession, incarnationID: UUID, binding: AgentPersistentSessionBindingIdentity?) -> Bool {
@@ -802,11 +1032,21 @@ package final class AgentSessionRuntimeStore {
         }
 
         fileprivate func updateLiveSessionBindingIndex(tabID: UUID) {
-            guard let session = sessions[tabID] else {
-                incarnations.remove(tabID: tabID)
-                return
+            let oldID = incarnations.claim(for: tabID)?.sessionID
+            incarnations.remove(tabID: tabID)
+            if let previous = oldID {
+                if incarnations.tabIDs(for: previous).isEmpty {
+                    store.removeScope(id, from: previous)
+                } else {
+                    store.invalidateWriterRunState(sessionID: previous)
+                }
             }
+            guard let session = sessions[tabID] else { return }
             incarnations.install(tabID: tabID, sessionID: session.activeAgentSessionID)
+            if let sessionID = session.activeAgentSessionID {
+                store.scopeIDsBySessionID[sessionID, default: []].insert(id)
+                store.invalidateWriterRunState(sessionID: sessionID)
+            }
             noteSettlementChanged()
         }
     }

@@ -1,9 +1,62 @@
+import Combine
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import XCTest
 
 @MainActor
 final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCase {
+    func testCensusPublishesIndexAndReadinessChangesWithoutReplayingOrForwardingSortDates() {
+        let fixture = makeInstalledStore()
+        defer { withExtendedLifetime(fixture.delegate) {} }
+        let store = fixture.store
+        let workspace = AgentSessionWorkspaceDescriptor(fixture.workspace)
+        let child = entry(id(111), tabID: id(11))
+        var snapshots: [(present: Bool, ready: Bool)] = []
+        let subscription = store.censusIndexChanges.sink {
+            let snapshot = store.censusIndex(for: workspace)
+            snapshots.append((snapshot.entries[child.id] == child, snapshot.ready))
+        }
+        XCTAssertTrue(snapshots.isEmpty)
+        store.setSessionIndexAndRebuildSortDates([child.id: child])
+        store.setSortDate(day.addingTimeInterval(1), forTabID: child.tabID)
+        store.setSessionListCacheReady(true, for: fixture.owner)
+        store.setSessionListCacheReady(true, for: fixture.owner)
+        XCTAssertEqual(snapshots.map(\.present), [true, true])
+        XCTAssertEqual(snapshots.map(\.ready), [false, true])
+        subscription.cancel()
+        store.setSessionListCacheReady(false, for: fixture.owner)
+        XCTAssertFalse(store.censusIndex(for: workspace).ready)
+        XCTAssertEqual(snapshots.count, 2)
+    }
+
+    func testStorageMoveDoesNotReuseIndexOrReadyFlagForSameWorkspaceID() {
+        let fixture = makeInstalledStore()
+        defer { withExtendedLifetime(fixture.delegate) {} }
+        let store = fixture.store
+        let child = entry(id(111), tabID: id(11))
+        store.setSessionIndex([child.id: child])
+        store.setSessionListCacheReady(true, for: fixture.owner)
+        let initial = store.censusIndex(for: AgentSessionWorkspaceDescriptor(fixture.workspace))
+        XCTAssertEqual(initial.entries[child.id], child)
+        XCTAssertTrue(initial.ready)
+
+        var moved = fixture.workspace
+        moved.customStoragePath = URL(fileURLWithPath: "/fixture/other", isDirectory: true)
+        let replacement = AgentSessionWorkspaceDescriptor(moved)
+        let stale = store.censusIndex(for: replacement)
+        XCTAssertTrue(stale.entries.isEmpty)
+        XCTAssertFalse(stale.ready)
+        XCTAssertEqual(store.ownerValidatedSessionIndex[child.id], child)
+
+        let next = store.receiveWorkspaceSwitchNotification(moved)
+        store.installOwner(next, workspace: moved, now: day, calendar: calendar)
+        store.setSessionListCacheReady(true, for: next)
+        let current = store.censusIndex(for: replacement)
+        XCTAssertTrue(current.entries.isEmpty)
+        XCTAssertTrue(current.ready)
+        XCTAssertFalse(store.censusIndex(for: AgentSessionWorkspaceDescriptor(fixture.workspace)).ready)
+    }
+
     func testCombinedIndexAndSortDateReplacementNotifiesOnceAfterBothValuesSettle() {
         let workspaceID = id(1)
         let tabID = id(2)

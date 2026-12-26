@@ -67,17 +67,12 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertTrue(worktree.contains("uses its first Git root"), worktree)
     }
 
-    func testDefaultRepositoryElectionAdvertisementIsIdempotentAndScoped() throws {
-        for name in [MCPWindowToolName.git, MCPWindowToolName.manageWorktree, MCPWindowToolName.agentRun] {
-            let current = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
-            XCTAssertEqual(MCPDomainCanonicalToolDefinitions.test_advertiseDefaultRepositoryElection(current), current, name)
-        }
+    func testDefaultRepositoryElectionAdvertisementIsScopedWithoutDuplication() throws {
         let worktree = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.manageWorktree))
         XCTAssertEqual(worktree.description.components(separatedBy: "**Default repository**").count, 2)
         let git = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.git))
         XCTAssertEqual(git.description.components(separatedBy: "- Default repository (app-backed)").count, 2)
         XCTAssertTrue(git.description.contains("log/show/blame run on the first listed repository only"), git.description)
-        // A drifted anchor would append the replacement next to the stale sentence: exactly one copy remains.
         let agentRun = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.agentRun))
         XCTAssertEqual(agentRun.description.components(separatedBy: "Optional start-only worktree args").count, 2, agentRun.description)
     }
@@ -177,15 +172,59 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         let runProperties = try XCTUnwrap(runSchema["properties"]?.objectValue)
         let steerTimeoutDescription = try XCTUnwrap(runProperties["timeout_seconds"]?.objectValue?["description"]?.stringValue)
         XCTAssertEqual(steerTimeoutDescription, MCPTimeoutPolicy.agentControlSteerTimeoutPropertyDescription)
+        let waitDescription = try XCTUnwrap(runProperties["wait"]?.objectValue?["description"]?.stringValue)
+        XCTAssertTrue(waitDescription.contains("[steer, respond]"))
+        let sessionIDsDescription = try XCTUnwrap(runProperties["session_ids"]?.objectValue?["description"]?.stringValue)
+        XCTAssertTrue(sessionIDsDescription.contains("current snapshots for all requested sessions"))
+        XCTAssertTrue(runDefinition.description.contains("Pass `wait: true` (or `timeout_seconds`) to block until the run finishes or requests further input."))
+        let schemaDescription = try XCTUnwrap(runSchema["description"]?.stringValue)
+        XCTAssertTrue(schemaDescription.contains("**respond**:"))
+        XCTAssertTrue(schemaDescription.contains("meta?, wait?, timeout_seconds?"))
     }
 
-    func testCanonicalizeAgentControlWaitSemanticsIsIdempotent() throws {
-        for toolName in [MCPWindowToolName.agentRun, MCPWindowToolName.agentExplore] {
-            let current = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
-            let once = MCPDomainCanonicalToolDefinitions.test_canonicalizeAgentControlWaitSemantics(current)
-            let twice = MCPDomainCanonicalToolDefinitions.test_canonicalizeAgentControlWaitSemantics(once)
-            XCTAssertEqual(once, twice, toolName)
-        }
+    func testCLIInteractiveTimeoutExtendsForAgentRunRespondWithWait() async {
+        let session = InteractiveMCPClientSession(sessionToken: "test", clientName: "respond-wait-timeout")
+        let defaultTimeout = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond")]
+        )
+        XCTAssertEqual(defaultTimeout, MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds)
+        let implicitNone = await session.test_implicitBlockingLifecycleIntent(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond")]
+        )
+        XCTAssertNil(implicitNone)
+
+        let implicitWait = await session.test_implicitBlockingLifecycleIntent(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "wait": .bool(true)]
+        )
+        XCTAssertEqual(implicitWait, "timeout_seconds")
+
+        let explicitWait = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "wait": .bool(true), "timeout_seconds": .int(600)]
+        )
+        XCTAssertEqual(
+            explicitWait,
+            600 + MCPTimeoutPolicy.agentLifecycleSetupAllowanceSeconds + MCPTimeoutPolicy.cliSemanticWaitResponseMarginSeconds
+        )
+        let inferredWait = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "timeout_seconds": .int(600)]
+        )
+        XCTAssertEqual(inferredWait, explicitWait)
+        let immediate = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "wait": .bool(true), "timeout_seconds": .int(0)]
+        )
+        XCTAssertEqual(immediate, MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds)
+
+        let ignoredTimeout = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "wait": .bool(false), "timeout_seconds": .int(600)]
+        )
+        XCTAssertEqual(ignoredTimeout, MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds)
     }
 
     func testCanonicalAgentSchemasAdvertiseCursorModelParameterInputs() throws {
@@ -293,6 +332,18 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertFalse(operations.contains(.string("cleanup_subagents")))
         XCTAssertNil(properties["action"])
         XCTAssertFalse(advertisement.description.contains("cleanup_subagents"))
+        XCTAssertTrue(advertisement.description.contains("they cannot delete persisted sessions, including their own children."))
+
+        var expected = try XCTUnwrap(definition.inputSchema.objectValue)
+        var fields = try XCTUnwrap(expected["properties"]?.objectValue)
+        XCTAssertNotNil(fields.removeValue(forKey: "action"))
+        var op = try XCTUnwrap(fields["op"]?.objectValue)
+        let allOperations = try XCTUnwrap(op["enum"]?.arrayValue)
+        XCTAssertTrue(allOperations.contains(.string("cleanup_subagents")))
+        op["enum"] = .array(allOperations.filter { $0 != .string("cleanup_subagents") })
+        fields["op"] = .object(op)
+        expected["properties"] = .object(fields)
+        XCTAssertEqual(advertisement.inputSchema, .object(expected))
     }
 
     func testHeadlessWorkflowSelectionAppliesCanonicalPromptAndRejectsInvalidReferences() throws {

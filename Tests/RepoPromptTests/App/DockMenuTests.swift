@@ -1,5 +1,8 @@
 import Cocoa
 import Combine
+import KeyboardShortcuts
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -56,18 +59,27 @@ final class CommandCenterConversationTests: XCTestCase {
 
     func testSelectedConversationAndDraftsAreIndependentOfSourceSelectionChanges() async throws {
         let first = row(), second = row()
-        let signal = PassthroughSubject<Void, Never>()
-        var currentText = "first frame"
+        let firstSession = try AgentTabSession(tabID: XCTUnwrap(first.tabID), reconcileContextWindow: { _ in })
+        let secondSession = try AgentTabSession(tabID: XCTUnwrap(second.tabID), reconcileContextWindow: { _ in })
+        firstSession.appendItem(.user("first frame"))
         let model = CommandCenterConversationModel(isEnabled: { true }, load: { [self] selected in
-            .ready(.init(isCurrent: { true }, snapshot: { [self] _ in frame(selected, text: currentText) }, changes: signal.eraseToAnyPublisher()))
+            let session = selected.id == first.id ? firstSession : secondSession
+            return .ready(.init(
+                isCurrent: { true },
+                snapshot: { [self] _ in frame(selected, text: session.items.last?.text ?? "") },
+                observeChanges: { session.observeStateAndMonitorReadinessChanges($0) }
+            ))
         })
         defer { model.stop() }
         model.draft = "new session draft"
         model.select(first)
         try await AsyncTestWait.waitUntil("first independent presentation", timeout: 3) { model.snapshot != nil }
         model.draft = "reply to first"
-        currentText = "background update"
-        model.refresh()
+        XCTAssertEqual(model.snapshot?.rows.first?.text, "first frame")
+        firstSession.appendItem(.user("background update"))
+        try await AsyncTestWait.waitUntil("session change reached Command Center", timeout: 2) {
+            model.snapshot?.rows.first?.text == "background update"
+        }
         XCTAssertEqual(model.selectedID, first.id)
         XCTAssertEqual(model.snapshot?.rows.first?.text, "background update")
         model.select(second)
@@ -101,12 +113,13 @@ final class CommandCenterConversationTests: XCTestCase {
     }
 
     func testOwnerRetirementAndDisableReleaseObservationWithoutDroppingDraft() async throws {
-        var enabled = true, current = true, cancellations = 0
+        var enabled = true, current = true
+        let cancellations = OSAllocatedUnfairLock(initialState: 0)
         let selected = row()
-        let signal = PassthroughSubject<Void, Never>()
-        let changes = signal.handleEvents(receiveCancel: { cancellations += 1 }).eraseToAnyPublisher()
         let model = CommandCenterConversationModel(isEnabled: { enabled }, load: { [self] _ in
-            .ready(.init(isCurrent: { current }, snapshot: { [self] _ in frame(selected, text: "retained") }, changes: changes))
+            .ready(.init(isCurrent: { current }, snapshot: { [self] _ in frame(selected, text: "retained") }, observeChanges: { _ in
+                AgentRuntimeSubscription { cancellations.withLock { $0 += 1 } }
+            }))
         })
         model.select(selected)
         try await AsyncTestWait.waitUntil("selected source installed", timeout: 3) { model.snapshot != nil }
@@ -114,7 +127,7 @@ final class CommandCenterConversationTests: XCTestCase {
         current = false
         model.refresh()
         XCTAssertNil(model.snapshot)
-        XCTAssertEqual(cancellations, 1)
+        XCTAssertEqual(cancellations.withLock { $0 }, 1)
         XCTAssertEqual(model.draft, "keep this")
         XCTAssertNotNil(model.message)
         current = true
@@ -122,10 +135,34 @@ final class CommandCenterConversationTests: XCTestCase {
         try await AsyncTestWait.waitUntil("source reselected explicitly", timeout: 3) { model.snapshot != nil }
         enabled = false
         model.refresh()
-        XCTAssertEqual(cancellations, 2)
+        XCTAssertEqual(cancellations.withLock { $0 }, 2)
         XCTAssertNil(model.snapshot)
         XCTAssertEqual(model.draft, "keep this")
         model.stop()
+    }
+
+    func testDraftEditsDoNotInvalidateConversationSnapshotObservers() {
+        let model = CommandCenterConversationModel(isEnabled: { true }, load: { _ in .unavailable("unused") })
+        let snapshotInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.snapshot
+        } onChange: {
+            snapshotInvalidations.withLock { $0 += 1 }
+        }
+        model.draft = "typing in draft"
+        XCTAssertEqual(snapshotInvalidations.withLock { $0 }, 0)
+
+        // The same observer must fire when a real snapshot arrives.
+        defer { model.stop() }
+        let selected = row()
+        let next = frame(selected, text: "received")
+        model.presentCreatedSession(selected.id, source: .init(
+            isCurrent: { true },
+            snapshot: { _ in next },
+            observeChanges: { _ in AgentRuntimeSubscription {} }
+        ))
+        XCTAssertEqual(model.snapshot, next)
+        XCTAssertEqual(snapshotInvalidations.withLock { $0 }, 1)
     }
 
     func testRecentSessionsSortAcrossProjectsAndKeepCompositeIdentities() {
@@ -179,18 +216,20 @@ final class CommandCenterConversationTests: XCTestCase {
         transcript.turns[0].retentionTier = .summary
         let canonical = transcript
         let live = AgentChatItem.assistant("live response", sequenceIndex: 10)
-        let projected = CommandCenterConversationRows.build(transcript: transcript, working: [live], hiddenIDs: [], limit: 500)
+        let projected = CommandCenterConversationRows.build(transcript: transcript, working: [live], limit: 500)
         XCTAssertTrue(projected.rows.contains { $0.id == old.id })
         XCTAssertEqual(projected.rows.last?.text, "live response")
         var replaced = live
         replaced.text = "streamed update"
-        let updated = CommandCenterConversationRows.build(transcript: transcript, working: [replaced], hiddenIDs: [], limit: 1)
+        let updated = CommandCenterConversationRows.build(transcript: transcript, working: [replaced], limit: 1)
         XCTAssertEqual(updated.rows.map(\.text), ["streamed update"])
         XCTAssertTrue(updated.hasEarlier)
-        let removed = CommandCenterConversationRows.build(transcript: transcript, working: [], hiddenIDs: [], limit: 500)
+        let removed = CommandCenterConversationRows.build(transcript: transcript, working: [], limit: 500)
         XCTAssertFalse(removed.rows.contains { $0.id == live.id })
-        let hidden = CommandCenterConversationRows.build(transcript: transcript, working: [live], hiddenIDs: [live.id], limit: 500)
-        XCTAssertFalse(hidden.rows.contains { $0.id == live.id })
+        var overlapping = old
+        overlapping.text = "amended request"
+        let updatedHistory = CommandCenterConversationRows.build(transcript: transcript, working: [overlapping, live], limit: 500)
+        XCTAssertEqual(updatedHistory.rows.filter { $0.id == old.id }.map(\.text), ["amended request"])
         XCTAssertEqual(transcript, canonical)
     }
 
@@ -539,9 +578,104 @@ final class CommandCenterTests: XCTestCase {
         events.continuation.finish()
     }
 
-    func testDisablingOpenLookoutCancelsObservationsAndRefusesFurtherReads() async {
-        var enabled = true
-        let changes = PassthroughSubject<Void, Never>()
+    private func commandCenterSettings() throws -> GlobalSettingsStore {
+        let name = "CommandCenterTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: name)
+            try FileManager.default.removeItem(at: directory)
+        }
+        let file = GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json"))
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: file)
+        settings.setExperimentalCommandCenter(true, commit: false)
+        return settings
+    }
+
+    func testRapidCommandCenterToggleRestartsOnlyWhileMounted() async throws {
+        // The composer also checks the app store before starting its presentation.
+        let settings = GlobalSettingsStore.shared
+        let previousUI = settings.scalarPreferences.ui
+        defer { settings.updateScalarPreferences(commit: false) { $0.ui = previousUI } }
+        settings.setExperimentalCommandCenter(true, commit: false)
+        let initial = catalog()
+        let first = expectation(description: "initial catalog subscription")
+        let resumed = expectation(description: "replacement catalog subscription")
+        let events = AsyncStream<DomainWorkspaceEvent>.makeStream()
+        let replacement = AsyncStream<DomainWorkspaceEvent>.makeStream()
+        var subscriptions = 0
+        let model = CommandCenterReadModel(
+            subscribe: {
+                subscriptions += 1
+                if subscriptions == 1 {
+                    first.fulfill()
+                    return .init(snapshot: initial, events: events.stream)
+                }
+                resumed.fulfill()
+                return .init(snapshot: initial, events: replacement.stream)
+            },
+            readCatalog: { initial },
+            census: AgentSessionStatusCensus(capture: { [] }, observe: { _, _ in nil }, isEnabled: { settings.experimentalCommandCenter() }),
+            loadInventory: { _, _, _ in .init(entries: [], totalCount: 0, coverage: nil) },
+            isEnabled: { settings.experimentalCommandCenter() },
+            observeEnabledChanges: { settings.observeChanges($0) }
+        )
+        defer {
+            model.stop()
+            events.continuation.finish()
+            replacement.continuation.finish()
+        }
+        let scene = CommandCenterSceneModels(model: model)
+        var cancellations = 0
+        scene.start(select: { _ in XCTFail("Unexpected selection") }, cancelNavigation: { cancellations += 1 })
+        await fulfillment(of: [first], timeout: 3)
+        let draftID = try XCTUnwrap(scene.composer.presentationID)
+        let picking = expectation(description: "folder panel open")
+        let dismissed = expectation(description: "stale folder panel returned")
+        var release: CheckedContinuation<Void, Never>?
+        scene.composer.storeLocalDraftText("keep this draft")
+        scene.composer.openFolder(pick: {
+            await withCheckedContinuation { continuation in
+                release = continuation
+                picking.fulfill()
+            }
+            XCTAssertTrue(Task.isCancelled)
+            dismissed.fulfill()
+            return URL(fileURLWithPath: "/tmp/stale")
+        }, resolve: { _ in
+            XCTFail("Disabled scenes must discard stale picker results")
+            return WorkspaceModel(name: "Unexpected", repoPaths: [])
+        })
+        await fulfillment(of: [picking], timeout: 3)
+
+        settings.setExperimentalCommandCenter(false, commit: false)
+        XCTAssertFalse(model.isActive)
+        XCTAssertFalse(scene.composer.isOpeningFolder)
+        XCTAssertNil(scene.composer.presentationID)
+        XCTAssertNil(scene.composer.onCreatedSession)
+        XCTAssertEqual(cancellations, 1)
+        settings.setExperimentalCommandCenter(true, commit: false)
+        XCTAssertTrue(model.isActive)
+        XCTAssertNotNil(scene.composer.onCreatedSession)
+        release?.resume()
+        await fulfillment(of: [resumed, dismissed], timeout: 3)
+        XCTAssertEqual(subscriptions, 2)
+        XCTAssertNil(scene.composer.projectID)
+        XCTAssertEqual(scene.composer.presentationID, draftID)
+        XCTAssertEqual(scene.composer.composerUI.props.draftText, "keep this draft")
+
+        model.stop()
+        settings.setExperimentalCommandCenter(false, commit: false)
+        settings.setExperimentalCommandCenter(true, commit: false)
+        XCTAssertFalse(model.isActive)
+        XCTAssertEqual(cancellations, 2)
+        XCTAssertNil(scene.composer.presentationID)
+        XCTAssertNil(scene.composer.onCreatedSession)
+    }
+
+    func testDisablingOpenLookoutCancelsObservationsAndRefusesFurtherReads() async throws {
+        let settings = try commandCenterSettings()
         let initial = catalog()
         let events = AsyncStream<DomainWorkspaceEvent>.makeStream()
         let liveSample = sample()
@@ -553,7 +687,7 @@ final class CommandCenterTests: XCTestCase {
             return [liveSample]
         }, observe: { _, _ in
             AgentSessionLinkObservationToken { cancellations += 1 }
-        }, isEnabled: { enabled })
+        }, isEnabled: { settings.experimentalCommandCenter() })
         let model = CommandCenterReadModel(
             subscribe: { subscriptions += 1
                 return .init(snapshot: initial, events: events.stream)
@@ -561,13 +695,15 @@ final class CommandCenterTests: XCTestCase {
             readCatalog: { catalogReads += 1
                 return initial
             }, census: census,
-            isEnabled: { enabled }, enabledChanges: changes.eraseToAnyPublisher()
+            loadInventory: { _, _, _ in .init(entries: [], totalCount: 0, coverage: nil) },
+            isEnabled: { settings.experimentalCommandCenter() },
+            observeEnabledChanges: { settings.observeChanges($0) }
         )
         let opened = expectation(description: "enabled Lookout has an observed row")
         let disabled = expectation(description: "disabling clears the observed projection")
         var didOpen = false
         var didDisable = false
-        let token = model.$snapshot.sink { value in
+        let token = SnapshotObservationToken.observe(model) { value in
             if !didOpen, value.sessions.count == 1 { didOpen = true
                 opened.fulfill()
             }
@@ -584,8 +720,7 @@ final class CommandCenterTests: XCTestCase {
         XCTAssertTrue(model.isActive)
         XCTAssertEqual(subscriptions, 1)
         let capturesBefore = captures
-        enabled = false
-        changes.send(())
+        settings.setExperimentalCommandCenter(false, commit: false)
         // Explicit refresh/lazy work is refused too, independently of UI presentation.
         await model.refresh()
         model.loadSaved(workspaceID: workspaceID)
@@ -843,7 +978,7 @@ final class CommandCenterTests: XCTestCase {
         var firstDone = false
         var gapDone = false
         var inventoryDone = false
-        let token = model.$snapshot.sink { value in
+        let token = SnapshotObservationToken.observe(model) { value in
             latest = value
             if !firstDone, value.workspaces.contains(where: { $0.id == self.workspaceID }) { firstDone = true
                 first.fulfill()
@@ -856,7 +991,7 @@ final class CommandCenterTests: XCTestCase {
             }
         }
         model.start()
-        await fulfillment(of: [first], timeout: 3)
+        await fulfillment(of: [first, inventory], timeout: 3)
         let unloaded = await reads.values
         XCTAssertEqual(unloaded, [100], "Cold model installation starts bounded inventory, without a UI onChange or later stream event")
         // Intentionally skip hundreds of sequence values, as a bounded stream may do.
@@ -865,7 +1000,6 @@ final class CommandCenterTests: XCTestCase {
         XCTAssertGreaterThan(refetches, 0)
         model.loadSaved(workspaceID: workspaceID)
         model.loadSaved(workspaceID: workspaceID)
-        await fulfillment(of: [inventory], timeout: 3)
         let loaded = await reads.values
         XCTAssertEqual(loaded, [100])
         XCTAssertTrue(latest.sessions.isEmpty)
@@ -876,6 +1010,39 @@ final class CommandCenterTests: XCTestCase {
         XCTAssertTrue(model.snapshot.workspaces.isEmpty)
         stream.continuation.finish()
         token.cancel()
+    }
+}
+
+@MainActor
+private final class SnapshotObservationToken {
+    private weak var model: CommandCenterReadModel?
+    private var handler: (@MainActor (CommandCenterSnapshot) -> Void)?
+
+    func cancel() {
+        handler = nil
+        model = nil
+    }
+
+    static func observe(
+        _ model: CommandCenterReadModel,
+        handler: @escaping @MainActor (CommandCenterSnapshot) -> Void
+    ) -> SnapshotObservationToken {
+        let token = SnapshotObservationToken()
+        token.model = model
+        token.handler = handler
+        token.track()
+        return token
+    }
+
+    private func track() {
+        guard let model, let handler else { return }
+        let value = withObservationTracking {
+            model.snapshot
+        } onChange: { [weak self] in
+            // Observation calls back before the mutation. Read the committed snapshot on the next turn.
+            Task { @MainActor [weak self] in self?.track() }
+        }
+        handler(value)
     }
 }
 
@@ -1113,6 +1280,180 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
         XCTAssertNil(model.window)
         XCTAssertEqual(model.props, .empty)
     }
+
+    private func liveComposerFixture() async throws -> (CommandCenterComposerModel, AgentRunMCPControlledSessionContext, CommandCenterSessionRow.ID) {
+        let fixture = try await AgentRunMCPControlledSessionContext.make(
+            workspaceNamePrefix: "Command Center", workspaceSwitchReason: "Composer ownership",
+            clientName: "Command Center", unusedStartRunMessage: "unused"
+        )
+        addTeardownBlock { await fixture.cleanup() }
+        let settings = GlobalSettingsStore.shared
+        let prior = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        let model = CommandCenterComposerModel()
+        addTeardownBlock { @MainActor in
+            model.stop()
+            settings.setExperimentalCommandCenter(prior, commit: false)
+        }
+        let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspaceID)
+        model.start()
+        return (model, fixture, .init(workspaceID: workspace, sessionID: fixture.sessionID))
+    }
+
+    func testDraftActionsReadCurrentEffortOptionsAndRejectSubmitAfterTargetChange() async throws {
+        let (model, fixture, destination) = try await liveComposerFixture()
+        model.newDraft(projectID: destination.workspaceID, selection: selection)
+        XCTAssertTrue(model.catalogDonor === fixture.window)
+        let actions = model.actions()
+        XCTAssertTrue(actions.reasoningEffortOptionsForCurrentSelection().isEmpty)
+        let options = fixture.window.agentModeViewModel.codexCoordinator.modelOptions(for: .codexExec)
+        let option = try XCTUnwrap(options.first { !$0.isPlaceholderDefault && !$0.supportedReasoningEfforts.isEmpty })
+        actions.selectAgentModel(.codexExec, option.rawValue)
+        XCTAssertEqual(model.composerUI.props.selectedAgent, .codexExec)
+        XCTAssertEqual(actions.reasoningEffortOptionsForCurrentSelection(), option.supportedReasoningEfforts)
+        actions.selectAgentModel(.claudeCode, selection.modelRaw)
+        XCTAssertTrue(actions.reasoningEffortOptionsForCurrentSelection().isEmpty)
+
+        let submit = try XCTUnwrap(actions.submitDraft)
+        model.chooseProject(nil)
+        model.storeLocalDraftText("new target")
+        let result = await submit("previous target")
+        guard case .blocked = result else { return XCTFail("Retired draft submitted") }
+        XCTAssertEqual(model.draftText, "new target")
+        XCTAssertEqual(model.composerUI.props.draftText, "new target")
+    }
+
+    func testDraftSubmitCannotMoveToAnotherWindowInTheSameProject() async throws {
+        let settings = GlobalSettingsStore.shared
+        let prior = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        defer { settings.setExperimentalCommandCenter(prior, commit: false) }
+        var createdIn: [Int] = []
+        let coordinator = CommandCenterSendCoordinator(environment: .init(
+            isEnabled: { true }, resolve: { _ in nil }, destinations: { _ in [1, 2] },
+            create: { _, window, _, _, _ in
+                createdIn.append(window)
+                return .incomplete(self.id)
+            }
+        ))
+        let model = CommandCenterComposerModel(coordinator: coordinator)
+        defer { model.stop() }
+        model.start()
+        model.newDraft(projectID: id.workspaceID, selection: selection)
+        model.chooseWindow(1)
+        let old = model.actions()
+        let firstSubmit = try XCTUnwrap(old.submitDraft)
+        model.chooseWindow(2)
+        model.storeLocalDraftText("retained")
+        let next = model.actions()
+        XCTAssertFalse(AgentComposerView.hasEquivalentActionIdentity(old, next))
+        let result = await firstSubmit("stale")
+        guard case .blocked = result else { return XCTFail("Stale draft was dispatched") }
+        XCTAssertTrue(createdIn.isEmpty)
+        XCTAssertEqual(model.draftText, "retained")
+        let nextSubmit = try XCTUnwrap(next.submitDraft)
+        _ = await nextSubmit("retained")
+        XCTAssertEqual(createdIn, [2])
+    }
+
+    func testReloadingSameTabReplacesRetainedWriterActions() async throws {
+        let (model, fixture, destination) = try await liveComposerFixture()
+        model.selectSession(destination)
+        let session = fixture.session
+        let tab = session.tabID
+        let old = model.actions()
+        XCTAssertEqual(model.presentationID, tab)
+        XCTAssertFalse(model.isUnavailableSession)
+        old.storeDraft(tab, "initial", old.loadDraft(tab).restorationSequence)
+        let drafts = fixture.window.agentModeViewModel.draftRuntime
+        XCTAssertEqual(drafts.text(for: tab), "initial")
+
+        let generation = session.beginPersistentBindingTransition()
+        session.finishPersistentBindingTransition(generation: generation)
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.markCurrentBindingHydrated()
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.actions()
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
+        model.selectSession(destination)
+        let current = model.actions()
+        XCTAssertGreaterThan(invalidations.withLock { $0 }, 0)
+        XCTAssertEqual(model.presentationID, tab)
+        XCTAssertFalse(model.isUnavailableSession)
+        XCTAssertFalse(AgentComposerView.hasEquivalentActionIdentity(old, current))
+        current.storeDraft(tab, "replacement", current.loadDraft(tab).restorationSequence)
+        old.storeDraft(tab, "stale", current.loadDraft(tab).restorationSequence)
+        XCTAssertEqual(drafts.text(for: tab), "replacement")
+        XCTAssertTrue(AgentComposerView.hasEquivalentActionIdentity(current, model.actions()))
+    }
+
+    func testIdleRefreshAndDraftTypingDoNotInvalidateComposerModel() async {
+        let settings = GlobalSettingsStore.shared
+        let prior = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        defer { settings.setExperimentalCommandCenter(prior, commit: false) }
+
+        let coordinator = CommandCenterSendCoordinator(environment: .init(
+            isEnabled: { false },
+            resolve: { _ in nil },
+            destinations: { _ in [] },
+            create: { _, _, _, _, _ in
+                XCTFail("Disabled submission must not allocate a session")
+                return .incomplete(self.id)
+            }
+        ))
+        let model = CommandCenterComposerModel(coordinator: coordinator)
+        defer { model.stop() }
+        let projectA = UUID()
+        let projectB = UUID()
+        model.chooseProject(projectA)
+        model.start()
+
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        let sendingInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.target
+            _ = model.actions()
+            _ = model.destinations
+            _ = model.notice
+            _ = model.isSending
+            _ = model.isConfiguring
+            _ = model.isOpeningFolder
+            _ = model.openedProject
+            _ = model.recoveredDraft
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = model.isSending
+        } onChange: {
+            sendingInvalidations.withLock { $0 += 1 }
+        }
+
+        for _ in 0 ..< 10 {
+            model.refresh()
+        }
+        XCTAssertEqual(invalidations.withLock { $0 }, 0, "Idle Command Center safety refreshes must not invalidate the composer model")
+
+        for i in 0 ..< 20 {
+            model.storeLocalDraftText("draft \(i)")
+        }
+        XCTAssertEqual(invalidations.withLock { $0 }, 0, "Typing into the Command Center draft must route through composerUI without invalidating CommandCenterComposerModel")
+        XCTAssertEqual(model.draftText, "draft 19")
+        XCTAssertEqual(model.composerUI.props.draftText, "draft 19")
+
+        model.chooseProject(projectB)
+        XCTAssertGreaterThan(invalidations.withLock { $0 }, 0, "Structural target changes must still notify observers")
+        XCTAssertEqual(sendingInvalidations.withLock { $0 }, 0, "Changing target project must not invalidate isSending-only observers")
+
+        // Exercise the sending transition without opening a project or dispatching a real message.
+        _ = await model.send("pending")
+        XCTAssertEqual(sendingInvalidations.withLock { $0 }, 1)
+        XCTAssertFalse(model.isSending)
+    }
 }
 
 @MainActor
@@ -1145,7 +1486,7 @@ final class CommandCenterSidebarProjectionTests: XCTestCase {
         let tab = UUID()
         let source = CommandCenterConversationModel.Source(isCurrent: { current }, snapshot: { _ in
             .init(windowID: 7, workspaceID: id.workspaceID, tabID: tab, title: "Created", provider: "Claude", runState: "idle", rows: [], hasEarlierRows: false, hasPendingInteraction: false)
-        }, changes: Empty().eraseToAnyPublisher())
+        }, observeChanges: { _ in AgentRuntimeSubscription {} })
         model.presentCreatedSession(id, source: source)
         XCTAssertEqual(model.snapshot?.tabID, tab)
         XCTAssertEqual(loads, 0)
@@ -1179,7 +1520,7 @@ final class CommandCenterSidebarProjectionTests: XCTestCase {
         }
         var pinned = row(a, "Parent", now, .working, session: parent)
         pinned.isPinned = true
-        pinned.oversightRole = .init(ownOverseerSlot: 0, overseers: [], overseeingNames: ["Child"])
+        pinned.oversightRole = .init(overseers: [], overseeingNames: ["Child"])
         var child = row(a, "Child", now.addingTimeInterval(-86400), .saved)
         child.parentSessionID = parent
         child.createdByOverseerSessionID = parent
@@ -1517,7 +1858,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
                     hasEarlierRows: false,
                     hasPendingInteraction: false
                 )
-            }, changes: Empty<Void, Never>().eraseToAnyPublisher()))
+            }, observeChanges: { _ in AgentRuntimeSubscription {} }))
         })
         defer { model.stop() }
         model.select(row)
@@ -1546,5 +1887,296 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         XCTAssertEqual(tail.rows.first?.text, "Message 50")
         XCTAssertTrue(tail.hasEarlier)
         XCTAssertEqual(CommandCenterConversationRows.buildSaved(value, limit: 1000).rows.count, 550)
+    }
+}
+
+@MainActor
+final class AppActivationCoordinatorTests: XCTestCase {
+    func testDockReopenPolicyHandlesMinimizedBackgroundedEmptyAndVisibleStates() {
+        let windows = [
+            AppReopenWindowCandidate(windowID: 1, isClosing: false, isMiniaturized: true, isAttached: true),
+            AppReopenWindowCandidate(windowID: 2, isClosing: false, isMiniaturized: true, isAttached: true)
+        ]
+
+        // Visible windows delegate to AppKit's standard immediate reopen.
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: true,
+                isTerminating: false,
+                isMCPBackgrounded: false,
+                lastUserFocusedWindowID: 2,
+                windows: windows
+            ),
+            .allowDefaultAppKitReopen
+        )
+
+        // Minimized windows deminiaturize the last user-focused window instead of returning false.
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: false,
+                isTerminating: false,
+                isMCPBackgrounded: false,
+                lastUserFocusedWindowID: 2,
+                windows: windows
+            ),
+            .deminiaturize(windowID: 2)
+        )
+
+        // MCP background mode takes precedence when hidden.
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: false,
+                isTerminating: false,
+                isMCPBackgrounded: true,
+                lastUserFocusedWindowID: 2,
+                windows: windows
+            ),
+            .restoreMCPBackgrounded
+        )
+
+        // Zero live windows opens a fresh window (e.g. after last window closed while run settled).
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: false,
+                isTerminating: false,
+                isMCPBackgrounded: false,
+                lastUserFocusedWindowID: nil,
+                windows: [AppReopenWindowCandidate(windowID: 3, isClosing: true, isMiniaturized: false, isAttached: true)]
+            ),
+            .openNewWindow
+        )
+
+        // Termination suppresses all reopen actions.
+        XCTAssertEqual(
+            AppReopenPolicy.action(
+                hasVisibleWindows: false,
+                isTerminating: true,
+                isMCPBackgrounded: false,
+                lastUserFocusedWindowID: 2,
+                windows: windows
+            ),
+            .none
+        )
+    }
+
+    func testPostPresentationCoordinatorCancelsOnQuickDeactivationAndCoalescesBursts() async {
+        let center = NotificationCenter()
+        let coordinator = AppActivationCoordinator(postPresentationDelay: .zero, isAppActive: { true })
+        coordinator.start(notificationCenter: center)
+        var runs = 0
+        let sub = coordinator.registerPostPresentationHandler { runs += 1 }
+        defer { sub.cancel() }
+
+        let transient = coordinator.applicationDidBecomeActive()
+        coordinator.applicationDidResignActive()
+        await transient.value
+        XCTAssertEqual(runs, 0)
+
+        let first = coordinator.applicationDidBecomeActive()
+        let latest = coordinator.applicationDidBecomeActive()
+        await first.value
+        await latest.value
+        XCTAssertEqual(runs, 1)
+
+        let pending = coordinator.applicationDidBecomeActive()
+        coordinator.stop()
+        await pending.value
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertNil(coordinator.postPresentationTask)
+        XCTAssertEqual(runs, 1)
+    }
+
+    func testReplacedWindowCheckRemainsCancellableThroughBlurAndResign() async {
+        // The delay is never awaited to completion. Join the cancelled predecessor
+        // before resigning so a stale cleanup would orphan its replacement.
+        let coordinator = AppActivationCoordinator(postPresentationDelay: .seconds(60), isAppActive: { true })
+        defer { coordinator.stop() }
+        let obsolete = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { XCTFail("Superseded check ran") }
+        let latest = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { XCTFail("Resigned check ran") }
+        let detached = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 2) { XCTFail("Detached check ran") }
+        defer {
+            latest.cancel()
+            detached.cancel()
+        }
+        guard obsolete.isCancelled else {
+            obsolete.cancel()
+            return XCTFail("New focus did not cancel its predecessor")
+        }
+        await obsolete.value
+        coordinator.cancelWorkspaceOpeningAvailabilityRefresh(for: 2)
+        XCTAssertTrue(detached.isCancelled)
+        XCTAssertFalse(latest.isCancelled)
+        coordinator.applicationDidResignActive()
+        XCTAssertTrue(latest.isCancelled)
+    }
+
+    func testDeferredWindowChecksRunOnlyForActiveAppAndLatestRequestPerWindow() async {
+        let coordinator = AppActivationCoordinator(postPresentationDelay: .zero, isAppActive: { true })
+        var refreshed: [Int] = []
+        let first = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { XCTFail("Old request ran") }
+        let next = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { refreshed.append(1) }
+        let other = coordinator.scheduleWorkspaceOpeningAvailabilityRefresh(for: 2) { refreshed.append(2) }
+        XCTAssertTrue(refreshed.isEmpty)
+        await first.value
+        await next.value
+        await other.value
+        XCTAssertEqual(refreshed.sorted(), [1, 2])
+
+        let inactive = AppActivationCoordinator(postPresentationDelay: .zero, isAppActive: { false })
+        let skipped = inactive.scheduleWorkspaceOpeningAvailabilityRefresh(for: 1) { XCTFail("Inactive check ran") }
+        await skipped.value
+    }
+
+    func testProviderRefreshRunsUncancelledAndBlurDoesNotConsumeFirstFocus() async {
+        let scheduler = DirectCLIFocusRefreshScheduler(cooldown: .zero, postPresentationDelay: .zero)
+        var forced: [Bool] = []
+        func focus() -> Task<Void, Never>? {
+            scheduler.handleFocusChange(true, isStillEligible: { true }) { force in
+                XCTAssertFalse(Task.isCancelled)
+                forced.append(force)
+            }
+        }
+        let lost = focus()
+        scheduler.handleFocusChange(false, isStillEligible: { false }) { _ in XCTFail("Blur must not refresh") }
+        await lost?.value
+        XCTAssertTrue(forced.isEmpty)
+        await focus()?.value
+        await focus()?.value
+        XCTAssertEqual(forced, [false, true])
+    }
+
+    func testProviderRefreshCooldownStartsOnlyAfterEligibleRefresh() async {
+        let scheduler = DirectCLIFocusRefreshScheduler(postPresentationDelay: .zero)
+        var runs = 0
+        await scheduler.handleFocusChange(true, isStillEligible: { false }) { _ in runs += 1 }?.value
+        XCTAssertEqual(runs, 0)
+        await scheduler.handleFocusChange(true, isStillEligible: { true }) { _ in runs += 1 }?.value
+        XCTAssertEqual(runs, 1)
+        XCTAssertNil(scheduler.handleFocusChange(true, isStillEligible: { true }) { _ in runs += 1 })
+    }
+
+    func testShortcutRegistrationPlanAvoidsChurnAcrossAppDeactivationAndReactivation() {
+        let activeMain = GlobalKeyboardShortcutsCoordinator.RegistrationContext(
+            isEnabled: true,
+            hasEligibleMainWindow: true,
+            commandCenterEnabled: false
+        )
+        let initial = GlobalKeyboardShortcutsCoordinator.registrationPlan(
+            previous: nil,
+            desired: activeMain,
+            bindingsDirty: true
+        )
+        XCTAssertEqual(initial, .apply(disableLocal: true, windowBindings: true, commandCenter: false))
+
+        // Deactivating the app relies on `KeyboardShortcuts.isEnabled = false` soft-unregistration
+        // instead of hard-deleting 48 window shortcuts.
+        let inactive = GlobalKeyboardShortcutsCoordinator.RegistrationContext(
+            isEnabled: false,
+            hasEligibleMainWindow: false,
+            commandCenterEnabled: false
+        )
+        XCTAssertEqual(
+            GlobalKeyboardShortcutsCoordinator.registrationPlan(
+                previous: activeMain,
+                desired: inactive,
+                bindingsDirty: false
+            ),
+            .noOp
+        )
+
+        // Let the library restore its entries without a second registration pass.
+        XCTAssertEqual(
+            GlobalKeyboardShortcutsCoordinator.registrationPlan(
+                previous: activeMain,
+                desired: activeMain,
+                bindingsDirty: false
+            ),
+            .noOp
+        )
+
+        // Moving to a non-eligible window (e.g. Settings/sheet) while active disables window-only bindings.
+        let activeSettings = GlobalKeyboardShortcutsCoordinator.RegistrationContext(
+            isEnabled: true,
+            hasEligibleMainWindow: false,
+            commandCenterEnabled: false
+        )
+        let settingsPlan = GlobalKeyboardShortcutsCoordinator.registrationPlan(
+            previous: activeMain,
+            desired: activeSettings,
+            bindingsDirty: false
+        )
+        XCTAssertEqual(settingsPlan, .apply(disableLocal: false, windowBindings: false, commandCenter: false))
+    }
+
+    func testRecordingEvenTheSameShortcutRemovesIneligibleCarbonReservations() {
+        typealias Coordinator = GlobalKeyboardShortcutsCoordinator
+        var registered: Set<KeyboardShortcuts.Name> = [.repromptDraft, .pinAgentSession, .showCommandCenter, .newWorkspaceWindow]
+        func record(in context: Coordinator.RegistrationContext) {
+            let plan = Coordinator.registrationPlan(previous: context, desired: context, bindingsDirty: true)
+            Coordinator.apply(plan, disable: { registered.subtract($0) }, enable: { registered.formUnion($0) })
+        }
+
+        record(in: .init(isEnabled: false, hasEligibleMainWindow: true, commandCenterEnabled: false))
+        XCTAssertTrue(registered.isEmpty, "The recorder registers a hotkey even when monitoring is disabled")
+
+        registered = [.repromptDraft, .pinAgentSession, .showCommandCenter]
+        record(in: .init(isEnabled: true, hasEligibleMainWindow: false, commandCenterEnabled: false))
+        XCTAssertFalse(registered.contains(.repromptDraft))
+        XCTAssertFalse(registered.contains(.pinAgentSession))
+        XCTAssertFalse(registered.contains(.showCommandCenter))
+        XCTAssertTrue(registered.contains(.newWorkspaceWindow))
+
+        registered.insert(.repromptDraft)
+        record(in: .init(isEnabled: true, hasEligibleMainWindow: true, commandCenterEnabled: true))
+        XCTAssertFalse(registered.contains(.repromptDraft))
+        XCTAssertTrue(registered.contains(.pinAgentSession))
+        XCTAssertTrue(registered.contains(.showCommandCenter))
+
+        // Simulate two names sharing a physical chord. Disabling the local name last
+        // would steal the reservation from the application command.
+        var reserved = true
+        Coordinator.apply(
+            .apply(disableLocal: true, windowBindings: false, commandCenter: false),
+            disable: { if $0.contains(.repromptDraft) { reserved = false } },
+            enable: { if $0.contains(.newWorkspaceWindow) { reserved = true } }
+        )
+        XCTAssertTrue(reserved)
+    }
+
+    func testWindowCloseInvalidatesFocusedFileReplayBeforeTeardown() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Focus-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+        let window = WindowState(
+            windowStatesManager: manager,
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
+        )
+        let files = window.workspaceFilesViewModel
+        files.setWindowFocused(true)
+        let version = files.deferredReplayRoutingVersion
+        window.beginClose()
+        XCTAssertFalse(files.isWindowFocused)
+        XCTAssertNotEqual(files.deferredReplayRoutingVersion, version)
+        await window.tearDown()
+        XCTAssertNil(files.deltaReplayTask)
+    }
+
+    func testWindowChromePresentationTracksFieldsIndependentlyOfWindowStateObjectWillChange() {
+        let chrome = WindowChromePresentation()
+        let focusChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = chrome.isCurrentlyFocused
+        } onChange: {
+            focusChanges.withLock { $0 += 1 }
+        }
+
+        // Unrelated title and visibility updates do not invalidate focus observers.
+        chrome.displayedWindowTitle = "Workspace A"
+        chrome.isPresentationVisible = false
+        XCTAssertEqual(focusChanges.withLock { $0 }, 0)
+
+        chrome.isCurrentlyFocused = true
+        XCTAssertEqual(focusChanges.withLock { $0 }, 1)
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
@@ -22,6 +23,15 @@ package extension AgentSessionDataService {
 
         init(from decoder: Decoder) throws {
             value = (try? String(from: decoder)).flatMap(CodexThreadInstructionMode.init(rawValue:))
+        }
+    }
+
+    /// Match full-session decoding and retain unknown preset strings in lightweight loads.
+    internal struct LenientCodexWindowString: Decodable {
+        let value: String?
+
+        init(from decoder: Decoder) throws {
+            value = try? String(from: decoder)
         }
     }
 
@@ -60,6 +70,8 @@ package extension AgentSessionDataService {
         let codexInstructionMode: LenientCodexInstructionMode?
         let codexModel: String?
         let codexReasoningEffort: String?
+        let codexContextWindowSelection: LenientCodexWindowString?
+        let codexWindowResumeThreadID: LenientCodexWindowString?
         let codexContextWindow: Int?
         let codexLastTotalTokens: Int?
         let codexTotalTotalTokens: Int?
@@ -362,9 +374,9 @@ package extension AgentSessionDataService {
         _ operations: [AgentSessionWorktreeMergeOperation]
     ) async -> [AgentSessionWorktreeMergeOperation] {
         #if DEBUG
-            let hooks = testWorktreeMergeReconciliationHooks ?? resolvedRuntimeHooks.defaultWorktreeMergeReconciliationHooks()
+            let hooks = testWorktreeMergeReconciliationHooks ?? resolvedRuntimeDelegate.defaultWorktreeMergeReconciliationHooks()
         #else
-            let hooks = resolvedRuntimeHooks.defaultWorktreeMergeReconciliationHooks()
+            let hooks = resolvedRuntimeDelegate.defaultWorktreeMergeReconciliationHooks()
         #endif
         return await AgentSessionWorktreeMergeReconciler.reconcile(operations, hooks: hooks)
     }
@@ -401,7 +413,10 @@ package extension AgentSessionDataService {
         #endif
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
         let sessionID = session.id
-        let receipt = try await diskWriter.enqueueAndWait(data: encodedData, url: fileURL, protectsSubscriptionBinding: true, location: location, isLoadRepair: isLoadRepair) {
+        let receipt = try await diskWriter.enqueueAndWait(
+            data: encodedData, url: fileURL, protectsSubscriptionBinding: true, location: location, isLoadRepair: isLoadRepair,
+            queuedFiles: session.pendingComposerQueueRecovery?.flatMap(\.attachments) ?? []
+        ) {
             try location?.validateAgent(sessionID)
             if let repairSource, try Data(contentsOf: fileURL, options: .mappedIfSafe) != repairSource {
                 throw WorkspaceSessionLocation.Failure.unavailable

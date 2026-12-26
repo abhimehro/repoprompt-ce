@@ -1,5 +1,28 @@
 import Foundation
+import os
 import RepoPromptSettingsCore
+
+/// ISO8601DateFormatter is non-Sendable. Each instance is created here, never escapes
+/// and is used only under its lock. Retire the wrapper when a Sendable formatter
+/// matches the existing date parsing and wire format on every supported OS.
+struct SynchronizedISO8601DateFormatter {
+    private let lock: OSAllocatedUnfairLock<ISO8601DateFormatter>
+
+    init(_ options: ISO8601DateFormatter.Options) {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = options
+        formatter.timeZone = .gmt
+        lock = OSAllocatedUnfairLock(uncheckedState: formatter)
+    }
+
+    func string(from date: Date) -> String {
+        lock.withLockUnchecked { $0.string(from: date) }
+    }
+
+    func date(from string: String) -> Date? {
+        lock.withLockUnchecked { $0.date(from: string) }
+    }
+}
 
 package extension HistoryMCPToolService {
     // MARK: - Scoped Session Resolution
@@ -1003,13 +1026,13 @@ package extension HistoryMCPToolService {
         return max(1, min(intValue, maxValue))
     }
 
-    /// Resolve `idle_threshold_minutes` to a validated threshold. Omitted/null uses
-    /// `AgentSessionMetadataRecord.defaultIdleThresholdMinutes`; out-of-range or
-    /// non-integer values throw a validation error (no clamping). Callers map the thrown
-    /// error to an error reply.
-    static func resolveIdleThreshold(_ value: HistoryToolArgumentValue?) throws -> Int {
-        let rawDefault = (UserDefaults.standard.object(forKey: Self.idleThresholdSettingsKey) as? Int) ?? AgentSessionMetadataRecord.defaultIdleThresholdMinutes
-        // Clamp the stored default: explicit args are validated to 0...1440, but a raw
+    /// An omitted `idle_threshold_minutes` uses the caller's configured default.
+    /// Reject malformed or out-of-range explicit arguments, including null.
+    static func resolveIdleThreshold(
+        _ value: HistoryToolArgumentValue?,
+        defaultThreshold rawDefault: Int = AgentSessionMetadataRecord.defaultIdleThresholdMinutes
+    ) throws -> Int {
+        // Clamp the configured default: explicit args are validated to 0...1440, but a raw
         // `defaults write` (or any future writer) could store an out-of-range value.
         let defaultThreshold = min(max(0, rawDefault), 1440)
         guard let value else { return defaultThreshold }
@@ -1036,21 +1059,15 @@ package extension HistoryMCPToolService {
     // MARK: - Shared Formatters
 
     /// ISO 8601 datetime with fractional seconds (for parsing inputs that include them).
-    /// `ISO8601DateFormatter` is thread-safe, so these are safe to share across
-    /// concurrent tool invocations (unlike `DateFormatter`).
-    static let iso8601WithFractionalSeconds: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
+    internal static let iso8601WithFractionalSeconds = SynchronizedISO8601DateFormatter([.withInternetDateTime, .withFractionalSeconds])
 
     /// ISO 8601 datetime without fractional seconds — used both to parse inputs and to
     /// render response timestamps (`first_activity_at`, `last_activity_at`, `timestamp`).
-    static let iso8601DateTime = ISO8601DateFormatter()
+    internal static let iso8601DateTime = SynchronizedISO8601DateFormatter(.withInternetDateTime)
 
     /// ISO 8601 full date (`yyyy-MM-dd`) — used to parse date-only bounds and to render
     /// day/week group keys.
-    static let iso8601DateOnly = makeDateOnlyFormatter(timeZone: .gmt)
+    internal static let iso8601DateOnly = SynchronizedISO8601DateFormatter(.withFullDate)
 
     static func makeDateOnlyFormatter(timeZone: TimeZone) -> ISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()

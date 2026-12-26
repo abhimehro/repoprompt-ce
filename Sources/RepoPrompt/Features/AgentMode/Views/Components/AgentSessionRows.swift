@@ -101,8 +101,11 @@ struct AgentSessionRow: View {
     /// generation-bearing target immediately before writing and returns `false` when it went stale,
     /// so a stale row performs zero clipboard writes and shows no false success.
     var onCopySessionID: (() -> Bool)?
-    /// Bounded current row facts for rendering, never the full available choices.
-    var resolveSidebarOversightSummary: (@MainActor () -> AgentSidebarOversightSummary?)?
+    var resolveReconnect: (@MainActor () -> AgentReconnectAction?)?
+    /// Reading live ownership in the row body subscribes every row to workspace edits.
+    /// The equatable parent already projects both values, including an absent summary.
+    var sidebarOversightSummary: AgentSidebarOversightSummary?
+    var sidebarOversightTargetEndpoint: DomainAgentSessionLinkEndpointIdentity?
     /// Fresh full choices at activation; action handlers revalidate captured exact identities.
     var resolveSidebarOversightMenu: (@MainActor () -> AgentSidebarOversightMenuProps?)?
     var prepareSidebarOversightMenu: (@MainActor () -> Void)?
@@ -235,7 +238,7 @@ struct AgentSessionRow: View {
     var showsDisabledOversightContextSubmenus: Bool {
         allowsDirectMutations
             && sidebarOversightUnavailableReason != nil
-            && resolveSidebarOversightSummary?() == nil
+            && sidebarOversightSummary == nil
     }
 
     /// Fallback reason for a session-ID row whose menu resolved nil. A live bound endpoint
@@ -271,10 +274,7 @@ struct AgentSessionRow: View {
         )
     }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var rowMinHeight: CGFloat {
         fontPreset.scaledClamped(28, min: 28, max: 38)
@@ -462,6 +462,12 @@ struct AgentSessionRow: View {
                 ) { sessionIDCopyAction.perform() })
             }
 
+            if snapshot.isInteractionEnabled, let reconnect = resolveReconnect?() {
+                items.append(.action(
+                    AgentReconnectAction.title, isEnabled: reconnect.isEnabled,
+                    imageSystemName: "arrow.clockwise", accessibilityHint: AgentReconnectAction.help
+                ) { reconnect.perform() })
+            }
             if snapshot.isInteractionEnabled, snapshot.hasOnStash {
                 items.append(.action(stashActionLabel) { onStash?() })
             }
@@ -1014,8 +1020,6 @@ struct AgentSessionRow: View {
         #if DEBUG
             let _ = AgentSidebarRowRenderProbe.onSessionRowBody?(title)
         #endif
-        let sidebarOversightSummary = resolveSidebarOversightSummary?()
-        let sidebarOversightTargetEndpoint = resolveSidebarOversightTargetEndpoint?()
         interactiveRow(oversightSummary: sidebarOversightSummary, targetEndpoint: sidebarOversightTargetEndpoint)
             .popover(isPresented: $showDeleteConfirmation, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
                 deleteConfirmation

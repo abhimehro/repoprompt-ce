@@ -36,9 +36,8 @@ extension AgentModeRunService {
     typealias CancellationIntent = DomainAgentRunCancellationIntent
     typealias CancellationCompletion = DomainAgentRunCancellationCompletion
 
-    /// Who asked for a cancellation. Only an explicit user or managed Stop withdraws queued
-    /// cross-session work, retracts auto-wake, or invalidates queued inbound sends; internal
-    /// lifecycle cancellations (instruction timeout, attachment restart, teardown) do not.
+    /// An explicit user or managed Stop cancels local queued work and retracts Auto-wake.
+    /// Internal cancellations such as instruction timeouts and attachment restarts leave those intact.
     typealias CancellationOrigin = AgentRunCancellationOrigin
 
     /// Strategy for restoring draft text back to the composer.
@@ -143,7 +142,6 @@ extension AgentModeRunService {
             let captured = AgentSessionLinkDispatchContext(session: session, dispatchID: dispatchID)
             let outcome = claimAgentSessionLinkPrompt(session, dispatchID)
             return AgentSessionLinkDecoratedAgentMessage(
-                quietMarkerProducerLifetime: session.retainQuietMarkerProducer(for: outcome.claim),
                 dispatchContext: captured,
                 message: AgentSessionLinkPromptComposer.decorated(message, with: outcome.claim),
                 claim: outcome.claim,
@@ -219,7 +217,7 @@ extension AgentModeRunService.Hooks {
         source: String,
         supportsFollowUp: Bool,
         barrier: AgentRunTerminalCommitBarrier,
-        prepareProviderState: @escaping () -> (@MainActor () async -> Void)? = { nil }
+        prepareProviderState: @escaping () -> (@MainActor @Sendable () async -> Void)? = { nil }
     ) async {
         await core.commitAcquireFailure(
             session: session,
@@ -237,7 +235,7 @@ extension AgentModeRunService.Hooks {
     @MainActor
     func bindTerminalSession(
         _ session: AgentTabSession
-    ) -> AgentRunTerminalSessionBinding {
+    ) -> any AgentRunTerminalSessionBinding {
         core.bindTerminalSession(session)
     }
 }

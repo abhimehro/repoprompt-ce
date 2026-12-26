@@ -103,6 +103,17 @@ final class AgentSessionProviderInputRuntime {
         }
     }
 
+    static func nativeCodexCommand(
+        in text: String, provider: AgentProviderKind
+    ) -> (command: CodexNativeSlashCommand, token: AgentSlashSkillToken)? {
+        guard provider == .codexExec,
+              let token = extractSlashSkillTokens(from: text).first,
+              !token.name.lowercased().hasPrefix("skill:"),
+              let command = CodexNativeSlashCommand(rawValue: token.name.lowercased())
+        else { return nil }
+        return (command, token)
+    }
+
     /// Extract a slash-skill token only when `/` is the first non-whitespace character in the text.
     /// This allows literal slashes deeper in the input (e.g. file paths) without triggering skill expansion.
     static func extractSlashSkillTokens(from text: String) -> [AgentSlashSkillToken] {
@@ -163,6 +174,43 @@ final class AgentSessionProviderInputRuntime {
         return [AgentSlashSkillToken(name: name, tokenRange: tokenRange, argumentsRange: argumentsRange)]
     }
 
+    static func renderOrdinaryUserTurn(
+        _ text: String,
+        mentions: AgentModelMentions?,
+        computerUse: Bool,
+        includesInterview: Bool,
+        workflow: AgentWorkflowDefinition?,
+        housekeeping: @autoclosure () -> RepoPromptWorkflowPrompts.Housekeeping
+    ) -> String {
+        var effectiveUserText = mentions?.providerText ?? text
+        if computerUse {
+            effectiveUserText = CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: effectiveUserText)
+        }
+        if includesInterview {
+            effectiveUserText = """
+            <interview_first>
+            Before starting this task, interview me to make sure you fully understand what I need. Follow these rules exactly:
+            \("")
+            1. Ask ONE question at a time using the `ask_user` tool. Always include an `options` array with 2–4 concrete multiple-choice answers so I can respond quickly. Add a final option like "Other (I'll explain)" when my answer might not be listed.
+            2. After each answer, adapt your next question based on what I told you. Narrow in on specifics — don't repeat what you already know.
+            3. Ask 1–3 questions total. Stop early if the task is already clear enough.
+            4. After the interview, briefly summarize what you learned and how it shapes your approach, then proceed with the task.
+            \("")
+            Example flow:
+            - Q1: "What's the main goal?" → options: ["Add new feature", "Fix a bug", "Refactor existing code", "Other (I'll explain)"]
+            - User picks "Add new feature"
+            - Q2 (adapted): "Where should this feature live?" → options: ["Extend FooView", "New standalone view", "Backend service layer", "Other (I'll explain)"]
+            - ...and so on, each question building on previous answers.
+            </interview_first>
+            \("")
+            \(effectiveUserText)
+            """
+        }
+
+        let wrapped = workflow?.wrapUserText(effectiveUserText, housekeeping: housekeeping()) ?? effectiveUserText
+        return mentions?.appendingMetadata(to: wrapped) ?? wrapped
+    }
+
     static func renderProviderMessage(
         text: String,
         attachments: [AgentFileAttachment],
@@ -219,7 +267,7 @@ final class AgentSessionProviderInputRuntime {
         var escaped = ""
         for character in path {
             switch character {
-            case "\\", " ", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
+            case "\\", " ", ":", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
                 escaped.append("\\")
                 escaped.append(character)
             default:
@@ -254,11 +302,13 @@ final class AgentSessionProviderInputRuntime {
             var cursor = index + 1
             var tokenScalars: [UnicodeScalar] = []
             var isEscaped = false
+            var lastEscapedEnd = 0
 
             while cursor < scalars.count {
                 let current = scalars[cursor]
                 if isEscaped {
                     tokenScalars.append(current)
+                    lastEscapedEnd = tokenScalars.count
                     isEscaped = false
                     cursor += 1
                     continue
@@ -275,8 +325,10 @@ final class AgentSessionProviderInputRuntime {
                 cursor += 1
             }
 
-            var token = String(String.UnicodeScalarView(tokenScalars))
-            token = token.trimmingCharacters(in: taggedFileTrailingTrimSet)
+            while tokenScalars.count > lastEscapedEnd, let last = tokenScalars.last, taggedFileTrailingTrimSet.contains(last) {
+                tokenScalars.removeLast()
+            }
+            let token = String(String.UnicodeScalarView(tokenScalars))
             if !token.isEmpty {
                 let lowered = token.lowercased()
                 if !lowered.hasPrefix("/"),
@@ -307,7 +359,7 @@ final class AgentSessionProviderInputRuntime {
             if current == "\\", index + 1 < scalars.count {
                 let next = scalars[index + 1]
                 switch next {
-                case "\\", " ", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
+                case "\\", " ", ":", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
                     output.append(next)
                 default:
                     output.append(current)
@@ -536,5 +588,65 @@ final class AgentSessionProviderInputRuntime {
                 agent: session.selectedAgent
             )
         }
+    }
+}
+
+// MARK: - Provider handoff
+
+extension AgentSessionProviderInputRuntime {
+    /// Samples the live title and returned tool list. A missing catalog skips the cue.
+    static func tabNamingCue(
+        for session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID, links: AgentSessionLinkExecutionRuntime
+    ) -> String? {
+        guard links.commands.isAvailable(), !dispatchID.isWaitingContinuation,
+              !AgentSessionLinkExecutionRuntime.dispatchRequiresLaneBatch(session, dispatchID),
+              links.sessions[session.tabID] === session,
+              let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              let title = links.scope?.executableHost?.workspaceActivation?.defaultExecutionSessionTitle(for: endpoint),
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.setStatus),
+              let projection = links.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
+              let route = projection.routeToken, route.runID == session.runID, route.observerEndpoint == endpoint,
+              projection.returnedCatalog?[MCPWindowToolName.setStatus]?.count == 1,
+              links.hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID)
+        else { return nil }
+        return AgentSessionLinkPromptComposer.tabNamingCue(forDefaultTitle: title)
+    }
+
+    /// Rebuilds a retry from its released claim and a fresh title sample.
+    static func codexRetryText(
+        _ text: String, claim: AgentSessionLinkOutboundPromptClaim?, session: AgentTabSession,
+        dispatchID: AgentSessionLinkPromptDispatchID, links: AgentSessionLinkExecutionRuntime?
+    ) -> String {
+        let namingCue = links.flatMap { tabNamingCue(for: session, dispatchID: dispatchID, links: $0) }
+        return AgentSessionLinkPromptComposer.decorated(text, tabNamingCue: namingCue, fragment: claim?.fragment)
+    }
+
+    /// A native compact command must not acquire extra instructions or lose its exact receipt.
+    /// Explicit skills such as /skill:compact are ordinary prompts.
+    static func claudePrompt(
+        _ text: String, released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext
+    ) -> String {
+        var input = released
+        if input.tabNamingCue != nil,
+           extractSlashSkillTokens(from: text).first?.name.lowercased() == AgentProviderControlCommand.Kind.compact.rawValue
+        {
+            input.tabNamingCue = nil
+        }
+        return input.text(text)
+    }
+
+    /// A transport retry can outlive the tab title or tool offer even without an oversight claim.
+    /// Only the original released claim may be revalidated. Never acquire new optional inputs.
+    static func codexStartRetryText(
+        _ text: String, session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID,
+        links: AgentSessionLinkExecutionRuntime, claim: inout AgentSessionLinkOutboundPromptClaim?,
+        proof: AgentSessionLinkProviderInputRelease.Proof?, disclosedLocalInputs: Bool
+    ) throws -> String {
+        if let pending = claim, pending.requiresProviderInputProof || disclosedLocalInputs {
+            claim = try links.agentSessionLinkRetryPendingBaseline(
+                for: session, dispatchID: dispatchID, claim: pending, proof: proof
+            )
+        }
+        return codexRetryText(text, claim: claim, session: session, dispatchID: dispatchID, links: links)
     }
 }

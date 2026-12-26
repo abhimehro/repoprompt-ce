@@ -3,9 +3,23 @@ import SwiftUI
 
 // MARK: - ContentView
 
+/// Non-publishing lifetime container so `ContentView` constructs `ContentViewModel`
+/// once per window identity while `@Observable` handles fine-grained property tracking.
+@MainActor
+private final class ContentViewModelLifetimeOwner: ObservableObject {
+    let viewModel: ContentViewModel
+
+    init(windowState: WindowState) {
+        viewModel = ContentViewModel(state: windowState)
+    }
+}
+
 struct ContentView: View {
-    @StateObject private var viewModel: ContentViewModel
-    @StateObject private var workspaceApprovalManager = WorkspaceApprovalManager.shared
+    @StateObject private var viewModelOwner: ContentViewModelLifetimeOwner
+
+    private var viewModel: ContentViewModel {
+        viewModelOwner.viewModel
+    }
 
     @State private var showWorkspaceSetup = false
 
@@ -24,14 +38,14 @@ struct ContentView: View {
     /// Initialize with a single WindowState,
     /// then build a ContentViewModel from it.
     init(windowState: WindowState) {
-        _viewModel = StateObject(wrappedValue: ContentViewModel(state: windowState))
+        _viewModelOwner = StateObject(wrappedValue: ContentViewModelLifetimeOwner(windowState: windowState))
     }
 
     var body: some View {
         ContentRootShellView(
             viewModel: viewModel,
-            workspaceApprovalManager: workspaceApprovalManager,
-            showWorkspaceSwitchOverlay: $showWorkspaceSwitchOverlay
+            showWorkspaceSwitchOverlay: $showWorkspaceSwitchOverlay,
+            onWorkspaceApproval: closeAllSheets
         )
         .toolbar {
             ContentViewToolbarContent(
@@ -106,27 +120,11 @@ struct ContentView: View {
                 closeAllSheets()
             }
         }
-        // Close all sheets when a workspace approval request comes in for this window
-        .onChange(of: isWorkspaceApprovalPresentedHere) { _, isPresented in
-            if isPresented {
-                closeAllSheets()
-            }
-        }
-        .environmentObject(viewModel.workspaceManager)
-    }
-
-    /// Mirrors the shell's presentation scope so an approval targeted at another
-    /// window does not dismiss this window's sheets.
-    private var isWorkspaceApprovalPresentedHere: Bool {
-        workspaceApprovalManager.isApprovalOverlayVisible
-            && workspaceApprovalManager.pendingRequest != nil
-            && WorkspaceApprovalPresentationPolicy.shouldPresent(
-                targetWindowID: workspaceApprovalManager.presentedTargetWindowID,
-                inWindowID: viewModel.state.windowID
-            )
+        .environment(viewModel.workspaceManager)
     }
 
     private func closeAllSheets() {
+        guard showWorkspaceSetup || showCreatePresetSheet || showMCPStatusSheet else { return }
         withAnimation {
             showWorkspaceSetup = false
             showCreatePresetSheet = false

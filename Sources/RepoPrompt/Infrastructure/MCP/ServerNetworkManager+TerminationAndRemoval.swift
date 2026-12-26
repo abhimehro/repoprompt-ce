@@ -238,6 +238,11 @@ extension ServerNetworkManager {
         }
 
         // 3. Terminate the connection (writes "killed" to meta.json for filesystem)
+        #if DEBUG
+            if let beforeTerminate = toolListDebugHooks.beforeConnectionTerminate {
+                await beforeTerminate(id)
+            }
+        #endif
         await connection.terminate(reason: reason, message: message)
 
         // 4. Finish the same removal owner committed before transport termination.
@@ -448,7 +453,7 @@ extension ServerNetworkManager {
     /// Captured before a committed handover removes the old socket's live run mapping.
     /// This receipt is only read by teardown and carries no routing admission.
     struct DisplacedRunTeardownReceipt {
-        let socket: RunCatalogSocketIncarnation
+        let socket: MCPRunCatalogSocketIncarnation
         let runID: UUID
         let purpose: MCPRunPurpose
         let windowID: Int
@@ -501,6 +506,7 @@ extension ServerNetworkManager {
                 )
             }
             runIDByConnectionID.removeValue(forKey: displacedConnectionID)
+            antigravityToolListPacer.dropWaiters(connectionID: displacedConnectionID)
             advanceRunCatalogCausalWatermark(for: token.runID)
         }
         #if DEBUG
@@ -666,6 +672,8 @@ extension ServerNetworkManager {
             #endif
         }
         guard let connection else { return }
+        // Before the peer can learn of the abort: its replacement may arrive immediately.
+        MCPWatchdogReplacementAdmission.queue(for: id, in: self)
         await connection.abortForExecutionWatchdog(context: MCPExecutionWatchdogTerminalContext(
             reason: closeContext.reason,
             toolName: toolName,
@@ -699,6 +707,8 @@ extension ServerNetworkManager {
         else { return nil }
         connectionsBeingRemoved.insert(connectionID)
         invalidateBootstrapReplacementCredits(predecessorConnectionID: connectionID)
+        antigravityToolListPacer.dropWaiters(connectionID: connectionID)
+        toolListChangedDeliveries.cancel(connectionID: connectionID)
         let removal = CommittedConnectionRemoval(
             connectionID: connectionID,
             connectionIdentity: expectedIdentity,
@@ -855,6 +865,8 @@ extension ServerNetworkManager {
             connectionsBeingRemoved.insert(id)
             invalidateBootstrapReplacementCredits(predecessorConnectionID: id)
         }
+        antigravityToolListPacer.dropWaiters(connectionID: id)
+        toolListChangedDeliveries.cancel(connectionID: id)
         #if DEBUG
             let debugRemovalToken = committedRemoval?.debugOperationToken ?? UUID()
             if committedRemoval == nil {

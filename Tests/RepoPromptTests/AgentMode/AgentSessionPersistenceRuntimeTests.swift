@@ -6,6 +6,66 @@ import RepoPromptDomainRuntime
 import XCTest
 
 @MainActor
+final class TestPersistenceComposition: AgentSessionPersistenceComposition {
+    private let workspaceProvider: () -> (any AgentSessionWorkspaceTarget)?
+    private let workspaceByIDProvider: (UUID) -> (any AgentSessionWorkspaceTarget)?
+    private let displayNameProvider: (UUID) -> String
+    private let isPreparedSavedHostFlag: Bool
+    private let creationIsCurrentCheck: (AgentSessionCreationHandle) -> Bool
+    private let admitBindingCheck: (AgentTabSession) -> AgentSessionPersistenceRuntime.Admission?
+    var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage?
+    var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)?
+
+    init(
+        workspace: @escaping () -> (any AgentSessionWorkspaceTarget)? = { nil },
+        workspaceWithID: @escaping (UUID) -> (any AgentSessionWorkspaceTarget)? = { _ in nil },
+        displayName: String,
+        isPreparedSavedHost: Bool = true,
+        creationIsCurrent: @escaping (AgentSessionCreationHandle) -> Bool = { _ in false },
+        admitBinding: @escaping (AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? = { _ in nil }
+    ) {
+        workspaceProvider = workspace
+        workspaceByIDProvider = workspaceWithID
+        displayNameProvider = { _ in displayName }
+        isPreparedSavedHostFlag = isPreparedSavedHost
+        creationIsCurrentCheck = creationIsCurrent
+        admitBindingCheck = admitBinding
+    }
+
+    func workspace() -> (any AgentSessionWorkspaceTarget)? {
+        workspaceProvider()
+    }
+
+    func workspaceWithID(_ id: UUID) -> (any AgentSessionWorkspaceTarget)? {
+        workspaceByIDProvider(id)
+    }
+
+    func displayName(_ tabID: UUID) -> String {
+        displayNameProvider(tabID)
+    }
+
+    func isSuppressed() -> Bool {
+        false
+    }
+
+    func bypassesSuppression() -> Bool {
+        false
+    }
+
+    func isPreparedSavedHost() -> Bool {
+        isPreparedSavedHostFlag
+    }
+
+    func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
+        creationIsCurrentCheck(handle)
+    }
+
+    func admitBinding(_ session: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
+        admitBindingCheck(session)
+    }
+}
+
+@MainActor
 final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     func testExternalInputMetadataSurvivesCanonicalDiskSaveAndReload() async throws {
         let fixture = try Fixture(canonicalOnly: true)
@@ -172,7 +232,8 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             readWorkspace = true
             return workspace
         }
-        persistence.composition?.saveAdmission = { session in
+        let composition = try XCTUnwrap(persistence.composition as? SavedHostPersistenceComposition)
+        composition.saveAdmissionOverride = { session in
             // Queue a source refresh after the canonical read, with no suspension before save folds it.
             if readWorkspace, pendingRefresh == nil {
                 session.updateLastItem { $0.text = updatedText }
@@ -182,7 +243,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
 
         var publishedText: String?
-        let observation = fixture.scope.presentation.transcriptChanges(for: session).sink {
+        let observation = fixture.scope.presentation.observeTranscriptChanges(for: session) {
             publishedText = session.workingTranscriptProjection.workingRows.last?.text
         }
         defer { observation.cancel() }
@@ -258,11 +319,12 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         f.scope.observation.install(on: f.session)
         f.session.hasLoadedPersistedState = true
         f.session.isDirty = false
-        f.scope.persistence.composition?.isRestoringConfiguration = { true }
+        let composition = try XCTUnwrap(f.scope.persistence.composition as? SavedHostPersistenceComposition)
+        composition.isRestoringConfigurationOverride = { true }
         f.session.runState = .running
         XCTAssertFalse(f.session.isDirty)
         XCTAssertNil(f.session.saveDebounceTask)
-        f.scope.persistence.composition?.isRestoringConfiguration = { false }
+        composition.isRestoringConfigurationOverride = { false }
         f.scope.persistence.debounce = {}
         f.scope.beginRetirement()
         f.session.runState = .completed
@@ -324,9 +386,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             if scenario != "draft" {
                 let seeded = expectation(description: "Bound seed projected before configuring the payload")
                 var didSeed = false
-                let attachment = scope.presentation.attach(session, sink: .init(
-                    activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                    turnComplete: { _ in }, turnFailed: { _, _ in },
+                let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                     permissions: { _ in
                         if !didSeed {
                             didSeed = true
@@ -345,9 +405,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             var didProject = false
             // Observation only: no VM or command callback is needed to earn readiness.
             // This callback runs after auto-edit projection, unlike joining the finite seed task.
-            _ = scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                turnComplete: { _ in }, turnFailed: { _, _ in },
+            _ = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                 permissions: { current in
                     if !didProject, current.applyEditsApprovalSubscriptionID != beforeSaveSubscription {
                         didProject = true
@@ -675,6 +733,28 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
     }
 
+    func testSessionLinkHostUsesInjectedStoreAndRejectsVisitsAfterManagerRelease() throws {
+        let fixture = try Fixture(canonicalOnly: true)
+        defer { fixture.cleanUp() }
+        let id = UUID()
+        func makeHost() -> AppAgentSessionLinkHost {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"), agentRuntimeStore: fixture.store
+            )
+            let host = manager.sessionLinkHost
+            XCTAssertTrue(host === manager.sessionLinkHost)
+            XCTAssertTrue(host.agentRuntimeStore === fixture.store)
+            XCTAssertTrue(host.workspaceActivityCoordinator === manager.workspaceActivityCoordinator)
+            withExtendedLifetime(manager) {
+                XCTAssertNotNil(host.beginRuntimeVisitIntent(id))
+            }
+            return host
+        }
+        let retained = makeHost()
+        XCTAssertTrue(retained.isTerminating)
+        XCTAssertNil(retained.beginRuntimeVisitIntent(id))
+    }
+
     func testHostDrainRetainsRealFailedSaveUntilExplicitRecovery() async throws {
         let f = try Fixture()
         let membership = try XCTUnwrap(f.scope.membership(of: f.session)).identity
@@ -698,12 +778,13 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: url) }
         f.session.isDirty = true
-        let drain = AgentSessionHostDrainRuntime.begin(scope: f.scope, owner: NSObject(), adapters: .init(
+        let drain = AgentSessionHostDrainRuntime.begin(scope: f.scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in }, probe: { _, current in current() }
         ))
         let presenterID = UUID()
-        var destinationIsCurrent = true
+        @MainActor final class Destination { var isCurrent = true }
+        let destination = Destination()
         var resumedVisits = 0
         var reentrantVisits = 0
         let first = UUID(), second = UUID()
@@ -721,13 +802,13 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             XCTAssertTrue(f.store.retainedDrains.isEmpty)
             resumedVisits += 1
         }
-        drain.deferVisit(presenterID: UUID(), isDestinationCurrent: { destinationIsCurrent }) {
+        drain.deferVisit(presenterID: UUID(), isDestinationCurrent: { destination.isCurrent }) {
             XCTFail("The destination was superseded during recovery")
         }
         drain.attemptRecovery()
         guard case .retained = await drain.wait(until: .now.advanced(by: .seconds(5))) else { return XCTFail("Failed real save must retain recovery") }
         XCTAssertEqual(resumedVisits, 0)
-        destinationIsCurrent = false
+        destination.isCurrent = false
         XCTAssertEqual(writes, 2)
         let status = try XCTUnwrap(drain.sessionOutcomes[f.session.tabID])
         XCTAssertEqual(status.membership, membership)
@@ -742,45 +823,47 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         let windowManager = WindowStatesManager.makeForTesting(
             windowSessionFileURL: f.root.appendingPathComponent("windows.json"), agentRuntimeStore: f.store
         )
+        defer { withExtendedLifetime(windowManager) {} }
+        let sessionLinkHost = windowManager.sessionLinkHost
         let visitID = try XCTUnwrap(f.session.activeAgentSessionID)
         var productionVisitCount = 0
         var scheduledResume: (@MainActor () async -> Void)?
-        windowManager.test_scheduleCanonicalVisitResume = { scheduledResume = $0 }
-        XCTAssertTrue(windowManager.hasPreparedRuntime(visitID))
-        let older = windowManager.beginRuntimeVisitIntent(visitID)
-        let queued = windowManager.beginRuntimeVisitIntent(visitID)
-        XCTAssertTrue(windowManager.claimPreparedRuntimeVisit(visitID))
-        XCTAssertNil(windowManager.beginRuntimeVisitIntent(visitID), "A visit blocked by an active handoff must preserve its intent")
-        XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: queued))
-        windowManager.finishPreparedRuntimeVisit(visitID)
-        let released = await windowManager.releasePreparedOversightOwnerForVisit(sessionID: visitID)
+        sessionLinkHost.test_scheduleCanonicalVisitResume = { scheduledResume = $0 }
+        XCTAssertTrue(sessionLinkHost.hasPreparedRuntime(visitID))
+        let older = sessionLinkHost.beginRuntimeVisitIntent(visitID)
+        let queued = sessionLinkHost.beginRuntimeVisitIntent(visitID)
+        XCTAssertTrue(sessionLinkHost.claimPreparedRuntimeVisit(visitID))
+        XCTAssertNil(sessionLinkHost.beginRuntimeVisitIntent(visitID), "A visit blocked by an active handoff must preserve its intent")
+        XCTAssertTrue(sessionLinkHost.isRuntimeVisitIntentCurrent(visitID, intent: queued))
+        sessionLinkHost.finishPreparedRuntimeVisit(visitID)
+        let released = await sessionLinkHost.releasePreparedOversightOwnerForVisit(sessionID: visitID)
         XCTAssertFalse(released, "Visit admission must use the same runtime store as the drain lookup")
-        windowManager.queuePreparedRuntimeVisit(visitID, intent: queued) {
+        sessionLinkHost.queuePreparedRuntimeVisit(visitID, intent: queued) {
             XCTAssertTrue(f.scope.hasReleasedWriterClaims)
             productionVisitCount += 1
         }
-        windowManager.queuePreparedRuntimeVisit(visitID, intent: older) { XCTFail("An older in-flight visit must not replace the latest visit") }
-        XCTAssertTrue(windowManager.preparedOversightPendingVisits.isEmpty, "Canonical visits must not enter legacy cleanup")
+        sessionLinkHost.queuePreparedRuntimeVisit(visitID, intent: older) { XCTFail("An older in-flight visit must not replace the latest visit") }
+        XCTAssertTrue(sessionLinkHost.preparedOversightPendingVisits.isEmpty, "Canonical visits must not enter legacy cleanup")
         XCTAssertEqual(productionVisitCount, 0)
         XCTAssertNil(f.scope.sessions[cleanSibling.tabID], "A failed sibling save does not withhold this exact clean release")
         XCTAssertEqual(drain.sessionOutcomes[cleanSibling.tabID]?.outcome, .released)
         f.scope.noteSettlementChanged()
         XCTAssertEqual(writes, 2, "Observation cannot retry a failed save")
         try FileManager.default.removeItem(at: url)
-        let prefix = WindowStatesManager.agentHostRecoveryWarningPrefix
-        await windowManager.retryRetainedAgentHostDrain(warningID: prefix + UUID().uuidString)
+        let prefix = AppAgentSessionLinkHost.agentHostRecoveryWarningPrefix
+        await sessionLinkHost.retryRetainedAgentHostDrain(warningID: prefix + UUID().uuidString)
         XCTAssertEqual(writes, 2, "An unrelated warning cannot retry the retained writer")
-        await windowManager.retryRetainedAgentHostDrain(warningID: prefix + drain.recoveryID.uuidString)
+        await sessionLinkHost.retryRetainedAgentHostDrain(warningID: prefix + drain.recoveryID.uuidString)
         let result = await drain.wait(until: .now.advanced(by: .seconds(5)))
         XCTAssertEqual(result, .released)
         XCTAssertEqual(writes, 3)
         XCTAssertEqual(resumedVisits, 1)
         let oldResume = try XCTUnwrap(scheduledResume, "A released drain schedules the latest queued visit")
-        XCTAssertFalse(windowManager.hasPreparedRuntime(visitID))
-        windowManager.queuePreparedRuntimeVisit(visitID, intent: nil) { XCTFail("Passive readiness must not enqueue a visit") }
-        XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: queued))
-        let direct = windowManager.beginRuntimeVisitIntent(visitID)
-        XCTAssertTrue(windowManager.isRuntimeVisitIntentCurrent(visitID, intent: direct))
+        XCTAssertFalse(sessionLinkHost.hasPreparedRuntime(visitID))
+        sessionLinkHost.queuePreparedRuntimeVisit(visitID, intent: nil) { XCTFail("Passive readiness must not enqueue a visit") }
+        XCTAssertTrue(sessionLinkHost.isRuntimeVisitIntentCurrent(visitID, intent: queued))
+        let direct = sessionLinkHost.beginRuntimeVisitIntent(visitID)
+        XCTAssertTrue(sessionLinkHost.isRuntimeVisitIntentCurrent(visitID, intent: direct))
         await oldResume()
         XCTAssertEqual(productionVisitCount, 0, "A newer direct visit supersedes the scheduled resume")
         XCTAssertEqual(reentrantVisits, 1, "Withdrawal must still apply to a visit queued for dispatch")

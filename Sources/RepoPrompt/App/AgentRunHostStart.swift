@@ -2,6 +2,8 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 
 extension AgentRunHostAdmission {
     @MainActor
@@ -98,19 +100,23 @@ extension AgentRunHostAdmission {
         ))
         // Freeze the exact caller before resolving models or allocating a carrier.
         let review = await captureOracleReviewSource()
-        let selection = try await resolveStartSelection(
-            arguments: args, resolvedTabID: bindingEmptyTabID, message: request.message
-        )
+        let selection = try await MCPToolCallTiming.measure(.agentRunStartSelection) {
+            try await resolveStartSelection(
+                arguments: args, resolvedTabID: bindingEmptyTabID, message: request.message
+            )
+        }
         try expiry.throwIfExpired()
         _ = try await canonicalSnapshot()
         try requireSpawnSource()
         try requireWorkflow(selection.resolved.taskLabelKind)
         let admission = try DelegationSpawnAdmission.admitOrThrow(creatorSessionID: source.identity.sessionID)
         defer { DelegationSpawnAdmission.finish(admission) }
-        let child = try await AgentHostSessionCreation.publish(
-            from: self, name: AgentMCPToolHelpers.normalizedString(args["session_name"]),
-            bindingEmptyTabID: bindingEmptyTabID
-        )
+        let child = try await MCPToolCallTiming.measure(.agentRunStartTarget) {
+            try await AgentHostSessionCreation.publish(
+                from: self, name: AgentMCPToolHelpers.normalizedString(args["session_name"]),
+                bindingEmptyTabID: bindingEmptyTabID
+            )
+        }
         didPublish(child)
         do {
             try AgentRunHostStartTransaction.requireWorkflow(
@@ -119,7 +125,9 @@ extension AgentRunHostAdmission {
                 sessionPolicy: .init(taskLabelKind: selection.resolved.taskLabelKind, isParented: true, isMCPControlled: true)
             )
             let workspacePath = try await child.prepareWorktree(request.worktree, from: self, expiry: expiry)
-            let parameters = try await selection.resolveParameters(args["model_parameters"], workspacePath: workspacePath)
+            let parameters = try await MCPToolCallTiming.measure(.agentRunStartParameters) {
+                try await selection.resolveParameters(args["model_parameters"], workspacePath: workspacePath)
+            }
             try expiry.throwIfExpired()
             try await requireCurrent()
             try DelegationSpawnAdmission.stageOnCanonicalCreation(admission, command: child.command, creation: child.creation)
@@ -173,13 +181,15 @@ extension AgentRunHostAdmission {
         else { throw MCPError.internalError("The Agent session target is still provisional. Retry after it settles.") }
         defer { admissions.releaseProvisionalSession(workspaceID: workspaceID, sessionID: sessionID, ownerID: reservation) }
         let manager = WindowStatesManager.shared
-        manager.beginPreparedOversightPreparation(sessionID)
-        defer { manager.endPreparedOversightPreparation(sessionID) }
+        manager.sessionLinkHost.beginPreparedOversightPreparation(sessionID)
+        defer { manager.sessionLinkHost.endPreparedOversightPreparation(sessionID) }
         let environment = try captureContinuationProviderEnvironment()
-        let prepared = await manager.prepareSavedOversightTarget(
-            sessionID, providerEnvironment: environment, workspaceID: workspaceID,
-            allowsParent: allowsParent, isStillAuthorized: { sourceIsCurrent }
-        )
+        let prepared = await MCPToolCallTiming.measure(.agentRunStartTarget) {
+            await manager.sessionLinkHost.prepareSavedOversightTarget(
+                sessionID, providerEnvironment: environment, workspaceID: workspaceID,
+                allowsParent: allowsParent, isStillAuthorized: { sourceIsCurrent }
+            )
+        }
         let writer: AgentSessionRuntimeStore.Writer
         switch prepared {
         case let .success(resolvedWriter):
@@ -248,7 +258,9 @@ extension AgentRunHostAdmission {
         try requireAdmission()
         let review = await captureOracleReviewSource()
         try requireAdmission()
-        let selection = try await resolveStartSelection(arguments: args, resolvedTabID: tabID, message: request.message)
+        let selection = try await MCPToolCallTiming.measure(.agentRunStartSelection) {
+            try await resolveStartSelection(arguments: args, resolvedTabID: tabID, message: request.message)
+        }
         targetRole = selection.resolved.taskLabelKind
         try expiry.throwIfExpired()
         try requireAdmission()
@@ -268,7 +280,7 @@ extension AgentRunHostAdmission {
                let lease = admission?.stampLease, AgentSessionLinkRuntimeBridge.shared.delegationScopes.isCurrent(lease)
             {
                 let commit = try target.commitDelegationPlacement(organizationalParentID: creator, delegationScopeID: scopeID) { writer in
-                    manager.projectDelegationPlacement(writer)
+                    manager.sessionLinkHost.projectDelegationPlacement(writer)
                 }
                 try await commit.persisted()
             } else if adoptedParent, case let .failure(failure) = await writer.scope.persistence.flushSaveRequired(writer: writer) {
@@ -283,7 +295,9 @@ extension AgentRunHostAdmission {
             request.worktree, for: .existingSession, from: self, host: targetHost, command: target, stopFence: stopFence,
             expiry: expiry, validatesCarrier: matchesCarrier, proposedParentID: parent, requireTarget: requireAdmission
         )
-        let parameters = try await selection.resolveParameters(args["model_parameters"], workspacePath: workspacePath)
+        let parameters = try await MCPToolCallTiming.measure(.agentRunStartParameters) {
+            try await selection.resolveParameters(args["model_parameters"], workspacePath: workspacePath)
+        }
         try expiry.throwIfExpired()
         let outcome = try await AgentRunHostStartTransaction.start(
             host: targetHost, command: target, stopFence: stopFence, expectedParent: { expectedParent },

@@ -530,7 +530,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
 
                     // 1. Catalog lookup resolves the independent host's session, grants top-level self_configure_wake,
                     //    and rejects a sub-agent.
-                    XCTAssertTrue(WindowStatesManager.shared.agentSessionLinkCatalogSession(for: endpoint) === session)
+                    XCTAssertTrue(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCatalogSession(for: endpoint) === session)
                     let topLevelSnapshot = await manager.liveSessionLinkGrantSnapshot(connectionID: connectionID)
                     let topLevelGrants = try XCTUnwrap(topLevelSnapshot)
                     XCTAssertTrue(topLevelGrants.canConfigureOwnWake)
@@ -575,7 +575,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
 
                     // 4. Invalidated workspaceActivation is denied and drops catalog session lookup.
                     await activation.release()
-                    XCTAssertNil(WindowStatesManager.shared.agentSessionLinkCatalogSession(for: endpoint))
+                    XCTAssertNil(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCatalogSession(for: endpoint))
                     let invalidatedResult: Value = try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
                         try await host.executeHostSelfConfigureWake(["keep_alive_enabled": .bool(false)], invocation: liveInvocation)
                     }
@@ -963,14 +963,6 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
                 requireTargetWindow: { self.window },
                 resolveObserverEndpoint: { _, _ in self.resolvedEndpoint },
                 captureCallOrigin: { self.origin },
-                enterNoop: { window, origin, invocationID, argumentsAreEmpty in
-                    window.agentModeViewModel.enterSelfNoopBody(
-                        origin: origin, invocationID: invocationID, argumentsAreEmpty: argumentsAreEmpty
-                    )
-                },
-                acceptNoop: { window, origin, endpoint, invocationID in
-                    window.agentModeViewModel.acceptSelfNoopBody(origin: origin, endpoint: endpoint, invocationID: invocationID)
-                },
                 readSelf: { _, _, _ in
                     self.reads += 1
                     return self.snapshot

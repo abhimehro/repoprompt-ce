@@ -8,7 +8,7 @@ struct WorkspaceLandingView: View {
         case expanded
     }
 
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let workspaceManager: WorkspaceManagerViewModel
     let onOpenWorkspace: (WorkspaceModel) -> Void
     let onManageWorkspaces: () -> Void
     let onSelectFolder: () -> Void
@@ -24,11 +24,8 @@ struct WorkspaceLandingView: View {
 
     @State private var searchText = ""
     @State private var showTemporaryWorkspaces = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    @StateObject private var windowRegistry = WorkspaceWindowRegistryState()
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    @State private var windowRegistry = WorkspaceWindowRegistryState()
 
     var body: some View {
         Group {
@@ -66,7 +63,8 @@ struct WorkspaceLandingView: View {
     // MARK: - Expanded Stacked Layout
 
     private var expandedContent: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        @Bindable var windowRegistry = windowRegistry
+        return VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Workspaces")
@@ -202,8 +200,8 @@ struct WorkspaceLandingView: View {
 
 /// Both Landing layouts consume one captured presentation and one production query.
 struct WorkspaceChooserResultsView: View {
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    let workspaceManager: WorkspaceManagerViewModel
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     let query: WorkspaceChooserQuery
     let onOpenWorkspace: (WorkspaceModel) -> Void
 
@@ -274,11 +272,11 @@ struct WorkspaceChooserResultsView: View {
         switch query {
         case .compact:
             Text("Recent workspaces")
-                .font(fontScale.preset.subheadlineFont)
+                .font(fontPreset.subheadlineFont)
                 .foregroundStyle(.secondary)
             ForEach(rows, id: \.id) { row in
                 Button(action: { open(row) }) {
-                    Text(row.name).font(fontScale.preset.font)
+                    Text(row.name).font(fontPreset.font)
                 }
                 .buttonStyle(LinkButtonStyle())
             }
@@ -325,7 +323,7 @@ struct WorkspaceChooserResultsView: View {
                 "No workspaces available in the last loaded list"
             }
             Text(hasFailure ? unavailableText : "No existing workspaces")
-                .font(fontScale.preset.font)
+                .font(fontPreset.font)
                 .foregroundStyle(.secondary)
         case .expanded:
             let searching = !query.rawSearchText.isEmpty

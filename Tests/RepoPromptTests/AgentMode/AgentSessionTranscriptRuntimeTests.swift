@@ -177,8 +177,6 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         XCTAssertFalse(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
             for: session, projectionProtection: session.transcriptProjectionProtection
         ))
-        let owner = session.beginRunAttempt(source: "restored quiet wake")
-        XCTAssertNil(session.quietLedger.baseline(owner: owner))
         return session
     }
 
@@ -220,13 +218,6 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
             let turn = try XCTUnwrap(session.transcript.turns.last)
             XCTAssertEqual(turn.retentionTier, .full)
             XCTAssertNotNil(turn.completedAt)
-            let owner = session.beginRunAttempt(source: "restored quiet wake")
-            if preparedWithPendingQuestion {
-                XCTAssertNil(session.quietLedger.baseline(owner: owner), "The prepared import policy no longer matches the live session")
-            } else {
-                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.turnID, turn.id)
-                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.sourceRevision, session.sourceItemsRevision)
-            }
         }
     }
 
@@ -515,9 +506,7 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
         let pending = try XCTUnwrap(f.stageTranscript())
         let generation = f.session.derivedTranscriptRefreshGeneration
         var cleanupCount = 0
-        let attachment = f.scope.presentation.attach(f.session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in },
+        let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
             prepareTerminal: { session in
                 cleanupCount += 1
                 session.installPersistentSessionBinding(.init(
@@ -551,9 +540,7 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
             return XCTFail("Expected competing claims")
         }
         var cleanupCount = 0
-        let attachment = f.scope.presentation.attach(f.session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in },
+        let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
             prepareTerminal: { _ in cleanupCount += 1 }
         ))
         f.scope.observation.prepareTerminalPublication(for: f.session)

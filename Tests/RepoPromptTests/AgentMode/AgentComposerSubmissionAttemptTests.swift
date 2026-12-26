@@ -309,15 +309,11 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertEqual(session.selectedAgent, .claudeCode)
         XCTAssertEqual(session.selectedModelRaw, AgentModel.claudeHaiku.rawValue)
 
-        let namePublished = expectation(description: "Composer shows the newly selected routing service")
-        let observation = viewModel.ui.composer.$props
-            .filter { $0.automaticRouterServiceName == "Decisions by OpenAI" }
-            .prefix(1)
-            .sink { _ in namePublished.fulfill() }
         store.setModelRouterBackend(.openAIDecisions)
         await viewModel.modelRouterRuntime?.reconcileDemand()
-        await fulfillment(of: [namePublished], timeout: 5)
-        withExtendedLifetime(observation) {}
+        try await AsyncTestWait.waitUntil("composer publishes the new routing service", timeout: 5) {
+            viewModel.ui.composer.props.automaticRouterServiceName == "Decisions by OpenAI"
+        }
         let decisionsProps = viewModel.ui.composer.props
         XCTAssertTrue(decisionsProps.isGlobalModelRouterControllingFreshTask)
         XCTAssertEqual(decisionsProps.automaticRouterServiceName, "Decisions by OpenAI")
@@ -2361,6 +2357,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let tabID = UUID()
         vm.test_setCurrentTabIDOverride(tabID)
         let session = vm.session(for: tabID)
+        session.hasLoadedPersistedState = true
         defer { session.saveDebounceTask?.cancel()
             session.persistedLoadTask?.cancel()
         }
@@ -2380,7 +2377,13 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                     // has no ACP controller and no Codex Computer Use or compaction.
                     expected.canQueueWhileRunning = state == .running && (agent == .claudeCode || agent == .codexExec)
                     XCTAssertEqual(vm.makeComposerProps(), expected, "\(agent) / \(state) / managed \(managed)")
-                    XCTAssertEqual(vm.makeStatusPillsSnapshot(), vm.referenceCurrentStatusSnapshot(), "Status \(agent) / \(state) / managed \(managed)")
+                    var expectedStatus = vm.referenceCurrentStatusSnapshot()
+                    if agent == .codexExec {
+                        let window = try XCTUnwrap(AgentCodexWindowProps(session))
+                        XCTAssertEqual(window.isBusy, state.isActive)
+                        expectedStatus.codexWindow = window
+                    }
+                    XCTAssertEqual(vm.makeStatusPillsSnapshot(), expectedStatus, "Status \(agent) / \(state) / managed \(managed)")
                 }
             }
         }

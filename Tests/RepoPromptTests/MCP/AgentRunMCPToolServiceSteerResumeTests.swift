@@ -6,6 +6,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
@@ -108,7 +109,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertNil(deliveredText)
         XCTAssertEqual(runtime.test_pendingDecisionCount, 1)
         var uiChanges = 0
-        let observation = session.objectWillChange.sink { uiChanges += 1 }
+        let observation = session.observeStateChanges { uiChanges += 1 }
         session.runLifecycle.completeTerminalCommit()
         XCTAssertEqual(uiChanges, 0, "Lifecycle settlement is not a presentation publication")
         observation.cancel()
@@ -1787,10 +1788,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let presentation = command.writer.scope.presentation
             if detachPresentation {
                 // Replace the VM sink, then detach its exact token: activation has no UI recipient.
-                let attachment = presentation.attach(session, sink: .init(
-                    activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                    turnComplete: { _ in }, turnFailed: { _, _ in }
-                ))
+                let attachment = presentation.attach(session, presenter: TestAgentSessionPresenter())
                 presentation.detach(attachment)
             }
             let approvals = viewModel.applyEditsApprovalStore

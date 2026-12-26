@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 
 @MainActor
@@ -95,7 +96,7 @@ struct AgentManageMCPToolService {
             GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: workspaceID).restrictMCPAgentDiscoveryToRoleLabels
         },
         cleanupDependencies: CleanupDependencies = .live,
-        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = AgentMCPModelParameterSupport.liveOneShotObservationProvider
+        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = OpenCodeACPModelPollingService.liveOneShotObservation
     ) {
         self.toolName = toolName
         self.perfRecorder = perfRecorder
@@ -195,6 +196,7 @@ struct AgentManageMCPToolService {
         case "resume_session":
             return try await executeResumeSession(args: args)
         case "list_workflows":
+            try await AgentWorkflowReference.prepareCatalog()
             return Self.listWorkflows(AgentWorkflowStore.shared.allWorkflows, disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools)
         case "stop_session":
             return try await executeStopSession(args: args)
@@ -239,8 +241,8 @@ struct AgentManageMCPToolService {
 
     static func cleanupTabHasActiveWork(_ carrier: OwnedSubagentCarrier?, windows: [WindowState]) -> Bool {
         guard let carrier, let window = windows.first(where: { $0.windowID == carrier.windowID }) else { return false }
-        return window.contextBuilderAgentViewModel.hasActiveWork(forTabID: carrier.tabID)
-            || window.oracleViewModel.hasActiveWork(forTabID: carrier.tabID)
+        if window.contextBuilderAgentViewModel.hasActiveWork(forTabID: carrier.tabID) { return true }
+        return window.oracleViewModel.hasActiveWork(forTabID: carrier.tabID)
     }
 
     static func cleanupLocallyActive(
@@ -584,7 +586,7 @@ struct AgentManageMCPToolService {
     static func listAgents(
         availability: AgentModelCatalog.AvailabilityContext, workspaceID: UUID?, openCodeWorkspacePath: String?,
         rolesOnly: Bool, restrictedDiscovery: Bool,
-        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = AgentMCPModelParameterSupport.liveOneShotObservationProvider
+        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = OpenCodeACPModelPollingService.liveOneShotObservation
     ) async throws -> Value {
         let omitAgentCatalog = rolesOnly || restrictedDiscovery
         // Demand-scoped OpenCode enrichment is expensive: each uncached entry can drive a
@@ -640,7 +642,8 @@ struct AgentManageMCPToolService {
                                 agent: entry.agent,
                                 modelRaw: target.modelRaw,
                                 workspacePath: openCodeWorkspacePath,
-                                oneShot: openCodeOneShotObservationProvider
+                                oneShot: openCodeOneShotObservationProvider,
+                                cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
                             )
                             if !parameters.isEmpty {
                                 obj["model_parameters"] = .array(parameters)
@@ -662,7 +665,8 @@ struct AgentManageMCPToolService {
                             agent: entry.agent,
                             modelRaw: model.id,
                             workspacePath: openCodeWorkspacePath,
-                            oneShot: openCodeOneShotObservationProvider
+                            oneShot: openCodeOneShotObservationProvider,
+                            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
                         )
                         if !parameters.isEmpty {
                             obj["model_parameters"] = .array(parameters)
@@ -915,14 +919,6 @@ struct AgentManageMCPToolService {
         }
     }
 
-    func pinnedSessionRows(
-        targetWindow: WindowState,
-        workspace: WorkspaceModel
-    ) -> [AgentModeViewModel.SidebarSession] {
-        targetWindow.agentModeViewModel.sidebarSessions(for: workspace.composeTabs)
-            .filter { $0.isPinned && $0.sessionID != nil }
-    }
-
     func executeListPinnedSessions() async throws -> Value {
         let targetWindow = try requireTargetWindow()
         try await requireAdministrativePinCaller(targetWindow: targetWindow)
@@ -930,7 +926,7 @@ struct AgentManageMCPToolService {
             throw MCPError.invalidParams("No active workspace available for agent_manage.list_pinned_sessions.")
         }
         let tabsByID = Dictionary(uniqueKeysWithValues: workspace.composeTabs.map { ($0.id, $0) })
-        let rows = pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
+        let rows = OpenWindowsAgentSessionOrganizer.pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
         return .object([
             "workspace_id": .string(workspace.id.uuidString),
             "session_ids": .array(rows.compactMap { $0.sessionID.map { .string($0.uuidString) } }),
@@ -989,7 +985,7 @@ struct AgentManageMCPToolService {
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.reorder_pinned_sessions.")
         }
-        let rows = pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
+        let rows = OpenWindowsAgentSessionOrganizer.pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
         let currentIDs = rows.compactMap(\.sessionID)
         guard currentIDs == expectedIDs else {
             throw MCPError.invalidParams("Pinned session order changed; call list_pinned_sessions and retry with its current order.")
@@ -1005,18 +1001,11 @@ struct AgentManageMCPToolService {
             throw MCPError.invalidParams("The pinned session set changed before reordering.")
         }
         let rankByTabID = Dictionary(uniqueKeysWithValues: orderedTabIDs.enumerated().map { ($0.element, $0.offset) })
-        let previewTabs = workspace.composeTabs.map { tab -> ComposeTabState in
-            var preview = tab
-            if let rank = rankByTabID[tab.id] {
-                preview.pinnedOrder = rank
-            }
-            return preview
-        }
-        let projectedIDs = targetWindow.agentModeViewModel.sidebarSessions(for: previewTabs)
-            .filter(\.isPinned)
-            .compactMap(\.sessionID)
+        let projectedIDs = OpenWindowsAgentSessionOrganizer.pinnedSessionRows(
+            targetWindow: targetWindow, workspace: workspace, applyingTabRanks: rankByTabID
+        ).compactMap(\.sessionID)
         guard projectedIDs == desiredIDs else {
-            throw MCPError.invalidParams("Thread grouping prevents the requested pinned order from being displayed.")
+            throw MCPError.invalidParams("Sidebar groups or threads prevent the requested pinned order from being displayed.")
         }
         guard targetWindow.promptManager.setPinnedComposeTabOrder(orderedTabIDs, workspaceID: workspace.id) else {
             throw MCPError.invalidParams("The active workspace or pinned sessions changed before reordering.")

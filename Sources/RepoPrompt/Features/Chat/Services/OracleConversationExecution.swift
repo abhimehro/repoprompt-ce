@@ -143,7 +143,9 @@ struct OracleConversationExecution {
         let prepared = try await prepare(args, context: context)
         let existingGroup: OracleGroupID? = if case let .continuation(target)? = prepared.group { target.group.id } else { nil }
         let singleChatID = prepared.group == nil ? prepared.lanes.first?.session.id : nil
-        return .init(isGrouped: prepared.group != nil, existingGroup: existingGroup, singleChatID: singleChatID, historyIsOpen: { OracleHistoryAdmission.shared.isCurrent(prepared.ticket, groupID: prepared.lanes.first?.session.oracleGroupID) }) { job in
+        return .init(isGrouped: prepared.group != nil, existingGroup: existingGroup, singleChatID: singleChatID, historyIsOpen: {
+            OracleHistoryAdmission.shared.isCurrent(prepared.ticket, sessionID: singleChatID, groupID: prepared.lanes.first?.session.oracleGroupID)
+        }) { job in
             _ = try await worker.execute(prepared, args: args, context: context, job: job)
         }
     }
@@ -228,10 +230,10 @@ struct OracleConversationExecution {
                 do {
                     try job.registerSingleQuery(
                         identity: query,
-                        isCurrent: { identity in
+                        isCurrent: { @MainActor identity in
                             OracleHistoryAdmission.shared.activeTurn(for: identity.sessionID)?.queryID == identity.queryID
                         },
-                        cancel: { identity in
+                        cancel: { @MainActor identity in
                             await runtime.cancelStream(for: identity.queryID)
                         }
                     )
@@ -249,6 +251,11 @@ struct OracleConversationExecution {
             do {
                 let streamed = try await executeStreamingLane(lane, queryID: queryID, message: message, context: context, ticket: prepared.ticket, tolerateFinalSaveFailure: job != nil)
                 response = streamed.text
+                if !streamed.saved {
+                    try await requireCurrent()
+                    try OracleHistoryAdmission.shared.require(prepared.ticket, sessionID: lane.session.id)
+                    try Task.checkCancellation()
+                }
                 if let job { job.recordSingleOutcome(.completed(response, saved: streamed.saved)) }
             } catch {
                 if let job { job.recordSingleOutcome(job.isCancellationRequested ? .cancelled : .failed) }
@@ -299,14 +306,14 @@ struct OracleConversationExecution {
             var lane = prepared.lanes[invocation.member.laneID.index]
             if lane.session.fileURL == nil { lane.session = try await history.lookup(lane.session.id.uuidString) }
             let query = OracleBackgroundInvocationRegistry.QueryIdentity(sessionID: lane.session.id, queryID: UUID())
-            try await job?.registerQuery(laneIndex: invocation.member.laneID.index, identity: query, isCurrent: { $0 == query }, cancel: { _ in
+            try job?.registerQuery(laneIndex: invocation.member.laneID.index, identity: query, isCurrent: { $0 == query }, cancel: { _ in
                 await runtime.cancelStream(for: query.queryID)
             })
             return try await executeGroupLane(lane, queryID: query.queryID, message: message, context: context, invocation: invocation, invocationID: id, ticket: prepared.ticket)
         }, progress: { event in
             await history.publish(.progress(event, owner, invocationID: id))
             if event.kind == .laneSettled, let index = event.laneID?.index, let status = event.text.flatMap(OracleLaneResultStatus.init(rawValue:)), let sequence = event.sequence {
-                await job?.recordLaneOutcome(status, laneIndex: index, sequence: sequence)
+                job?.recordLaneOutcome(status, laneIndex: index, sequence: sequence)
             }
         })
         defer { history.publish(.finished(invocationID: id)) }
@@ -406,6 +413,12 @@ struct OracleConversationExecution {
             )
             return .init(response: streamed.text, executionProfile: profile, capturedModelName: capturedModelName, assistantReplyID: queryID)
         } catch {
+            if let authorityFailure = error as? MCPFileToolAuthorityFailure {
+                throw authorityFailure
+            }
+            if let scopeCheck = context.worktreeScopeIsCurrent, await !scopeCheck() {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
             if var text = partial {
                 _ = ChatNameExtractor.extractAndRemove(from: &text)
                 text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -414,7 +427,6 @@ struct OracleConversationExecution {
             if error is CancellationError || Task.isCancelled {
                 throw OracleLaneCancellation(partialResponse: partial, executionProfile: profile, capturedModelName: capturedModelName)
             }
-            if error is MCPFileToolAuthorityFailure { throw error }
             throw OracleLaneFailure(message: error.localizedDescription, partialResponse: partial, executionProfile: profile, capturedModelName: capturedModelName)
         }
     }
@@ -473,6 +485,9 @@ struct OracleConversationExecution {
             _ = try await history.save(session, ticket: ticket, requireCurrent: requireCurrent)
         } catch {
             if tolerateFinalSaveFailure, !(error is CancellationError), !Task.isCancelled, !(error is MCPFileToolAuthorityFailure) {
+                try await requireCurrent()
+                try OracleHistoryAdmission.shared.require(ticket, sessionID: session.id, groupID: session.oracleGroupID)
+                try Task.checkCancellation()
                 return StreamedLaneResult(text: reply, saved: false)
             }
             throw error

@@ -11,8 +11,8 @@ import SwiftUI
 /// A full-screen takeover overlay for MCP client approval requests.
 /// Presents a modern, polished UI that blocks interaction until the user responds.
 struct MCPApprovalOverlayView: View {
-    @EnvironmentObject private var server: MCPServerViewModel
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    @Environment(MCPServerViewModel.self) private var server
+    private let globalSettings = GlobalSettingsStore.shared
     @State private var isAnimating = false
     @State private var isResolving = false
     @State private var pulseScale: CGFloat = 1.0
@@ -20,7 +20,7 @@ struct MCPApprovalOverlayView: View {
     let clientID: String
     let generation: UInt64
     let executablePath: String?
-    @ObservedObject var windowStatesManager: WindowStatesManager
+    let windowStatesManager: WindowStatesManager
 
     private var alwaysAllow: Bool {
         windowStatesManager.mcpApprovalSessionOnlyGeneration != generation

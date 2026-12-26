@@ -14,7 +14,7 @@ import SwiftUI
 /// SEARCH-HELPER: Agent Mode sidebar bottom bar, Models popover button,
 /// Permissions popover button, Agent Mode settings gear, sidebar roots bottom bar
 struct AgentWorkspaceRootsSectionView: View {
-    @ObservedObject var rootsStore: AgentWorkspaceRootsSidebarStore
+    let rootsStore: AgentWorkspaceRootsSidebarStore
     let promptManager: PromptViewModel
     /// Plain `let` — the roots section forwards the reference into the Models
     /// popover, which reads availability lazily when its menu is opened. The
@@ -38,12 +38,8 @@ struct AgentWorkspaceRootsSectionView: View {
     @State private var showModelsPopover = false
     @State private var showPermissionsPopover = false
     @State private var showCodemapPopover = false
-    @State private var showCodeMapButtons = OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     @State private var isAddFolderHovered = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private typealias CodemapSummary = AgentWorkspaceCodemapSummary
 
@@ -253,8 +249,9 @@ struct AgentWorkspaceRootsSectionView: View {
         .shadow(color: .black.opacity(0.15), radius: 8, x: 0, y: -2)
         .padding(.horizontal, panelHorizontalPadding)
         .padding(.bottom, panelBottomPadding)
-        .onAppear { updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons) }
-        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges, perform: updateCodeMapButtonVisibility)
+        .onChange(of: showCodeMapButtons, initial: true) { _, shown in
+            if !shown { showCodemapPopover = false }
+        }
         .alert("Error Adding Folder", isPresented: Binding(
             get: { addFolderError != nil },
             set: { if !$0 { addFolderError = nil } }
@@ -267,13 +264,8 @@ struct AgentWorkspaceRootsSectionView: View {
         }
     }
 
-    private func updateCodeMapButtonVisibility(_ buttons: Set<OptionalToolbarButton>) {
-        let shown = OptionalToolbarButton.codeMaps.isVisible(in: buttons)
-        guard showCodeMapButtons != shown else { return }
-        showCodeMapButtons = shown
-        if !shown {
-            showCodemapPopover = false
-        }
+    private var showCodeMapButtons: Bool {
+        OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     }
 
     // MARK: - Panel Background

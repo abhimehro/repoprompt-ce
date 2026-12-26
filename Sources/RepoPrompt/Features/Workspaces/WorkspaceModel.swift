@@ -118,7 +118,7 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     var name: String
     var lastModified: Date
     var isPinned: Bool
-    /// Explicit order among pinned Agent sessions. nil preserves legacy activity sorting.
+    /// Explicitly ranked Agent pins precede unranked pins, which sort by display title.
     var pinnedOrder: Int?
     /// Optional sidebar group label for this tab's Agent session. nil means ungrouped.
     var sidebarGroup: String?
@@ -315,15 +315,19 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     func registered(at document: URL) -> Self {
         var copy = self
         copy.registeredDocumentURL = document.standardizedFileURL
-        copy.registeredStorageRoot = nil
+        copy.registeredStorageRoot = Self.registeredStorageRoot(for: document, customStoragePath: customStoragePath)
+        return copy
+    }
+
+    static func registeredStorageRoot(for document: URL, customStoragePath: URL?) -> URL? {
         let root = document.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL
         if customStoragePath == nil, root.path != AppProfileLocations.current.workspaceRoot.standardizedFileURL.path,
            let selected = WorkspaceStoragePreference.customStoragePath(),
            root.path == AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: selected)).standardizedFileURL.path
         {
-            copy.registeredStorageRoot = root
+            return root
         }
-        return copy
+        return nil
     }
 
     static func sessionWorkspace(from document: DomainWorkspaceDocument) throws -> Self {

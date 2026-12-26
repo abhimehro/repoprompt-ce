@@ -25,6 +25,217 @@ private func collectACPEvents(
 }
 
 final class ACPAgentSessionControllerHostTests: XCTestCase {
+    func testIdleRetirementClaimProtectsActivePromptsAndLatePermissions() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPIdleRetirement-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("provider.py")
+        try #"""
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request.get("method")
+            if method == "initialize":
+                result = {"agentCapabilities": {"loadSession": True}}
+            elif method in ("session/new", "session/load"):
+                result = {"sessionId": "restored"}
+            elif method == "session/prompt":
+                result = {"stopReason": "end_turn"}
+            else:
+                result = {}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
+        let host = RecordingHost(expectsManualPermission: true)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host, allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let stream = await controller.currentEventsStream()
+            // Pause the reconnect caller between the actor probe and its final
+            // synchronous admission. A whole prompt can run in that interval.
+            let initialClaim = await controller.claimIdleRetirement()
+            let priorClaim = try XCTUnwrap(initialClaim)
+            try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Routine wake")) {
+                let duringPrompt = await controller.claimIdleRetirement()
+                XCTAssertNil(duringPrompt, "An acknowledged prompt has not reached terminal settlement yet")
+            }
+            XCTAssertFalse(priorClaim.commit(), "A new prompt superseded the idle probe")
+            // A completed turn ends at its terminal event; the warm session keeps its stream open.
+            for await event in stream {
+                if case .terminal = event { break }
+            }
+
+            let pending = await controller.claimIdleRetirement()
+            let claim = try XCTUnwrap(pending)
+            await controller.handlePermissionRequest(id: .int(42), params: [
+                "sessionId": "restored", "toolCall": ["toolCallId": "late", "status": "completed"]
+            ])
+            XCTAssertFalse(claim.commit())
+            let inventory = await controller.antigravityToolInventory
+            XCTAssertEqual(inventory, .empty)
+            let blocked = await controller.claimIdleRetirement()
+            XCTAssertNil(blocked, "The pending permission alone must block retirement after end_turn")
+            let permissions = await controller.permissionStorageKeyByApprovalID.count
+            XCTAssertEqual(permissions, 1)
+            await controller.cancelPendingPermissionRequestsLocally()
+            let fresh = await controller.claimIdleRetirement()
+            XCTAssertTrue(try XCTUnwrap(fresh).commit())
+            let prepared = await controller.prepareForNextTurn()
+            XCTAssertFalse(prepared, "A committed claim must exclude work before shutdown starts")
+            await controller.shutdown()
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
+    func testIdleRetirementClaimBlocksOpenAndUncertainAntigravityToolInventory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPIdleInventory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("provider.py")
+        try #"""
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request.get("method")
+            result = {"sessionId": "restored"} if method == "session/new" else {"stopReason": "end_turn"} if method == "session/prompt" else {}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            await controller.handleNotification(method: "session/update", params: [
+                "sessionId": "restored",
+                "update": ["sessionUpdate": "tool_call", "toolCallId": "cafe\u{0301}", "status": "running"]
+            ], inboundSequence: 1)
+            let openInventory = await controller.antigravityToolInventory
+            XCTAssertEqual(openInventory, .open)
+            let whileOpen = await controller.claimIdleRetirement()
+            XCTAssertNil(whileOpen)
+
+            // Canonically equivalent Unicode spellings are distinct opaque tool IDs.
+            await controller.handleNotification(method: "session/update", params: [
+                "sessionId": "restored",
+                "update": ["sessionUpdate": "tool_call_update", "toolCallId": "caf\u{00E9}", "status": "completed"]
+            ], inboundSequence: 2)
+            let stillOpen = await controller.antigravityToolInventory
+            XCTAssertEqual(stillOpen, .open)
+            let stillBlocked = await controller.claimIdleRetirement()
+            XCTAssertNil(stillBlocked)
+
+            await controller.handleNotification(method: "session/update", params: [
+                "sessionId": "restored",
+                "update": ["sessionUpdate": "tool_call_update", "toolCallId": "cafe\u{0301}", "status": "completed"]
+            ], inboundSequence: 3)
+            let clearedInventory = await controller.antigravityToolInventory
+            XCTAssertEqual(clearedInventory, .empty)
+            let afterClose = await controller.claimIdleRetirement()
+            XCTAssertNotNil(afterClose)
+
+            // Malformed update leaves open-tool inventory uncertain and invalidates prior idle claim.
+            await controller.handleNotification(method: "session/update", params: ["sessionId": "restored"], inboundSequence: 4)
+            let uncertainInventory = await controller.antigravityToolInventory
+            XCTAssertEqual(uncertainInventory, .uncertain)
+            XCTAssertFalse(try XCTUnwrap(afterClose).commit())
+            let whileUncertain = await controller.claimIdleRetirement()
+            XCTAssertNil(whileUncertain)
+            await controller.shutdown()
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
+    func testLoadedHistoryAndEndedProcessLeaveNoOpenAntigravityTools() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPLoadedInventory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("provider.py")
+        // The replayed call was interrupted in an earlier process, so no terminal update follows.
+        try #"""
+        import json, sys
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request.get("method")
+            result = {"agentCapabilities": {"loadSession": True}} if method == "initialize" else {}
+            if method == "session/load":
+                update = {"sessionUpdate": "tool_call", "toolCallId": "interrupted", "status": "in_progress"}
+                print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "restored", "update": update}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let loaded = await controller.antigravityToolInventory
+            XCTAssertEqual(loaded, .empty, "Replayed history cannot be running in this process")
+            let claim = await controller.claimIdleRetirement()
+            XCTAssertNotNil(claim)
+
+            // A call made by this process still counts, and its status is matched like the tool policy's.
+            for (sequence, status) in ["In_Progress", "Completed", "in_progress"].enumerated() {
+                await controller.handleNotification(method: "session/update", params: [
+                    "sessionId": "restored",
+                    "update": ["sessionUpdate": "tool_call", "toolCallId": "live", "status": status]
+                ], inboundSequence: UInt64(100 + sequence))
+                let inventory = await controller.antigravityToolInventory
+                XCTAssertEqual(inventory, status == "Completed" ? .empty : .open, status)
+            }
+            await controller.shutdown()
+            let ended = await controller.antigravityToolInventory
+            XCTAssertEqual(ended, .empty, "No native tool outlives the process that ran it")
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
+    func testPromptUsageRejectsMalformedCountersAndOverflowingTotals() async throws {
+        let provider = FixtureProvider(providerID: .antigravity, script: "/dev/null", observations: "/dev/null")
+        let request = ACPRunRequest(
+            agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil
+        )
+        let host = RecordingHost()
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host)
+        let valid = await controller.messageStopResult(
+            from: ["usage": ["inputTokens": 100, "cachedReadTokens": 30, "cachedWriteTokens": 5]],
+            sessionID: "fixture", stopReason: nil
+        )
+        XCTAssertEqual(valid.contextUsedTokens, 135)
+        for raw in ["1e100", "9223372036854775808", "1.5", "true", "-1"] {
+            let invalid = try await controller.messageStopResult(
+                from: ["usage": [
+                    "inputTokens": JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed),
+                    "cachedReadTokens": 5,
+                    "outputTokens": 4
+                ]],
+                sessionID: "fixture", stopReason: nil
+            )
+            XCTAssertNil(invalid.promptTokens, raw)
+            XCTAssertNil(invalid.contextUsedTokens, raw)
+            XCTAssertEqual(invalid.completionTokens, 4)
+        }
+        for key in ["cachedReadTokens", "cachedWriteTokens"] {
+            let overflow = await controller.messageStopResult(
+                from: ["usage": ["inputTokens": Int.max, key: 1]], sessionID: "fixture", stopReason: nil
+            )
+            XCTAssertNil(overflow.contextUsedTokens)
+            XCTAssertEqual(overflow.promptTokens, Int.max)
+        }
+        await controller.shutdown()
+    }
+
     func testACPBootstrapRefusesDevinNewAndColdResumeWithoutFixtureOptIn() async throws {
         for resumeID in [nil, "persisted-devin-session"] as [String?] {
             let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("ACPRefusal-\(UUID().uuidString)", isDirectory: true)
@@ -82,7 +293,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host, allowsProviderProcessLaunchForTesting: true)
         var yoloEnabled = true
         let bootstrap = Task {
-            try await controller.bootstrap(permitsLaunch: { yoloEnabled == request.autoApproveAllToolPermissions })
+            try await controller.bootstrap(permitsLaunch: { @MainActor in yoloEnabled == request.autoApproveAllToolPermissions })
         }
         await fulfillment(of: [entered], timeout: 5)
         if shutdown {
@@ -99,123 +310,6 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
         XCTAssertFalse(host.events().contains("register"), "A refused launch must not spawn or register a process")
         await controller.shutdown()
-    }
-
-    func testAntigravityLoadReplayPreservesOnlyCertainEmptyInventoryAcrossPrompts() async throws {
-        for variant in [
-            "balanced", "unclosed", "unicode", "malformed", "overflow", "foreign", "fallback", "missing-discriminator",
-            "invalid-discriminator", "unknown-update", "missing-session-id", "invalid-session-id", "invalid-status", "malformed-envelope",
-            "mode-update", "contradictory-mode-update", "running-aliases", "duplicate-at-cap", "cross-turn"
-        ] {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AntigravityReplay-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let script = directory.appendingPathComponent("server.py")
-            try #"""
-            import json, sys
-            variant = "\#(variant)"
-            turn = 0
-            def send(**frame):
-                print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
-            def update(session, **fields):
-                send(method="session/update", params={"sessionId": session, "update": fields})
-            for line in sys.stdin:
-                request = json.loads(line)
-                method = request.get("method")
-                if "id" not in request:
-                    continue
-                id = request["id"]
-                if method == "initialize":
-                    send(id=id, result={"agentCapabilities": {"loadSession": True}})
-                elif method == "session/load":
-                    session = "foreign" if variant == "foreign" else "restored"
-                    count = 257 if variant == "overflow" else 256 if variant == "duplicate-at-cap" else 4 if variant == "running-aliases" else 1
-                    for index in range(count):
-                        status = ("in_progress", "inprogress", "in-progress", "running")[index] if variant == "running-aliases" else "in_progress"
-                        update(session, sessionUpdate="tool_call", toolCallId=str(index), status=status)
-                    if variant == "unicode":
-                        update(session, sessionUpdate="tool_call", toolCallId="\u00e9", status="running")
-                        update(session, sessionUpdate="tool_call_update", toolCallId="e\u0301", status="completed")
-                    if variant == "duplicate-at-cap":
-                        update(session, sessionUpdate="tool_call_update", toolCallId="0", status="running")
-                    if variant in ("mode-update", "contradictory-mode-update"):
-                        fields = {"sessionUpdate": "current_mode_update", "currentModeId": "default"}
-                        if variant == "contradictory-mode-update":
-                            fields["toolCallId"] = "unexpected"
-                        update(session, **fields)
-                    if variant not in ("unclosed", "fallback"):
-                        for index in range(count):
-                            update(session, sessionUpdate="tool_call_update", toolCallId=str(index), status="completed")
-                    if variant in ("malformed", "fallback"):
-                        update(session, sessionUpdate="tool_call_update", status="completed")
-                    if variant == "missing-discriminator":
-                        update(session, status="in_progress")
-                    if variant == "invalid-discriminator":
-                        update(session, sessionUpdate=7, status="in_progress")
-                    if variant == "unknown-update":
-                        update(session, sessionUpdate="future_update", status="in_progress")
-                    if variant in ("missing-session-id", "invalid-session-id"):
-                        params = {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "0", "status": "completed"}}
-                        if variant == "invalid-session-id":
-                            params["sessionId"] = 7
-                        send(method="session/update", params=params)
-                    if variant == "invalid-status":
-                        update(session, sessionUpdate="tool_call_update", toolCallId="0", status=7)
-                    if variant == "malformed-envelope":
-                        send(method="session/update", params={"sessionId": session, "update": "malformed"})
-                    if variant == "fallback":
-                        send(id=id, error={"code": -32602, "message": "Session not found"})
-                    else:
-                        send(id=id, result={})
-                elif method == "session/new":
-                    send(id=id, result={"sessionId": "fresh"})
-                elif method == "session/prompt":
-                    turn += 1
-                    if variant == "cross-turn":
-                        if turn == 1:
-                            update("restored", sessionUpdate="tool_call", toolCallId="live", status="running")
-                        elif turn == 2:
-                            update("restored", sessionUpdate="tool_call_update", toolCallId="live", status="completed")
-                        update("restored", sessionUpdate="agent_message_chunk", content={"type": "text", "text": "[rp:noop]"})
-                    send(id=id, result={"stopReason": "end_turn"})
-                else:
-                    send(id=id, result={})
-            """#.write(to: script, atomically: true, encoding: .utf8)
-            let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
-            let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
-            let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
-            do {
-                let bootstrap = try await controller.bootstrap()
-                XCTAssertEqual(bootstrap.didFallbackToNewSessionAfterLoadFailure, variant == "fallback", variant)
-                let expectedUncertain = !["balanced", "unclosed", "unicode", "fallback", "mode-update", "running-aliases", "duplicate-at-cap", "cross-turn"].contains(variant)
-                XCTAssertEqual(controller.antigravityToolInventory == .uncertain, expectedUncertain, "\(variant) after bootstrap")
-                for turn in 1 ... (variant == "cross-turn" ? 3 : 2) {
-                    if turn > 1 {
-                        let prepared = await controller.prepareForNextTurn()
-                        XCTAssertTrue(prepared, variant)
-                    }
-                    let stream = await controller.currentEventsStream()
-                    try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Routine wake"))
-                    var evidence: [AIStreamResult.AntigravityQuietEvidence] = []
-                    for await event in stream {
-                        if case let .stream(result) = event, let quiet = result.antigravityQuietEvidence {
-                            evidence.append(quiet)
-                        }
-                        if case .terminal = event {
-                            break
-                        }
-                    }
-                    let expectedIdle = ["balanced", "fallback", "mode-update", "running-aliases", "duplicate-at-cap"].contains(variant)
-                        || (variant == "cross-turn" && turn == 3)
-                    XCTAssertEqual(evidence.contains(.idleStartEndTurn), expectedIdle, "\(variant), turn \(turn)")
-                    XCTAssertEqual(controller.antigravityToolInventory == .uncertain, expectedUncertain, "\(variant), turn \(turn)")
-                }
-                await controller.shutdown()
-            } catch {
-                await controller.shutdown()
-                throw error
-            }
-        }
     }
 
     func testAntigravitySteeringKeepsTheSuccessorRunningAcrossTheEarlierPromptResponse() async throws {
@@ -475,7 +569,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
             let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost())
             let packets: [(String, [String: Any])] = updates.map { ("session/update", ["sessionId": "current", "update": $0]) }
-            let events = await controller.test_replayQuietNotifications(packets, sessionID: "current", loadReplay: false)
+            let events = await controller.test_replayNotifications(packets, sessionID: "current", loadReplay: false)
             await controller.shutdown()
             let results: [AIStreamResult] = events.compactMap {
                 guard case let .stream(result) = $0 else { return nil }
@@ -1058,6 +1152,159 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         XCTAssertFalse(results.compactMap(\.text).joined().contains(warning))
     }
 
+    func testDroppingIdleControllerFinishesStreamAndClearsExpectedPID() async throws {
+        let directory = try makeStderrFixtureDirectory()
+        let cleared = expectation(description: "retired the dropped controller's PID")
+        let host = RecordingHost(clearedExpectation: cleared, allowsDiagnostics: true)
+        func openStream() async throws -> AsyncStream<NormalizedAgentRuntimeEvent> {
+            let controller = try makeDevinStderrController(directory: directory, sessionNew: [
+                "reply['result'] = {'sessionId': 'fixture'}"
+            ], host: host)
+            _ = try await controller.bootstrap()
+            return await controller.events
+        }
+        let events = try await openStream()
+        let finished = expectation(description: "stream finished without an explicit shutdown")
+        let reader = Task {
+            for await _ in events {}
+            finished.fulfill()
+        }
+        defer { reader.cancel() }
+        await fulfillment(of: [finished, cleared], timeout: 5)
+        XCTAssertEqual(host.events().filter { $0 == "register" || $0 == "clear" }, ["register", "clear"])
+    }
+
+    func testMalformedLineAfterPromptReplyCannotResurrectTransport() async throws {
+        let directory = try makeStderrFixtureDirectory()
+        let controller = try makeDevinStderrController(directory: directory, sessionNew: [
+            "reply['result'] = {'sessionId': 'fixture'}",
+            "print(json.dumps(reply), flush=True)",
+            "sys.stdin.readline()",
+            "sys.stdin.readline()",
+            "os._exit(0)"
+        ])
+        _ = try await controller.bootstrap()
+        let id = await controller.nextRequestID
+        let written = expectation(description: "prompt written")
+        let receipt = ACPAgentSessionController.PromptWriteReceipt { written.fulfill() }
+        let prompt = Task {
+            try await controller.prompt(AgentMessage(userMessage: "Start"), writeReceipt: receipt)
+        }
+        guard await XCTWaiter.fulfillment(of: [written], timeout: 5) == .completed else {
+            return XCTFail("Fixture did not receive prompt")
+        }
+        let events = await controller.events
+        let finished = expectation(description: "one failed terminal and end of stream")
+        let reader = Task {
+            var states: [AgentSessionRunState] = []
+            for await event in events {
+                if case let .terminal(state, _) = event { states.append(state) }
+            }
+            finished.fulfill()
+            return states
+        }
+        let chunk = """
+        {"jsonrpc":"2.0","id":\(id),"result":{"stopReason":"end_turn"}}
+        not-json
+        also-invalid
+
+        """
+        await controller.handleStdoutChunk(Data(chunk.utf8))
+        try await prompt.value
+        await fulfillment(of: [finished], timeout: 5)
+        reader.cancel()
+        let terminals = await reader.value
+        XCTAssertEqual(terminals, [.failed])
+        let state = await controller.state
+        XCTAssertEqual(state, .failed)
+        let invalidLines = await controller.invalidACPLineCount
+        XCTAssertEqual(invalidLines, 1)
+    }
+
+    func testIdleProtocolViolationFinishesEventsAndClearsPIDBeforeShutdown() async throws {
+        let directory = try makeStderrFixtureDirectory()
+        let host = RecordingHost(allowsDiagnostics: true)
+        let controller = try makeDevinStderrController(directory: directory, sessionNew: [
+            "reply['result'] = {'sessionId': 'fixture'}",
+            "print(json.dumps(reply), flush=True)",
+            "sys.stdin.readline()",
+            "print('not-json', flush=True)",
+            "sys.stdin.readline()",
+            "os._exit(0)"
+        ], host: host)
+        _ = try await controller.bootstrap()
+        XCTAssertEqual(host.events().count(where: { $0 == "register" }), 1)
+        let events = await controller.events
+        let finished = expectation(description: "protocol failure finalized the idle transport")
+        let collect = Task {
+            var terminals: [AgentSessionRunState] = []
+            for await event in events {
+                if case let .terminal(state, _) = event { terminals.append(state) }
+            }
+            finished.fulfill()
+            return terminals
+        }
+        try await controller.sendJSONLine(["method": "fixture/invalid"])
+        await fulfillment(of: [finished], timeout: 5)
+        collect.cancel()
+        let terminals = await collect.value
+        XCTAssertEqual(terminals, [.failed])
+        XCTAssertEqual(host.events().count(where: { $0 == "clear" }), 1)
+        let process = await controller.process
+        XCTAssertNil(process)
+        await controller.shutdown()
+        XCTAssertEqual(host.events().count(where: { $0 == "clear" }), 1)
+        XCTAssertEqual(host.events().count(where: { $0 == "finish" }), 1)
+    }
+
+    func testProcessExitAndShutdownReleaseAllThreePipesWhileHandlesAreRetained() async throws {
+        for unexpectedExit in [true, false] {
+            let directory = try makeStderrFixtureDirectory()
+            let controller = try makeDevinStderrController(directory: directory, sessionNew: [
+                "reply['result'] = {'sessionId': 'fixture'}",
+                "print(json.dumps(reply), flush=True)",
+                "sys.stdin.readline()",
+                "os._exit(7)"
+            ])
+            _ = try await controller.bootstrap()
+            let installed = await controller.process
+            let process = try XCTUnwrap(installed)
+            let descriptors = try [XCTUnwrap(process.stdin), process.stdout, process.stderr].map { handle in
+                var info = Darwin.stat()
+                XCTAssertEqual(fstat(handle.fileDescriptor, &info), 0)
+                return (fd: handle.fileDescriptor, inode: info.st_ino)
+            }
+            if unexpectedExit {
+                let events = await controller.events
+                let finished = expectation(description: "unexpected exit retired the transport")
+                let collect = Task {
+                    for await _ in events {}
+                    finished.fulfill()
+                }
+                defer { collect.cancel() }
+                try await controller.sendJSONLine(["method": "fixture/exit"])
+                await fulfillment(of: [finished], timeout: 5)
+            } else {
+                await controller.shutdown()
+            }
+            func remaining() -> Int {
+                // The numeric fd can already have been reused by another test.
+                descriptors.count(where: { endpoint in
+                    var info = Darwin.stat()
+                    return fstat(endpoint.fd, &info) == 0 && info.st_ino == endpoint.inode
+                })
+            }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while remaining() > 0, ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            withExtendedLifetime(process) { XCTAssertEqual(remaining(), 0, "unexpectedExit=\(unexpectedExit)") }
+            let current = await controller.process
+            XCTAssertNil(current)
+            await controller.shutdown()
+        }
+    }
+
     func testDevinProcessFailureKeepsTheFinalUnterminatedStderrLine() async throws {
         let directory = try makeStderrFixtureDirectory()
         let controller = try makeDevinStderrController(
@@ -1119,7 +1366,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
     private func makeDevinStderrController(
         directory: URL,
         sessionNew: [String],
-        diagnostics: StderrDiagnosticRecorder? = nil
+        diagnostics: StderrDiagnosticRecorder? = nil,
+        host: RecordingHost = RecordingHost(allowsDiagnostics: true)
     ) throws -> ACPAgentSessionController {
         let script = directory.appendingPathComponent("server.py")
         let body = sessionNew.map { "        \($0)" }.joined(separator: "\n")
@@ -1148,13 +1396,13 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         let controller = try ACPAgentSessionController(
             provider: provider,
             runRequest: makeDevinStderrRequest(directory),
-            host: RecordingHost(allowsDiagnostics: true),
+            host: host,
             diagnosticSink: { event in
                 if case let .stderrLine(line) = event { diagnostics?.append(line) }
             },
             allowsProviderProcessLaunchForTesting: true
         )
-        addTeardownBlock { await controller.shutdown() }
+        addTeardownBlock { [weak controller] in await controller?.shutdown() }
         return controller
     }
 
@@ -1296,6 +1544,7 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     private var initialConfiguration: ACPSessionConfiguration?
     private let clearedExpectation: XCTestExpectation?
     private let allowsDiagnostics: Bool
+    private let expectsManualPermission: Bool
     private let beforeClear: (@Sendable () async -> Void)?
 
     private let beforeFilter: (@Sendable () async -> Void)?
@@ -1303,12 +1552,14 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     init(
         clearedExpectation: XCTestExpectation? = nil,
         allowsDiagnostics: Bool = false,
+        expectsManualPermission: Bool = false,
         beforeClear: (@Sendable () async -> Void)? = nil,
         beforeFilter: (@Sendable () async -> Void)? = nil
     ) {
         self.beforeFilter = beforeFilter
         self.clearedExpectation = clearedExpectation
         self.allowsDiagnostics = allowsDiagnostics
+        self.expectsManualPermission = expectsManualPermission
         self.beforeClear = beforeClear
     }
 
@@ -1426,6 +1677,10 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
         record("register")
     }
 
+    func finishControllerResources() async {
+        record("finish")
+    }
+
     func clearExpectedAgentPID(_: pid_t, clientName: String, runID _: UUID?) async {
         XCTAssertEqual(clientName, "fixture-client")
         await beforeClear?()
@@ -1438,7 +1693,8 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
         return false
     }
 
-    func permissionOneTimeAllow(options _: [(optionID: String, kind: String)], providerID _: ACPProviderID) -> String? {
+    func permissionOneTimeAllow(options: [(optionID: String, kind: String)], providerID: ACPProviderID) -> String? {
+        if expectsManualPermission, providerID == .antigravity, options.isEmpty { return nil }
         XCTFail("Unexpected permission policy")
         return nil
     }

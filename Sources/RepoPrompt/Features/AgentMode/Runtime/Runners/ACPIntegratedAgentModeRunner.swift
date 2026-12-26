@@ -28,6 +28,7 @@ final class ACPIntegratedAgentModeRunner {
     let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     let toolTrackingHooks: AgentToolTrackingHooks
     let antigravityHostIsDrained: (UUID) -> Bool
+    let droppedTransport: (UUID) async -> ACPDeferredRouteRecovery.Evidence?
     let toolTrackingState = ToolTrackingState()
     /// Host-owned callbacks for ACP attempt steering readiness and exact terminal cut.
     var onACPSteeringAttemptReady: (@MainActor (AgentTabSession) -> Void)?
@@ -57,6 +58,7 @@ final class ACPIntegratedAgentModeRunner {
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
         toolTrackingHooks: AgentToolTrackingHooks,
         antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false },
+        droppedTransport: @escaping (UUID) async -> ACPDeferredRouteRecovery.Evidence? = ACPDeferredRouteRecovery.droppedTransport(runID:),
         antigravityPermission: @escaping (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding = { profile in
             let level = profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() })
             return .init(acpSessionModeID: level.rawValue, autoApproveAllACPToolPermissions: level == .yolo)
@@ -67,6 +69,7 @@ final class ACPIntegratedAgentModeRunner {
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
         self.antigravityHostIsDrained = antigravityHostIsDrained
+        self.droppedTransport = droppedTransport
     }
 
     typealias ExistingControllerProbe = ACPExistingControllerProbe
@@ -80,20 +83,13 @@ final class ACPIntegratedAgentModeRunner {
     #endif
 
     func prepareRun(
-        tabID: UUID,
-        session: AgentTabSession,
-        origin: AgentSessionRuntimeStore.Command,
-        providerLaunchInput: AgentProviderLaunchInput? = nil,
-        workspace: AgentRunWorkspaceInput,
-        initialUserMessage: String,
-        initialMessageForRun: String,
-        attachments: [AgentFileAttachment],
-        runRequest: ACPRunRequest,
-        startOutcome: AgentRunStartOutcomeRecorder? = nil,
+        tabID: UUID, session: AgentTabSession, origin: AgentSessionRuntimeStore.Command,
+        providerLaunchInput: AgentProviderLaunchInput? = nil, workspace: AgentRunWorkspaceInput,
+        initialUserMessage: String, initialMessageForRun: String, attachments: [AgentFileAttachment],
+        runRequest: ACPRunRequest, startOutcome: AgentRunStartOutcomeRecorder? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease,
-        stopFence: AgentRunStartStopFence? = nil,
-        localComposerCandidate: UUID? = nil,
+        stopFence: AgentRunStartStopFence? = nil, localComposerCandidate: UUID? = nil,
         initialUserItemID: UUID? = nil
     ) async -> AgentRunResourceRequest? {
         var candidateTransferred = false
@@ -111,6 +107,7 @@ final class ACPIntegratedAgentModeRunner {
             session: session, attachments: attachments,
             initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun
         )
+        if let attachmentReservationID { startOutcome?.onQueuedFileReservation?(attachmentReservationID) }
         session.activeReasoningItemID = nil
         session.reasoningItemIDsByGroupID.removeAll()
         session.codexReasoningSegmentsByKey.removeAll()
@@ -150,6 +147,10 @@ final class ACPIntegratedAgentModeRunner {
                 .antigravityFullAccessAuthority(for: session.permissionProfile) ?? { false }
             controller.updateAntigravityFullAccessAuthority(authority)
         }
+        // Keep the original process and Stop generation across every probe, including a
+        // negative transport lookup. Only our synchronous replacement clears the run ID.
+        let existingRunID = session.runID
+        let existingStopFence = stopFence ?? AgentRunStartStopFence(session: session)
         let admitExistingController: (ExistingControllerProbe, ACPAgentSessionController?) async -> Bool = { [self] probe, controller in
             #if DEBUG
                 testAfterExistingControllerProbe?(probe)
@@ -159,7 +160,11 @@ final class ACPIntegratedAgentModeRunner {
                 startOutcome?.recordStartFailure(message: nil)
                 return false
             }
+            let expectedRunID = probe == .replacementShutdown ? nil : existingRunID
             if resourcesCurrent, origin.isCurrent, providerLaunchInput?.isCurrent(for: session) != false,
+               startOutcome?.allowsStartup() != false, !Task.isCancelled,
+               existingStopFence.permitsStart(of: session),
+               session.selectedAgent == runRequest.agentKind, session.runID == expectedRunID,
                session.acpController === controller { return true }
             startOutcome?.recordStartFailure(message: nil)
             // A lost claim cannot retire a controller or settle attachments now shared with a
@@ -175,23 +180,16 @@ final class ACPIntegratedAgentModeRunner {
         // replaces, starts, or shuts down a controller, so it cannot fall through to a fresh one.
         if let providerControlCommand {
             await startProviderControlCommandRun(
-                tabID: tabID,
-                session: session,
-                ownership: ownership,
-                command: providerControlCommand,
-                runRequest: runRequest,
-                attachmentReservationID: attachmentReservationID,
-                admitExistingController: admitExistingController,
-                receipt: receipt, providerLaunchInput: providerLaunchInput,
-                makeLease: makeLease
+                tabID: tabID, session: session, ownership: ownership, command: providerControlCommand,
+                runRequest: runRequest, attachmentReservationID: attachmentReservationID,
+                admitExistingController: admitExistingController, receipt: receipt,
+                providerLaunchInput: providerLaunchInput, makeLease: makeLease
             )
             return nil
         }
         if dedicatedNoteID != nil, session.acpController == nil {
             await failProviderControlCommandBeforeSend(
-                session: session,
-                runAttemptID: runAttemptID,
-                attachmentReservationID: attachmentReservationID,
+                session: session, runAttemptID: runAttemptID, attachmentReservationID: attachmentReservationID,
                 errorText: "The self-compaction note has no live ACP session, so it was not sent."
             )
             return nil
@@ -199,42 +197,45 @@ final class ACPIntegratedAgentModeRunner {
         if let existingController = session.acpController {
             let isCompatible = await existingController.isCompatibleWith(request: runRequest)
             guard await admitExistingController(.compatibility, existingController) else { return nil }
+            let recovery = await ACPDeferredRouteRecovery.probeDroppedRoute(
+                controller: existingController, isCompatible: isCompatible, dedicatedNoteID: dedicatedNoteID,
+                runRequest: runRequest, session: session, origin: origin, tabID: tabID, droppedTransport: droppedTransport
+            )
             let hasReusableSession = isCompatible ? await existingController.hasReusableSession : false
             guard await admitExistingController(.reusability, existingController) else { return nil }
             if dedicatedNoteID != nil, !isCompatible || !hasReusableSession
                 || AgentModeProcessRunIdentity.existingProcessRunID(for: session) == nil
             {
                 await failProviderControlCommandBeforeSend(
-                    session: session,
-                    runAttemptID: runAttemptID,
-                    attachmentReservationID: attachmentReservationID,
+                    session: session, runAttemptID: runAttemptID, attachmentReservationID: attachmentReservationID,
                     errorText: "The self-compaction note could not reuse its live ACP session, so it was not sent."
                 )
                 return nil
             }
-            if isCompatible,
-               hasReusableSession,
+            if let runID = recovery.droppedRunID,
+               !ACPDeferredRouteRecovery.commitDroppedRouteReplacement(
+                   runID: runID, session: session, runRequest: runRequest,
+                   origin: origin, antigravityHostIsDrained: antigravityHostIsDrained, retirement: recovery.retirement
+               )
+            {
+                startOutcome?.recordStartFailure(message: ACPDeferredRouteRecovery.busyRefusal(for: runRequest.agentKind))
+                await cancelExistingControllerStartupBeforeSend(
+                    session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
+                )
+                return nil
+            }
+            if isCompatible, hasReusableSession, recovery.droppedRunID == nil,
                let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session)
             {
                 guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return nil }
                 installAntigravityPermissionAuthority(existingController)
                 launchReusedSessionRun(
-                    tabID: tabID,
-                    session: session,
-                    ownership: ownership,
-                    runID: runID,
-                    initialUserMessage: initialUserMessage,
-                    initialMessageForRun: initialMessageForRun,
-                    dedicatedNoteID: dedicatedNoteID,
-                    attachments: attachments,
-                    controller: existingController,
-                    runRequest: runRequest,
-                    attachmentReservationID: attachmentReservationID,
-                    providerControlCommand: nil,
-                    receipt: receipt, providerLaunchInput: providerLaunchInput,
-                    makeLease: makeLease,
-                    startOutcome: startOutcome,
-                    localComposerCandidate: localComposerCandidate
+                    tabID: tabID, session: session, ownership: ownership, runID: runID,
+                    initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun,
+                    dedicatedNoteID: dedicatedNoteID, attachments: attachments, controller: existingController,
+                    runRequest: runRequest, attachmentReservationID: attachmentReservationID,
+                    providerControlCommand: nil, receipt: receipt, providerLaunchInput: providerLaunchInput,
+                    makeLease: makeLease, startOutcome: startOutcome, localComposerCandidate: localComposerCandidate
                 )
                 candidateTransferred = true
                 handedToRunTask = true
@@ -788,7 +789,6 @@ final class ACPIntegratedAgentModeRunner {
         // its write receipt before requeueing: a written prompt with a lost response must never be replayed.
         let oversightDispatch = AgentSessionLinkPromptDispatchID.acpActiveSteering(batchID: batchID)
         var monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?
-        defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
         var inputProof: AgentSessionLinkProviderInputRelease.Proof?
         if !carry.exactNote {
             let decorated = hooks.providerInput.decoratedAgentMessage(
@@ -866,9 +866,6 @@ final class ACPIntegratedAgentModeRunner {
                 abandonBeforeWrite()
                 await abandonReplacementIfNeeded()
                 return false
-            }
-            if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
-                session.quietLedger.noteOccurrence(owner: owner)
             }
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
@@ -1128,8 +1125,8 @@ final class ACPIntegratedAgentModeRunner {
                 await lease.providerInitializationStarted(provider: providerName)
                 guard await admitFresh(.bootstrapStarting) else { return .superseded }
                 log("bootstrap begin", runID: runID)
-                let permitsLaunch: (@MainActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
-                    { [self, session] in
+                let permitsLaunch: (@Sendable () async -> Bool)? = if runRequest.agentKind == .antigravity {
+                    { @MainActor [self, session] in
                         session.acpController === controller &&
                             antigravityPermission(session.permissionProfile).autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions
                     }

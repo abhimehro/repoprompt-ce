@@ -729,7 +729,6 @@ extension ClaudeAgentModeCoordinator {
                 // A lane-update dispatch has no base user instruction. If its required batch was
                 // revoked, acknowledged, revision-fenced, or omitted by the shared budget, stop before
                 // `sendUserMessage`; `.superseded` is the quiet no-provider-call outcome.
-                defer { withExtendedLifetime(monitoring.quietMarkerProducerLifetime) {} }
                 guard !monitoring.mustAbortDispatch else {
                     hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                     return .superseded
@@ -784,7 +783,7 @@ extension ClaudeAgentModeCoordinator {
                 guard !released.mustAbortDispatch else { return .superseded }
                 let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
-                let ordinaryText = released.text(textWithNote)
+                let ordinaryText = AgentSessionProviderInputRuntime.claudePrompt(textWithNote, released: released)
                 let providerBoundText = providerBoundUserMessage(oracle?.decorating(ordinaryText) ?? ordinaryText, instructions: instructions)
                 let inputInbox = controllerListeners[session.tabID]?.subscription
                 inputInbox?.beginInputHandoff()

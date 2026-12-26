@@ -4,8 +4,8 @@ import os
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptMCPCore
 import RepoPromptProcess
+import RepoPromptShared
 
 extension ACPAgentSessionController {
     // MARK: - Transport
@@ -13,63 +13,92 @@ extension ACPAgentSessionController {
     func startReaders(stdout: FileHandle, stderr: FileHandle) throws {
         try ReadSourceFDPreflight.validateOpenFD(stdout.fileDescriptor, label: "ACP stdout")
         try ReadSourceFDPreflight.validateOpenFD(stderr.fileDescriptor, label: "ACP stderr")
-        let stdoutChannel = FileHandleChunkChannel()
+        let stdoutChannel = FileHandleChunkChannel(adopting: stdout, label: "RepoPrompt.ACP.stdout")
         self.stdoutChannel = stdoutChannel
-        stdout.readabilityHandler = { readable in
-            let data = readable.availableData
-            if data.isEmpty {
-                stdoutChannel.finish()
-                readable.readabilityHandler = nil
-            } else {
-                stdoutChannel.yield(data)
-            }
-        }
         stdoutConsumerTask = Task { [weak self] in
-            guard let self else { return }
             for await chunk in stdoutChannel.stream {
+                guard let self, !Task.isCancelled else { break }
                 await handleStdoutChunk(chunk)
             }
         }
 
-        let stderrChannel = FileHandleChunkChannel()
+        let stderrChannel = FileHandleChunkChannel(adopting: stderr, label: "RepoPrompt.ACP.stderr")
         self.stderrChannel = stderrChannel
-        stderr.readabilityHandler = { readable in
-            let data = readable.availableData
-            if data.isEmpty {
-                stderrChannel.finish()
-                readable.readabilityHandler = nil
-            } else {
-                stderrChannel.yield(data)
-            }
-        }
         stderrConsumerTask = Task { [weak self] in
-            guard let self else { return }
             for await chunk in stderrChannel.stream {
+                guard let self, !Task.isCancelled else { break }
                 await handleStderrChunk(chunk)
             }
-            await handleStderrEOF()
+            if !Task.isCancelled { await self?.handleStderrEOF() }
         }
     }
 
-    func startProcessWaitTask(for process: SpawnedProcess) {
-        processWaitTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await ProcessTermination.waitForTermination(
-                    pid: process.pid,
-                    processGroupID: process.processGroupID,
-                    timeout: nil
-                )
-                await handleProcessExit(result.exitCode, timedOut: result.timedOut)
-            } catch {
+    func startProcessWaitTask(for observer: ChildProcessExitObserver) {
+        Task { [weak self] in
+            guard let outcome = await observer.wait(), let self else { return }
+            switch outcome {
+            case let .exited(status):
+                await handleProcessExit(status.normalizedExitCode, timedOut: false)
+            case let .failed(error):
                 await handleProcessWaitFailure(error)
             }
         }
     }
 
+    /// Revoke the raw stdin descriptor before suspending. Shutdown and failures
+    /// join the same cleanup while the observer remains the sole child reaper.
+    @discardableResult
+    func retireProcess(
+        stdinEOFGrace: TimeInterval = 0,
+        failure: ControllerError = .transportClosed
+    ) -> Task<Void, Never> {
+        if let processRetirementTask { return processRetirementTask }
+        let finishAfterFailure = state != .closing && state != .closed
+        if finishAfterFailure {
+            clearAdvertisedCommands()
+            failAllPromptSettlementWaiters(with: failure)
+            failPendingRequests(with: failure)
+            promptImagesSupported = false
+        }
+        let retiring = process
+        let observer = processExitObserver
+        process = nil
+        processExitObserver = nil
+        stdoutConsumerTask?.cancel()
+        stderrConsumerTask?.cancel()
+        stdoutChannel?.close()
+        stderrChannel?.close()
+        stdoutChannel = nil
+        stderrChannel = nil
+        stdoutConsumerTask = nil
+        stderrConsumerTask = nil
+        retiring?.stdin?.closeFile()
+        let group = retiring?.processGroupID
+        // Revoking the process also fences its exit callback. This task owns finalization
+        // for every retirement path, including failures during bootstrap or an idle session.
+        let retirement = Task {
+            await oracleRequestContext?.heartbeat?.stop()
+            if let observer {
+                if stdinEOFGrace > 0 {
+                    // Let the child read session/cancel and exit on stdin EOF.
+                    _ = await observer.wait(timeout: stdinEOFGrace)
+                }
+                await ProcessTermination.terminateObservedProcessFamily(observer: observer, processGroupID: group)
+            }
+            await expectedPIDRegistration?.value
+            await clearExpectedAgentPIDIfNeeded()
+            await cleanupLaunchArtifacts()
+            await host.finishControllerResources()
+            if finishAfterFailure { finishEventsIfNeeded() }
+        }
+        processRetirementTask = retirement
+        return retirement
+    }
+
     func handleStdoutChunk(_ data: Data) {
         stdoutByteCount += data.count
         stdoutFramer.feed(data) { lineData in
+            guard processRetirementTask == nil, state != .closing, state != .closed else { return }
             handleJSONLine(lineData)
         }
     }
@@ -249,8 +278,6 @@ extension ACPAgentSessionController {
                 params: json["params"] as? [String: Any] ?? [:],
                 inboundSequence: messageSequence
             )
-        } else if provider.providerID == .antigravity {
-            emitQuietSemanticUncertaintyIfCurrent(params: [:])
         }
     }
 
@@ -259,9 +286,6 @@ extension ACPAgentSessionController {
         case "session/request_permission":
             handlePermissionRequest(id: id, params: params)
         default:
-            if provider.providerID == .antigravity {
-                emitQuietSemanticUncertaintyIfCurrent(params: params)
-            }
             do {
                 try sendJSONLine([
                     "jsonrpc": "2.0",
@@ -278,11 +302,8 @@ extension ACPAgentSessionController {
     }
 
     func handleNotification(method: String, params: [String: Any], inboundSequence: UInt64) {
-        guard antigravityHeadlessTools?.violation == nil else { return }
-        guard method == "session/update" else {
-            emitQuietSemanticUncertaintyIfCurrent(params: params)
-            return
-        }
+        guard antigravityHeadlessTools?.violation == nil, idleRetirement.admitWork() else { return }
+        guard method == "session/update" else { return }
         #if DEBUG
             captureRawACPEvent(
                 kind: "session.update.params",
@@ -298,7 +319,6 @@ extension ACPAgentSessionController {
             {
                 antigravityToolInventoryUncertain = true
             }
-            emitQuietSemanticUncertaintyIfCurrent(params: params)
             return
         }
         let sessionID = (params["sessionId"] as? String) ?? sessionID ?? ""
@@ -328,21 +348,11 @@ extension ACPAgentSessionController {
             handleProtocolViolation(violation)
             return
         }
-        let neutralAntigravityUpdate = provider.providerID == .antigravity
-            && !antigravityToolUpdate && isAntigravityNeutralRawUpdate(update, incomingSessionID: params["sessionId"] as? String)
-        if provider.providerID == .antigravity, !antigravityToolUpdate, !neutralAntigravityUpdate {
-            emitQuietSemanticUncertaintyIfCurrent(params: params)
-        }
         if update["sessionUpdate"] as? String == "config_option_update",
            provider.providerID != .antigravity || update["toolCallId"] == nil
         {
-            if provider.providerID == .antigravity, !neutralAntigravityUpdate {
-                if antigravityToolUpdate || suppressSessionLoadReplayUpdates {
-                    antigravityToolInventoryUncertain = true
-                }
-                if antigravityToolUpdate {
-                    emitQuietSemanticUncertaintyIfCurrent(params: params)
-                }
+            if provider.providerID == .antigravity, antigravityToolUpdate {
+                antigravityToolInventoryUncertain = true
             }
             handleConfigOptionUpdateNotification(
                 paramsSessionID: params["sessionId"] as? String,
@@ -352,8 +362,6 @@ extension ACPAgentSessionController {
             return
         }
 
-        // Administrative metadata has its own session/retirement fences and may arrive while
-        // bootstrap has not installed sessionID yet. Quiet semantic ingress must not discard it.
         if provider.providerID == .devin,
            let currentSession = self.sessionID,
            let incomingSession = params["sessionId"] as? String, incomingSession != currentSession { return }
@@ -361,18 +369,7 @@ extension ACPAgentSessionController {
         if antigravityToolUpdate {
             noteAntigravityToolInventory(update, incomingSessionID: params["sessionId"] as? String)
         }
-        let suppressReplay = shouldSuppressSessionLoadReplayUpdate(update)
-            || (
-                provider.providerID == .antigravity && suppressSessionLoadReplayUpdates
-                    && update["sessionUpdate"] as? String == "current_mode_update"
-                    && neutralAntigravityUpdate
-            )
-        if provider.providerID == .antigravity, suppressSessionLoadReplayUpdates, !suppressReplay {
-            // Configuration updates were handled above. An unclassifiable replay may be an
-            // incomplete tool update, so dropping it cannot establish an empty inventory.
-            antigravityToolInventoryUncertain = true
-        }
-        if suppressReplay {
+        if shouldSuppressSessionLoadReplayUpdate(update) {
             #if DEBUG
                 captureRawACPEvent(
                     kind: "session.update.suppressed",
@@ -418,25 +415,7 @@ extension ACPAgentSessionController {
             if retiredOpenCodePromptKey != nil { return }
             updateOpenCodePromptLimit(from: update)
         }
-        var normalizedEvents = provider.normalizeSessionUpdate(update, sessionID: sessionID)
-        if antigravityToolUpdate, activePromptTurnID != nil,
-           !normalizedEvents.contains(where: { event in
-               guard case let .stream(result) = event else { return false }
-               return result.type == "tool_call" || result.type == "tool_result"
-           })
-        {
-            // Every raw tool update vetoes zero-tool qualification, even if normalization drops it.
-            normalizedEvents.insert(.stream(AIStreamResult(type: "event", text: nil)), at: 0)
-        }
-        if provider.providerID == .antigravity, activePromptTurnID != nil, !antigravityToolUpdate,
-           params["sessionId"] as? String == self.sessionID,
-           update["sessionUpdate"] as? String == "session_info_update",
-           normalizedEvents.count == 1, case var .stream(result) = normalizedEvents[0], result.type == "status"
-        {
-            // An attributed session title update is administrative, not a new task or tool.
-            result.antigravityQuietEvidence = .sessionInfo
-            normalizedEvents[0] = .stream(result)
-        }
+        let normalizedEvents = provider.normalizeSessionUpdate(update, sessionID: sessionID)
         #if DEBUG
             captureNormalizedACPEvents(normalizedEvents, sessionID: sessionID, sourceUpdate: update)
         #endif
@@ -456,69 +435,14 @@ extension ACPAgentSessionController {
         ["toolCallId", "toolCall", "toolName", "rawInput", "rawOutput", "args", "isError", "status"].contains { update[$0] != nil }
     }
 
-    private func isAntigravityNeutralRawUpdate(_ update: [String: Any], incomingSessionID: String?) -> Bool {
-        let loadingSessionID: String? = if suppressSessionLoadReplayUpdates, case let .load(existingSessionID) = sessionConfiguration.mode {
-            existingSessionID
-        } else {
-            nil
-        }
-        guard let expectedSessionID = sessionID ?? loadingSessionID, incomingSessionID == expectedSessionID,
-              !hasAntigravityToolFields(update), let kind = update["sessionUpdate"] as? String else { return false }
-        switch kind {
-        case "agent_message_chunk", "agent_thought_chunk":
-            return update.keys.allSatisfy { ["sessionUpdate", "content", "messageId", "messageID"].contains($0) }
-                && ACPRuntimeEventParsing.isCompleteTextContent(update["content"])
-                && (update["messageId"] == nil || update["messageId"] is String)
-                && (update["messageID"] == nil || update["messageID"] is String)
-        case "current_mode_update":
-            return suppressSessionLoadReplayUpdates && update.keys.allSatisfy { ["sessionUpdate", "currentModeId"].contains($0) }
-                && (update["currentModeId"] as? String)?.isEmpty == false
-        case "session_info_update":
-            return update.keys.allSatisfy { ["sessionUpdate", "title", "updatedAt"].contains($0) }
-                && (update["title"] == nil || update["title"] is String)
-                && (update["updatedAt"] == nil || update["updatedAt"] is String)
-        case "available_commands_update":
-            return update.keys.allSatisfy { ["sessionUpdate", "availableCommands"].contains($0) }
-                && (update["availableCommands"] as? [[String: Any]])?.allSatisfy {
-                    $0["name"] is String && $0["description"] is String
-                } == true
-        case "usage_update":
-            return update.keys.allSatisfy { ["sessionUpdate", "used", "size", "cost"].contains($0) }
-                && (update["used"] != nil || update["size"] != nil || update["cost"] != nil)
-                && (update["used"] == nil || update["used"] is Int)
-                && (update["size"] == nil || update["size"] is Int)
-                && (update["cost"] == nil || update["cost"] is NSNumber || (update["cost"] as? [String: Any])?["amount"] is NSNumber)
-        case "config_option_update":
-            guard update.keys.allSatisfy({ ["sessionUpdate", "configOptions"].contains($0) }),
-                  let options = update["configOptions"] as? [[String: Any]] else { return false }
-            if case .malformed = parseModernModeSnapshot(fromConfigOptions: options) {
-                return false
-            }
-            return true
-        default:
-            return false
-        }
-    }
-
     private func noteAntigravityToolInventory(_ update: [String: Any], incomingSessionID: String?) {
-        let status = update["status"] as? String
-        // session/load already names its target, even before bootstrap publishes the live ID.
-        // Preserve the live identity fence for configuration and other session-scoped events.
-        let loadingSessionID: String? = if suppressSessionLoadReplayUpdates, case let .load(existingSessionID) = sessionConfiguration.mode {
-            existingSessionID
-        } else {
-            nil
-        }
-        guard let inventorySessionID = sessionID ?? loadingSessionID else {
+        // Same case-insensitive match as the Antigravity tool policy.
+        let status = (update["status"] as? String)?.lowercased()
+        guard let sessionID else {
             antigravityToolInventoryUncertain = true
             return
         }
-        if let incomingSessionID, incomingSessionID != inventorySessionID {
-            if loadingSessionID != nil {
-                antigravityToolInventoryUncertain = true
-            }
-            return
-        }
+        if let incomingSessionID, incomingSessionID != sessionID { return }
         guard incomingSessionID != nil, let id = update["toolCallId"] as? String,
               ["tool_call", "tool_call_update"].contains(update["sessionUpdate"] as? String ?? ""),
               !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -541,16 +465,6 @@ extension ACPAgentSessionController {
                 antigravityToolInventoryUncertain = true
             }
         }
-    }
-
-    private func emitQuietSemanticUncertaintyIfCurrent(params: [String: Any]) {
-        guard provider.providerID == .devin || provider.providerID == .antigravity,
-              activePromptTurnID != nil,
-              !suppressSessionLoadReplayUpdates else { return }
-        if provider.providerID == .devin, let incomingSession = params["sessionId"] as? String, incomingSession != sessionID {
-            return
-        }
-        emit(.stream(AIStreamResult(type: "event", text: nil)))
     }
 
     /// Replaces the advertised command list for the notification's own session. An update without a
@@ -609,6 +523,7 @@ extension ACPAgentSessionController {
     }
 
     func handlePermissionRequest(id: JSONRPCID, params: [String: Any]) {
+        guard idleRetirement.admitWork() else { return }
         switch state {
         case .failed, .closing, .closed:
             return
@@ -616,8 +531,6 @@ extension ACPAgentSessionController {
             break
         }
         if provider.providerID == .antigravity {
-            // Permission handling can return before producing an approval event.
-            emitQuietSemanticUncertaintyIfCurrent(params: params)
             if var toolCall = params["toolCall"] as? [String: Any] {
                 toolCall["sessionUpdate"] = "tool_call"
                 noteAntigravityToolInventory(toolCall, incomingSessionID: params["sessionId"] as? String)
@@ -733,7 +646,7 @@ extension ACPAgentSessionController {
     }
 
     func handleProcessExit(_ exitCode: Int32, timedOut: Bool) async {
-        await oracleRequestContext?.heartbeat?.stop()
+        guard process != nil else { return }
         if state != .closing, state != .closed, let stderrConsumerTask {
             // Process termination can overtake the final pipe data. Drain through the
             // existing reader, but do not hang if a descendant inherited the stderr FD.
@@ -750,10 +663,7 @@ extension ACPAgentSessionController {
             drain.cancel()
             timeout.cancel()
         }
-        guard state != .closing, state != .closed else {
-            finishEventsIfNeeded()
-            return
-        }
+        guard process != nil, state != .closing, state != .closed else { return }
 
         // EOF may be held open by a descendant even though the exited process's
         // final unterminated diagnostic is already buffered by our reader.
@@ -773,21 +683,12 @@ extension ACPAgentSessionController {
         let failure: ControllerError = lastStderrPreview != nil
             ? .requestFailed(message)
             : .transportClosed
-        failAllPromptSettlementWaiters(with: failure)
-        failPendingRequests(with: failure)
-        promptImagesSupported = false
         state = .failed
-        await clearExpectedAgentPIDIfNeeded()
-        await cleanupLaunchArtifacts()
-        finishEventsIfNeeded()
+        await retireProcess(failure: failure).value
     }
 
     func handleProcessWaitFailure(_ error: Error) async {
-        await oracleRequestContext?.heartbeat?.stop()
-        guard state != .closing, state != .closed else {
-            finishEventsIfNeeded()
-            return
-        }
+        guard process != nil, state != .closing, state != .closed else { return }
 
         let message = "ACP process termination observation failed: \(error.localizedDescription)"
         if state == .promptRunning || !didEmitTerminal {
@@ -795,20 +696,22 @@ extension ACPAgentSessionController {
             emitTerminal(state: .failed, errorText: message)
         }
 
-        failAllPromptSettlementWaiters(with: ControllerError.transportClosed)
-        failPendingRequests(with: ControllerError.transportClosed)
-        promptImagesSupported = false
         state = .failed
-        await clearExpectedAgentPIDIfNeeded()
-        await cleanupLaunchArtifacts()
-        finishEventsIfNeeded()
+        await retireProcess().value
     }
 
     func registerExpectedAgentPIDIfNeeded(_ pid: pid_t) async {
         guard let clientName = mcpClientNameHint else { return }
-        await host.registerExpectedAgentPID(pid, clientName: clientName, runID: expectedMCPRunID)
-        registeredExpectedAgentPID = pid
-        log("Registered expected MCP parent PID \(pid) for \(clientName) runID=\(expectedMCPRunID?.uuidString ?? "nil")")
+        // Retirement can start during host registration. Clear only after the host
+        // has actually installed the PID, even if shutdown wins the race.
+        let registration = Task {
+            await host.registerExpectedAgentPID(pid, clientName: clientName, runID: expectedMCPRunID)
+            registeredExpectedAgentPID = pid
+            log("Registered expected MCP parent PID \(pid) for \(clientName) runID=\(expectedMCPRunID?.uuidString ?? "nil")")
+        }
+        expectedPIDRegistration = registration
+        await registration.value
+        expectedPIDRegistration = nil
     }
 
     func clearExpectedAgentPIDIfNeeded() async {
@@ -831,7 +734,11 @@ extension ACPAgentSessionController {
             }
             do {
                 suppressSessionLoadReplayUpdates = true
-                defer { suppressSessionLoadReplayUpdates = false }
+                defer {
+                    suppressSessionLoadReplayUpdates = false
+                    // Replayed calls ran in an earlier process and may never report an end.
+                    resetAntigravityToolInventory()
+                }
                 beginOpeningSessionConfiguration()
                 log("Starting ACP session/load mcpServers=\(sessionConfiguration.mcpServers.count)")
                 diagnose(.phaseStarted("session/load"))
@@ -863,9 +770,6 @@ extension ACPAgentSessionController {
                 suppressSessionLoadReplayUpdates = false
                 log("ACP session/load failed for \(existingSessionID): \(error.localizedDescription)")
                 if shouldFallbackToNewSessionAfterLoadFailure(error, existingSessionID: existingSessionID) {
-                    // The failed load and fresh session are different inventory authorities.
-                    antigravityOpenToolIDs.removeAll()
-                    antigravityToolInventoryUncertain = false
                     fallbackResumeSessionIDForPromptClearing = existingSessionID
                     log("Falling back to ACP session/new after missing \(provider.providerID.rawValue) session \(existingSessionID)")
                     diagnose(.info("ACP session/load could not find \(provider.providerID.rawValue) session \(existingSessionID); opening a fresh session."))
@@ -1126,14 +1030,11 @@ extension ACPAgentSessionController {
     }
 
     func handleProtocolViolation(_ message: String) {
+        guard state != .closing, state != .closed, processRetirementTask == nil else { return }
         emit(.stream(AIStreamResult(type: "error", text: message)))
-        failPendingRequests(with: ControllerError.protocolViolation(message))
-        if state == .promptRunning {
-            emitTerminal(state: .failed, errorText: message)
-        }
-        if state != .closing, state != .closed {
-            state = .failed
-        }
+        emitTerminal(state: .failed, errorText: message)
+        state = .failed
+        retireProcess(failure: .protocolViolation(message))
     }
 
     func requestTimeoutInterval(for method: String) -> TimeInterval? {

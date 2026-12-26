@@ -3,7 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
-import RepoPromptDomainRuntime
+@testable import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
@@ -11,12 +11,12 @@ import XCTest
 
 @MainActor
 final class AgentSessionPinOrderTests: XCTestCase {
-    func testExplicitPinnedOrderPrecedesLegacyActivityOrder() {
+    func testExplicitPinRanksPrecedeAlphabeticalPins() {
         let now = Date(timeIntervalSince1970: 1000)
-        let legacyNew = tab("Legacy new", modified: now, pinned: true)
-        let legacyOld = tab("Legacy old", modified: now.addingTimeInterval(-100), pinned: true)
-        let manualSecond = tab("Manual second", modified: now.addingTimeInterval(-200), pinned: true, order: 1)
-        let manualFirst = tab("Manual first", modified: now.addingTimeInterval(-300), pinned: true, order: 0)
+        let legacyNew = tab("Build 10", modified: now, pinned: true)
+        let legacyOld = tab("build 2", modified: now.addingTimeInterval(-100), pinned: true)
+        let manualSecond = tab("Alpha", modified: now.addingTimeInterval(-200), pinned: true, order: 1)
+        let manualFirst = tab("Zulu", modified: now.addingTimeInterval(-300), pinned: true, order: 0)
         let unpinned = tab("Unpinned", modified: now.addingTimeInterval(100), pinned: false)
         let tabs = [legacyNew, legacyOld, manualSecond, manualFirst, unpinned]
         let rows = AgentModeSidebarSessionBuilder(
@@ -31,7 +31,7 @@ final class AgentSessionPinOrderTests: XCTestCase {
         ).build()
 
         XCTAssertEqual(rows.map(\.title), [
-            "Manual first", "Manual second", "Legacy new", "Legacy old", "Unpinned"
+            "Zulu", "Alpha", "build 2", "Build 10", "Unpinned"
         ])
     }
 
@@ -207,7 +207,7 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         )
     }
 
-    func testManualAndLegacyPinsKeepPinRulesWithBaselineOrdinalWithinPeers() {
+    func testManualAndAlphabeticalPinsIgnoreActivityAndRestoreOrdinals() {
         let tabs = [
             tab(5, modified: -4320, pinned: true, order: 1),
             tab(6, modified: -7200, pinned: true, order: 0),
@@ -215,28 +215,54 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
             tab(8, modified: -1440, pinned: true),
             tab(9, modified: 0)
         ]
-        let newerT8 = [entry(8, interaction: 0)]
-        assertProjection(
-            "settled legacy recency reorders",
-            build(tabs, entries: newerT8),
-            rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;8/108/-/0/0/0/-;7/107/-/0/-60/-/-;9/109/-/0/0/-/-",
-            groups: "6:previous:6;5:previous:5;8:today:8;7:today:7;9:today:9",
-            sections: "6:previous:6,5;8:today:8,7,9"
-        )
         let baseline = makeBaseline(tabs)
-        assertProjection(
-            "baseline legacy pins keep captured ordinal and bucket",
-            build(tabs, entries: newerT8, baseline: baseline),
-            rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;7/107/-/0/-60/-/-;8/108/-/0/0/0/-;9/109/-/0/0/-/-",
-            groups: "6:previous:6;5:previous:5;7:today:7;8:yesterday:8;9:today:9",
-            sections: "6:previous:6,5;7:today:7;8:yesterday:8;9:today:9"
-        )
-        // An uncovered pinned row stays in its pin group, after covered legacy peers.
-        let withNewPin = tabs + [tab(10, modified: 0, pinned: true)]
+        let entries = [entry(7, interaction: -60), entry(8, interaction: 0)]
+        for state in [baseline, nil] {
+            assertProjection(
+                state == nil ? "settled pins" : "restoring pins",
+                build(tabs, entries: entries, baseline: state),
+                rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;7/107/-/0/-60/-60/-;8/108/-/0/0/0/-;9/109/-/0/0/-/-",
+                groups: "6:pinned:6;5:pinned:5;7:pinned:7;8:pinned:8;9:today:9",
+                sections: "6:pinned:6,5,7,8;9:today:9"
+            )
+        }
+        var newPin = tab(10, modified: -7200, pinned: true)
+        newPin.name = "Notes"
+        let expanded = tabs + [newPin]
         XCTAssertEqual(
-            build(withNewPin, baseline: baseline).map { label($0.id) },
-            ["6", "5", "7", "8", "10", "9"]
+            build(expanded, baseline: baseline).map { label($0.id) },
+            ["6", "5", "7", "8", "10", "9"], "Both blank tabs display New Chat before Notes"
         )
+        XCTAssertEqual(
+            build(expanded, entries: entries, baseline: baseline).map { label($0.id) },
+            ["6", "5", "10", "7", "8", "9"], "Notes precedes the restored titles T7 and T8"
+        )
+    }
+
+    func testPinnedRootsShareOneAlphabeticalSectionAboveDatedThreads() {
+        var tabs = [
+            tab(1, modified: 0, pinned: true), tab(2, modified: -4320, pinned: true),
+            tab(3, modified: -60, pinned: true), tab(4, modified: -1440, pinned: true),
+            tab(5, modified: 0, pinned: true), tab(6, modified: -10),
+            tab(7, modified: -30), tab(8, modified: -4320), tab(9, modified: -2880, pinned: true)
+        ]
+        let names = ["Willow", "Harbor", "Violet", "river", "Apple", "Child", "Today row", "Old row", "Berry"]
+        for index in tabs.indices {
+            tabs[index].name = names[index]
+        }
+        let children = [
+            entry(5, interaction: 0, parent: 101), entry(6, interaction: -10, parent: 102),
+            entry(9, interaction: -2880, parent: 108)
+        ]
+        let rows = build(tabs, entries: children)
+        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
+            for: rows, collapsedGroups: [], now: day, calendar: calendar
+        )
+        XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Today", "Previous"])
+        XCTAssertEqual(rendered.map(\.session.title), [
+            "Harbor", "Child", "river", "Violet", "Willow", "Apple", "Today row", "Old row", "Berry"
+        ])
+        XCTAssertEqual(rendered.map(\.session.depth), [0, 1, 0, 0, 0, 1, 0, 0, 1])
     }
 
     func testParentChildArrivalPermutationsStayFlatUntilReleaseThenThread() {
@@ -1056,3 +1082,104 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         )
     }
 }
+
+#if DEBUG
+    final class AgentHostExecutionLineageTests: XCTestCase {
+        override func setUp() {
+            super.setUp()
+            DomainContextCacheDiagnosticsForTesting.reset()
+        }
+
+        override func tearDown() {
+            DomainContextCacheDiagnosticsForTesting.reset()
+            super.tearDown()
+        }
+
+        func testExecutionLineageAvoidsContextPayloadExtractionAndFailsClosed() throws {
+            let workspaceID = UUID()
+            let tabIDs = [UUID(), UUID(), UUID()]
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("lineage-\(workspaceID).json")
+
+            func makeDocument(color: String?, prompt0: String) throws -> DomainWorkspaceDocument {
+                let tabs: [[String: Any]] = tabIDs.enumerated().map { index, id in
+                    [
+                        "id": id.uuidString,
+                        "name": "Tab \(index)",
+                        "promptText": index == 0 ? prompt0 : "unchanged-\(index)"
+                    ]
+                }
+                var payload: [String: Any] = [
+                    "id": workspaceID.uuidString,
+                    "name": "Lineage Workspace",
+                    "repoPaths": ["/Users/dev/repo"],
+                    "composeTabs": tabs
+                ]
+                if let color { payload["color"] = color }
+                let bytes = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+                return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL)
+            }
+
+            func makeSnapshot(
+                document: DomainWorkspaceDocument,
+                workingRevision: UInt64,
+                executionRevision: UInt64,
+                workspaceHealth: DomainAuthorityHealth = .writable,
+                removedContextIndex: Int? = nil
+            ) -> DomainWorkspaceSnapshot {
+                let revisions = DomainRevisionState(workingRevision: workingRevision, savedRevision: 1, dirtyRevision: nil)
+                let contexts = document.metadata.contexts.enumerated().map { index, metadata in
+                    DomainContextSnapshot(
+                        metadata: metadata,
+                        revisions: revisions,
+                        health: removedContextIndex == index ? .removed : workspaceHealth
+                    )
+                }
+                return DomainWorkspaceSnapshot(
+                    document: document,
+                    revisions: revisions,
+                    executionRevision: executionRevision,
+                    health: workspaceHealth,
+                    contexts: contexts
+                )
+            }
+
+            let baseDoc1 = try makeDocument(color: "blue", prompt0: "prompt-v1")
+            let baseDoc2 = try makeDocument(color: "blue", prompt0: "prompt-v1")
+            let presentationDoc = try makeDocument(color: "green", prompt0: "prompt-v1")
+            let editedDoc = try makeDocument(color: "blue", prompt0: "prompt-v2")
+
+            let baseline = makeSnapshot(document: baseDoc1, workingRevision: 2, executionRevision: 2)
+            let identicalCopy = makeSnapshot(document: baseDoc2, workingRevision: 2, executionRevision: 2)
+            let presentationOnly = makeSnapshot(document: presentationDoc, workingRevision: 3, executionRevision: 2)
+            let revertedAfterEdit = makeSnapshot(document: baseDoc2, workingRevision: 4, executionRevision: 3)
+            let regressedRevision = makeSnapshot(document: baseDoc2, workingRevision: 1, executionRevision: 2)
+            let changedContentSameExecRev = makeSnapshot(document: editedDoc, workingRevision: 3, executionRevision: 2)
+            let removedWorkspace = makeSnapshot(
+                document: baseDoc1, workingRevision: 2, executionRevision: 2, workspaceHealth: .removed
+            )
+            let removedContext = makeSnapshot(
+                document: baseDoc1, workingRevision: 2, executionRevision: 2, removedContextIndex: 1
+            )
+
+            // 1. Identical independently decoded snapshots stay in lineage without extracting context payloads.
+            XCTAssertTrue(identicalCopy.isInSameExecutionLineage(as: baseline))
+            // 2. Presentation-only edits (color change) stay in lineage without extracting context payloads.
+            XCTAssertTrue(presentationOnly.isInSameExecutionLineage(as: baseline))
+            let stats = DomainContextCacheDiagnosticsForTesting.stats()
+            XCTAssertEqual(stats.payloadExtractions, 0)
+            XCTAssertEqual(stats.digestTableExtractions, 0)
+
+            // 3. Removed workspace or removed context MUST fail closed even when compared to itself.
+            XCTAssertFalse(removedWorkspace.isInSameExecutionLineage(as: removedWorkspace))
+            XCTAssertFalse(removedContext.isInSameExecutionLineage(as: removedContext))
+
+            // 4. Edit-then-revert (same bytes, advanced executionRevision) MUST fail closed.
+            XCTAssertFalse(revertedAfterEdit.isInSameExecutionLineage(as: baseline))
+
+            // 5. Regressed workingRevision or changed execution content MUST fail closed.
+            XCTAssertFalse(regressedRevision.isInSameExecutionLineage(as: baseline))
+            XCTAssertFalse(changedContentSameExecRev.isInSameExecutionLineage(as: baseline))
+        }
+    }
+#endif

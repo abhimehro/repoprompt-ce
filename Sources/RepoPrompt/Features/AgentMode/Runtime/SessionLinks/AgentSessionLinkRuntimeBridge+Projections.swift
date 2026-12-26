@@ -1,4 +1,3 @@
-import AppKit
 import Combine
 import Foundation
 import RepoPromptACPProviders
@@ -8,6 +7,33 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptSettingsCore
+
+/// One endpoint's refreshed projections: the Oversee rows the user sees and the inventory the
+/// observing agent may be told about. Built together from one authority read so the two can never
+/// be sourced from different membership snapshots.
+private struct EndpointProjection {
+    let props: AgentMonitorPillProps
+    let promptInventory: AgentSessionLinkPromptInventory
+    /// Present for every observer that currently holds — or has just stopped holding — a
+    /// collectable direct outbound link.
+    let passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?
+
+    /// Publish the pair only if the same endpoint still owns this projection.
+    @MainActor
+    func publish(
+        to endpoint: DomainAgentSessionLinkEndpointIdentity,
+        through host: any AgentSessionLinkEndpointQueryHost & AgentSessionLinkPublicationHost
+    ) -> Bool {
+        guard host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil else { return false }
+        host.agentSessionLinkPublishProjection(props, to: endpoint)
+        // Membership holds and inventory revisions remain the publication fence.
+        host.agentSessionLinkPublishPromptInventory(promptInventory, to: endpoint)
+        if let passiveNotices {
+            host.agentSessionLinkPublishPassiveStatusNotices(passiveNotices, to: endpoint)
+        }
+        return true
+    }
+}
 
 @MainActor
 extension AgentSessionLinkRuntimeBridge {
@@ -101,29 +127,18 @@ extension AgentSessionLinkRuntimeBridge {
 
         let snapshot = host.agentSessionLinkObservationSnapshot(for: candidate)
         observeActivity(snapshot.lastActivityAt, for: endpoint)
-        let facts = host.agentSessionLinkRunFacts(for: candidate, capturedStatus: snapshot.status)
-        // An initial unknown pair adds no proof to an already seeded public snapshot. Preserve the
-        // upstream no-op behavior of unrelated/default-unknown hosts and temporarily unreadable tabs.
-        if chain.scheduledFrame == nil, facts == nil, lastPublishedSnapshotBySession[sessionID] == snapshot { return }
-        // Deduplicate the pair. Private settlement advancement is not public activity/readiness.
-        guard chain.scheduledFrame?.snapshot != snapshot || chain.scheduledFrame?.runFacts != facts else { return }
-        let previousSnapshot = lastPublishedSnapshotBySession[sessionID]
-        let publicChanged = previousSnapshot?.hasSamePublishedState(as: snapshot) != true
+        let supplementalNeedsUser = host.agentSessionLinkSupplementalNeedsUser(for: candidate)
+        if chain.scheduledFrame == nil, supplementalNeedsUser == nil, lastPublishedSnapshotBySession[sessionID] == snapshot { return }
+        guard chain.scheduledFrame?.snapshot != snapshot || chain.scheduledFrame?.supplementalNeedsUser != supplementalNeedsUser else { return }
         lastPublishedSnapshotBySession[sessionID] = snapshot
-        let readOnlyBlocker = AgentSessionLinkDeliveryReadiness.BlockReason.targetSubscriptionReadOnly.rawValue
-        let becameReadOnly = snapshot.board.sendBlockers.contains(readOnlyBlocker)
-            && previousSnapshot?.board.sendBlockers.contains(readOnlyBlocker) != true
-        if publicChanged, snapshot.idleForSend || becameReadOnly {
-            notePendingSendReadiness(forTargetSession: sessionID)
-        }
         let sequence = allocateSourcePublicationSequence(for: sessionID)
-        let frame = TargetPublicationFrame(endpoint: endpoint, sourceSequence: sequence, snapshot: snapshot, runFacts: facts)
+        let frame = TargetPublicationFrame(endpoint: endpoint, sourceSequence: sequence, snapshot: snapshot, supplementalNeedsUser: supplementalNeedsUser)
         chain.scheduledFrame = frame
         let previous = chain.tail
         chain.tail = Task { [weak self, weak chain, weak host, authority] in
             await previous?.value
             let result = await authority.publishTargetSnapshot(
-                endpoint: endpoint, snapshot: snapshot, sourcePublicationSequence: sequence, runFacts: facts
+                endpoint: endpoint, snapshot: snapshot, sourcePublicationSequence: sequence, supplementalNeedsUser: supplementalNeedsUser
             )
             #if DEBUG
                 await self?.test_afterTargetPublicationAcceptance?(sequence)
@@ -142,7 +157,7 @@ extension AgentSessionLinkRuntimeBridge {
                 break
             default: return
             }
-            // Private run facts and census availability lack an authority event. Reuse the existing directional
+            // Private wait evidence and census availability lack an authority event. Reuse the existing directional
             // inbound query and coalescer. Its inherited O(links) scans are measured, not optimized.
             #if DEBUG
                 let fanoutStart = test_onFactsFanout.map { _ in ContinuousClock.now }
@@ -269,14 +284,7 @@ extension AgentSessionLinkRuntimeBridge {
             )
             guard !isFrozenForTermination, self.host === host else { return }
             // An obsolete observer pair cannot discard the other observers in this scoped pass.
-            guard let projection else { continue }
-            guard host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil else { continue }
-            host.agentSessionLinkPublishProjection(projection.props, to: endpoint)
-            // Membership holds and inventory revisions remain the publication fence.
-            host.agentSessionLinkPublishPromptInventory(projection.promptInventory, to: endpoint)
-            if let passiveNotices = projection.passiveNotices {
-                host.agentSessionLinkPublishPassiveStatusNotices(passiveNotices, to: endpoint)
-            }
+            guard let projection, projection.publish(to: endpoint, through: host) else { continue }
             if snapshot.endpoints.contains(endpoint) {
                 projectedEndpoints.insert(endpoint)
             } else {
@@ -293,7 +301,6 @@ extension AgentSessionLinkRuntimeBridge {
         if scope.isFull {
             let live = Set(fullCandidates.map(\.domainEndpoint))
             projectedEndpoints.formIntersection(live)
-            await reconcilePendingSends()
         }
     }
 
@@ -414,17 +421,6 @@ extension AgentSessionLinkRuntimeBridge {
             targetIneligibleReason: targetReason,
             observerIneligibleReason: AgentSessionLinkEndpointEligibility.addDisabledReason(candidate.eligibilityInput, roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring)
         )
-    }
-
-    /// One endpoint's refreshed projections: the Oversee rows the user sees and the inventory the
-    /// observing agent may be told about. Built together from one authority read so the two can never
-    /// be sourced from different membership snapshots.
-    private struct EndpointProjection {
-        let props: AgentMonitorPillProps
-        let promptInventory: AgentSessionLinkPromptInventory
-        /// Present for every observer that currently holds — or has just stopped holding — a
-        /// collectable direct outbound link.
-        let passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?
     }
 
     private func makeProjection(
@@ -633,7 +629,7 @@ extension AgentSessionLinkRuntimeBridge {
                     idleSince: observation.idleSince,
                     waitingOn: observation.waitingOn,
                     latestVisibleAssistantPreview: observation.latestVisibleAssistantPreview,
-                    runFacts: envelope.runFacts,
+                    supplementalNeedsUser: envelope.supplementalNeedsUser,
                     managedMetadata: item.capabilities.contains(.manage) ? .init(observation) : nil,
                     hasPendingInteraction: observation.hasPendingInteraction
                 ))
@@ -643,7 +639,6 @@ extension AgentSessionLinkRuntimeBridge {
                 generation: item.generation,
                 targetSessionID: item.targetSessionID,
                 targetEndpoint: targetEndpoint,
-                linkCreatedAt: item.createdAt,
                 displayName: item.displayName ?? target?.resolvedDisplayName
                     ?? candidatesBySessionID[item.targetSessionID]?.resolvedDisplayName
                     ?? AgentMonitorSessionIDFormatter.short(item.targetSessionID),

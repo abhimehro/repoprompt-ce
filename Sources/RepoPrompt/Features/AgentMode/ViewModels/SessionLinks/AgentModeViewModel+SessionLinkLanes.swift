@@ -47,10 +47,11 @@ extension AgentModeViewModel {
     private func agentSessionLinkLaneSessionIsQuiescent(_ session: TabSession) -> Bool {
         !session.runState.isActive
             && session.waitingPrompt == nil
-            && Self.pendingInteractionKind(for: session) == nil
+            && AgentSessionLinkObservationProjection.pendingInteractionKind(for: session) == nil
             && !session.isComposerSubmissionInFlight
             && !session.mcpFollowUpRunPending
             && !session.terminalCommitInProgress
+            && !session.hasPendingDirectSends
             && session.pendingInstructions.isEmpty
             && session.pendingACPSteeringInstructions.isEmpty
             && session.pendingClaudeSteeringInstructions.isEmpty

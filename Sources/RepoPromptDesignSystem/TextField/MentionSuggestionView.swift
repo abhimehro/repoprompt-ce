@@ -6,6 +6,7 @@
 //  Hosted inside the borderless SuggestionWindow via NSHostingView.
 //
 
+import Observation
 import SwiftUI
 
 // MARK: - Observable model bridging AppKit → SwiftUI
@@ -14,14 +15,15 @@ import SwiftUI
 /// system.  The AppKit window code writes to `suggestions` / `highlightedIndex`,
 /// and the SwiftUI `MentionSuggestionListView` reacts automatically.
 @MainActor
-final class MentionSuggestionListModel: ObservableObject {
-    @Published var suggestions: [MentionSuggestion] = []
-    @Published var highlightedIndex: Int = 0
-    @Published var visibleRowLimit: Int = 5
+@Observable
+final class MentionSuggestionListModel {
+    var suggestions: [MentionSuggestion] = []
+    var highlightedIndex: Int = 0
+    var visibleRowLimit: Int = 5
 
     /// Called when the user clicks a row. The overlay controller uses it to
     /// make that row the current keyboard selection.
-    var onRowClicked: ((Int) -> Void)?
+    @ObservationIgnored var onRowClicked: ((Int) -> Void)?
 }
 
 // MARK: - Row view
@@ -48,18 +50,36 @@ struct MentionSuggestionRowView: View {
                 .frame(width: 22, height: 22)
 
             // Text content
-            VStack(alignment: .leading, spacing: 1) {
-                Text(suggestion.displayName)
-                    .font(.system(size: FontScalePreset.current.rawValue))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                if let subtitle = suggestion.subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: max(FontScalePreset.current.rawValue - 3, 9)))
-                        .foregroundStyle(.secondary)
+            if suggestion.kind == .model {
+                HStack(spacing: 6) {
+                    Text(suggestion.displayName)
+                        .font(.system(size: FontScalePreset.current.rawValue))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .layoutPriority(1)
+
+                    if let subtitle = suggestion.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: max(FontScalePreset.current.rawValue - 1, 10)))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(suggestion.displayName)
+                        .font(.system(size: FontScalePreset.current.rawValue))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let subtitle = suggestion.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: max(FontScalePreset.current.rawValue - 3, 9)))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
 
@@ -88,10 +108,14 @@ struct MentionSuggestionRowView: View {
     // MARK: - Icon helpers
 
     private var iconName: String {
+        if let customIcon = suggestion.iconSystemName, !customIcon.isEmpty {
+            return customIcon
+        }
         switch suggestion.kind {
-        case .folder: "folder.fill"
-        case .file: "doc.text.fill"
-        case .skill: "terminal"
+        case .folder: return "folder.fill"
+        case .file: return "doc.text.fill"
+        case .skill: return "terminal"
+        case .model: return "sparkles"
         }
     }
 
@@ -100,6 +124,7 @@ struct MentionSuggestionRowView: View {
         case .folder: .blue
         case .file: Color(.secondaryLabelColor)
         case .skill: Color(.secondaryLabelColor)
+        case .model: .accentColor
         }
     }
 }
@@ -107,7 +132,7 @@ struct MentionSuggestionRowView: View {
 // MARK: - List view
 
 struct MentionSuggestionListView: View {
-    @ObservedObject var model: MentionSuggestionListModel
+    let model: MentionSuggestionListModel
 
     var body: some View {
         if model.suggestions.isEmpty {

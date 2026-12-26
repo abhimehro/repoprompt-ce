@@ -56,20 +56,16 @@ func agentContextFileBrowseShouldTerminateForTargetChange(
 }
 
 struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
-    @ObservedObject var detailStore: AgentContextDrawerDetailStore
-    @ObservedObject var modelCoordinator: AgentSelectedFilesModelCoordinator
+    @Bindable var detailStore: AgentContextDrawerDetailStore
+    let modelCoordinator: AgentSelectedFilesModelCoordinator
     let exportContext: AgentContextExportViewContext
     let renderSnapshot: AgentContextExportRenderSnapshot
     let isSwitchBlankingRows: Bool
 
-    @ObservedObject var browseModel: AgentContextFileBrowseModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    @StateObject private var previewCoordinator = AgentSelectedFilePreviewLoadCoordinator()
+    let browseModel: AgentContextFileBrowseModel
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    @State private var previewCoordinator = AgentSelectedFilePreviewLoadCoordinator()
     @State private var browseEntryTask: Task<Void, Never>?
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     private var currentModel: AgentContextExportModel? {
         modelCoordinator.model
@@ -285,7 +281,7 @@ struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
             .onChange(of: browseModel.isActive) { _, isActive in
                 previewCoordinator.reconcileVisibleRows(isActive ? [] : previewVisibleRows)
             }
-            .onReceive(exportContext.promptManager.$codeMapsGloballyDisabled) { disabled in
+            .onChange(of: exportContext.promptManager.codeMapsGloballyDisabled, initial: true) { _, disabled in
                 browseModel.setCodeMapsGloballyDisabled(disabled)
             }
             .onChange(of: fileRows.count) { _, _ in adjustActiveSubtab() }

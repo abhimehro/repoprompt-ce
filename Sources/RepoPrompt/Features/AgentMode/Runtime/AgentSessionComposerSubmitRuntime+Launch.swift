@@ -63,7 +63,6 @@ extension AgentSessionComposerSubmitRuntime {
                     owner.stream.flushPendingAssistantDelta(session)
                 }
                 links.agentSelfCompactCancelForAcceptedLocalInput(session)
-                session.noteAcceptedTaskInput()
                 var row = request.row
                 row.sequenceIndex = session.nextSequenceIndex
                 let handover = request.providerSwitchPreparation?.accepting(row.id, session: session)
@@ -150,6 +149,7 @@ extension AgentSessionComposerSubmitRuntime {
                     releasedFiles = !imageIDs.isEmpty || !fileIDs.isEmpty
                 }
                 recordCanonicalInputAcceptance(request, row: row, session: session, host: host, links: links)
+                claim.cancellation.peerInput?.accepted()
                 // A transcript projection can normalize the published row. Dispatch owns
                 // the original payload now, so nothing reads back that representation.
                 owner.presentation.bindingChanged(session)
@@ -305,12 +305,12 @@ extension AgentSessionComposerSubmitRuntime {
                   session.pendingHandoffRevision == handoffRevision, receipt.command.isCurrent,
                   receipt.item.kind == .user, session.items.last == receipt.item,
                   let tail = session.transcript.turns.last, tail.retentionTier == .full,
-                  tail.conclusionActivityID == nil, tail.quietLocal == nil,
+                  tail.conclusionActivityID == nil,
                   tail.request == AgentTranscriptRequestAnchor(from: receipt.item) else { return false }
             // Import creates one empty span with the request, before any provider activity.
             guard let span = tail.responseSpans.first else { return true }
             return tail.responseSpans.count == 1 && span.activities.isEmpty && span.providerTurnID == nil
-                && span.quietLocal == nil && span.collapsedSummary == nil
+                && span.collapsedSummary == nil
         }
         guard !savedHandover || ownsUnsentTail() else { return false }
         // Preserve owed user data before row removal can synchronously notify a presenter.
@@ -318,13 +318,18 @@ extension AgentSessionComposerSubmitRuntime {
             && session.draftText == turn.draftText
         let draft = claim.cancellation.didRestoreDraft || originalDraftIsStillPresent
             ? "" : (claim.cancellation.takeOwedDraftForRecovery() ?? turn.draftText)
-        guard owner.drafts.restoreRejectedSubmission(
-            session: session, draftText: draft,
-            attachments: turn.attachments, taggedFiles: turn.taggedFiles,
-            workflow: turn.workflow, workflowMutationGeneration: turn.workflowMutationGeneration, message: message
-        ), canRemoveRow, owner.membership(of: session)?.identity == receipt.membership.identity,
-        session.sourceItemsRevision == receipt.expectedSourceRevision,
-        let index = session.items.firstIndex(of: receipt.item)
+        if let peer = claim.cancellation.peerInput {
+            peer.restore()
+        } else {
+            guard owner.drafts.restoreRejectedSubmission(
+                session: session, draftText: draft,
+                attachments: turn.attachments, taggedFiles: turn.taggedFiles,
+                workflow: turn.workflow, workflowMutationGeneration: turn.workflowMutationGeneration, message: message
+            ) else { return false }
+        }
+        guard canRemoveRow, owner.membership(of: session)?.identity == receipt.membership.identity,
+              session.sourceItemsRevision == receipt.expectedSourceRevision,
+              let index = session.items.firstIndex(of: receipt.item)
         else { return false }
         owner.turnTiming.rollbackAgentTurnUserAnchor(turn.anchorRollback, session: session)
         guard owner.membership(of: session)?.identity == receipt.membership.identity,

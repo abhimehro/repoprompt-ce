@@ -7,31 +7,43 @@
 
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 
 @MainActor
-final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
+@Observable
+final class AgentProviderPermissionsSettingsViewModel {
     /// Bumps on provider-native mutations or external secure-store changes so SwiftUI
     /// re-reads preference helpers, summaries, and controls snapshots.
-    @Published private(set) var revision: Int = 0
+    private(set) var revision: Int = 0
 
-    let defaults: UserDefaults
-    let bindingService: AgentModeProviderBindingService?
-    let securePermissions: AgentPermissionSecureStore?
-    let diagnostics: AgentPermissionStorageDiagnosticsViewModel
+    /// Summaries built off the main thread; secure-store reads can block on Keychain IPC.
+    private var loadedSummaries: (key: SummariesKey, values: [AgentPermissionCapabilitySummary])?
+    @ObservationIgnored private var latestSummariesRequest = 0
 
-    private let notificationCenter: NotificationCenter
-    private var cancellables: Set<AnyCancellable> = []
+    /// Restart identity for the view's refresh task.
+    struct SummariesKey: Equatable {
+        let revision: Int
+        let availability: AgentModelCatalog.AvailabilityContext
+    }
+
+    @ObservationIgnored let defaults: UserDefaults
+    @ObservationIgnored let bindingService: AgentModeProviderBindingService?
+    @ObservationIgnored let securePermissions: AgentPermissionSecureStore?
+    @ObservationIgnored let diagnostics: AgentPermissionStorageDiagnosticsViewModel
+
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private var cancellables: Set<AnyCancellable> = []
 
     /// Fired after each provider-native mutation. Production wiring calls
     /// `AgentModeViewModel.providerPreferenceDidChange(_:)` so active sessions refresh.
-    var onProviderPreferenceChanged: ((AgentProviderBindingID) -> Void)?
+    @ObservationIgnored var onProviderPreferenceChanged: ((AgentProviderBindingID) -> Void)?
     /// Specialised hook for Claude effort-level changes. When provided, setting the
     /// effort level delegates end-to-end to this closure so active Claude sessions pick
     /// up the new effort via the existing AgentModeViewModel scheduling path.
-    var onClaudeEffortLevelChanged: ((ClaudeCodeEffortLevel) -> Void)?
-    var claudeEffortLevelProvider: (() -> ClaudeCodeEffortLevel?)?
+    @ObservationIgnored var onClaudeEffortLevelChanged: ((ClaudeCodeEffortLevel) -> Void)?
+    @ObservationIgnored var claudeEffortLevelProvider: (() -> ClaudeCodeEffortLevel?)?
 
     init(
         defaults: UserDefaults = .standard,
@@ -86,14 +98,45 @@ final class AgentProviderPermissionsSettingsViewModel: ObservableObject {
         )
     }
 
-    func summaries(
-        availability: AgentModelCatalog.AvailabilityContext
-    ) -> [AgentPermissionCapabilitySummary] {
-        _ = revision
-        return AgentPermissionCapabilitySummaryBuilder(
-            defaults: defaults,
-            securePermissions: securePermissions
-        ).summaries(profile: .userConfigured, availability: availability)
+    func summariesKey(availability: AgentModelCatalog.AvailabilityContext) -> SummariesKey {
+        SummariesKey(revision: revision, availability: availability)
+    }
+
+    /// SwiftUI may evaluate the rows before the replacement task starts. Do not
+    /// offer controls for a disconnected provider or show an obsolete permission warning.
+    func cachedSummaries(availability: AgentModelCatalog.AvailabilityContext) -> [AgentPermissionCapabilitySummary]? {
+        guard let loadedSummaries, loadedSummaries.key == summariesKey(availability: availability) else { return nil }
+        return loadedSummaries.values
+    }
+
+    /// Always rebuilds: summaries also read `UserDefaults` values that other surfaces edit
+    /// without bumping `revision`, so a matching key does not prove the cache is current.
+    func refreshSummaries(availability: AgentModelCatalog.AvailabilityContext) async {
+        guard !Task.isCancelled else { return }
+        latestSummariesRequest &+= 1
+        let request = latestSummariesRequest
+        let key = summariesKey(availability: availability)
+
+        // `UserDefaults` is documented as thread-safe but is not marked `Sendable`.
+        nonisolated(unsafe) let defaults = defaults
+        let summaries: [AgentPermissionCapabilitySummary] = if let securePermissions {
+            await securePermissions.readOffMain { store in
+                AgentPermissionCapabilitySummaryBuilder(
+                    defaults: defaults,
+                    securePermissions: store
+                ).summaries(profile: .userConfigured, availability: availability)
+            }
+        } else {
+            AgentPermissionCapabilitySummaryBuilder(
+                defaults: defaults,
+                securePermissions: nil
+            ).summaries(profile: .userConfigured, availability: availability)
+        }
+
+        // `readOffMain` runs to completion even when the view's task is cancelled, so only
+        // the newest request may publish, and never values read before a later mutation.
+        guard !Task.isCancelled, request == latestSummariesRequest, revision == key.revision else { return }
+        loadedSummaries = (key, summaries)
     }
 
     func setPermissionLevel(_ id: AgentProviderPermissionLevelID) {

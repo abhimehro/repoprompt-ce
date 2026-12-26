@@ -58,9 +58,8 @@ package extension AgentSessionRunState {
     }
 }
 
-/// Who asked for a cancellation. Only an explicit user or managed Stop withdraws queued
-/// cross-session work, retracts auto-wake, or invalidates queued inbound sends; internal
-/// lifecycle cancellations (instruction timeout, attachment restart, teardown) do not.
+/// An explicit user or managed Stop cancels local queued work and retracts Auto-wake.
+/// Internal cancellations such as instruction timeouts and attachment restarts leave those intact.
 package enum AgentRunCancellationOrigin: Equatable {
     case explicitStop
     case internalLifecycle
@@ -172,7 +171,6 @@ package struct AgentRunTranscriptProjectionHooks {
 /// Named for the same reason its text-shaped sibling is: a tuple would let a call site keep
 /// compiling while silently ignoring the abort.
 package struct AgentSessionLinkDecoratedAgentMessage {
-    package var quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?
     package var dispatchContext: AgentSessionLinkDispatchContext?
     package let message: AgentMessage
     package let claim: AgentSessionLinkOutboundPromptClaim?
@@ -180,13 +178,11 @@ package struct AgentSessionLinkDecoratedAgentMessage {
     package let mustAbortDispatch: Bool
 
     package init(
-        quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?,
         dispatchContext: AgentSessionLinkDispatchContext?,
         message: AgentMessage,
         claim: AgentSessionLinkOutboundPromptClaim?,
         mustAbortDispatch: Bool
     ) {
-        self.quietMarkerProducerLifetime = quietMarkerProducerLifetime
         self.dispatchContext = dispatchContext
         self.message = message
         self.claim = claim
@@ -245,7 +241,7 @@ package struct AgentRunTerminalSettlementHooks {
         AgentTabSession,
         AgentRunTerminalCommitRevision,
         AgentRunTerminalPublicationResult,
-        @escaping @MainActor () -> Bool
+        @escaping AgentDispatchCondition
     ) -> Void
 
     package init(
@@ -266,7 +262,7 @@ package struct AgentRunTerminalSettlementHooks {
             AgentTabSession,
             AgentRunTerminalCommitRevision,
             AgentRunTerminalPublicationResult,
-            @escaping @MainActor () -> Bool
+            @escaping AgentDispatchCondition
         ) -> Void = { _, _, _, _ in }
     ) {
         self.prepareTerminalPublication = prepareTerminalPublication
@@ -381,164 +377,190 @@ package struct AgentRunCoreHooks {
 
     /// Binds the terminal settlement surface to the exact originating object.
     ///
-    /// The returned value retains that object directly and never re-resolves it through the tab dictionary.
+    /// The returned binding retains that object directly and never re-resolves it through the tab dictionary.
     @MainActor
     package func bindTerminalSession(
         _ session: AgentTabSession
-    ) -> AgentRunTerminalSessionBinding {
-        let tabID = session.tabID
-        let successorFence = AgentRunStartStopFence(session: session)
-        #if DEBUG
-            let observationFlush = session.test_flushQuietToolObservations
-            let observationCheck = session.test_quietToolObservationsAreComplete
-        #else
-            let observationFlush: (@MainActor () async -> Bool)? = nil
-            let observationCheck: @MainActor () -> Bool = { true }
-        #endif
-        return AgentRunTerminalSessionBinding(
-            tabID: tabID,
-            lifecycle: session.runLifecycle,
-            hooks: .init(
-                flushQuietToolObservations: observationFlush,
-                quietToolObservationsAreComplete: observationCheck,
-                sealQuietCheckIn: { owner, state, normal, successor in
-                    session.sealQuietCheckIn(owner: owner, terminalState: state, normal: normal, hasSuccessor: successor)
-                },
-                flushPendingAssistantDelta: {
-                    transcript.flushPendingAssistantDelta(session)
-                },
-                finalizeStreamingItems: {
-                    transcript.finalizeStreamingItems(session)
-                },
-                finalizePendingToolCalls: { terminalState in
-                    transcript.finalizePendingToolCalls(session, terminalState)
-                },
-                finalizeNonCodexTurnUsage: {
-                    usage.finalizeNonCodexTurnUsage(session, nil, nil, nil)
-                },
-                cancelPendingInteractions: { reviewReason in
-                    if session.hasOwnPendingQuietInteraction { session.noteAcceptedTaskInput() }
-                    interactions.cancelPendingQuestion(session)
-                    interactions.cancelPendingApproval(session)
-                    interactions.cancelPendingApplyEditsReview(session, reviewReason)
-                    interactions.cancelPendingWorktreeMergeReview(session, reviewReason)
-                },
-                finalizeAttachments: { reservationID, disposition in
-                    attachments.finalizeAttachmentsForTurn(session, reservationID, disposition)
-                },
-                setAgentRunInactive: {
-                    presentation.setAgentRunActive(session, false)
-                },
-                prepareTerminalPublication: {
-                    terminalSettlement.prepareTerminalPublication(session)
-                },
-                makeTerminalPublicationEnvelope: { ownership, terminalState, expectedRunID, failureReason in
-                    terminalSettlement.makeTerminalPublicationEnvelope(
-                        session,
-                        ownership,
-                        terminalState,
-                        expectedRunID,
-                        failureReason
-                    )
-                },
-                updateBindings: {
-                    bindingObservation.updateBindings(session)
-                },
-                notifyAgentTurnComplete: {
-                    presentation.notifyAgentTurnComplete(session)
-                },
-                notifyAgentTurnFailed: { errorText in
-                    presentation.notifyAgentTurnFailed(session, errorText)
-                },
-                scheduleSave: {
-                    persistence.scheduleSave(session)
-                },
-                publishTerminalCommit: { revision, successorKind in
-                    await interactions.drainPendingEffects(session)
-                    return await terminalSettlement.publishTerminalCommit(
-                        session,
-                        revision,
-                        successorKind
-                    )
-                },
-                permitsTerminalSuccessor: { revision, result in
-                    queuedWorkRecovery.isCurrentSessionBinding(session, successorFence)
-                        && successorFence.permitsTerminalSuccessor(of: session, revision: revision, publication: result)
-                },
-                startFollowUpRun: { instruction in
-                    continuation.startFollowUpRun(session, instruction)
-                },
-                onSelfCompactTerminalSettled: { revision, result, teardownSettled in
-                    terminalSettlement.onSelfCompactTerminalSettled(
-                        session, revision, result, teardownSettled
-                    )
-                }
-            ),
-            validatesOwnership: { ownership, expectedRunID in
-                session.isCurrentRunAttemptForCurrentBinding(
-                    ownership,
-                    expectedRunID: expectedRunID
-                )
-            },
-            providerDrainGeneration: {
-                session.providerTerminalDrainGeneration
-            },
-            terminalTurnID: {
-                session.items.last(where: { $0.kind == .user })?.id
-            },
-            queuedFollowUp: {
-                guard let first = session.pendingInstructions.first else { return nil }
-                // The native fallback queue owns ordinary retries for this provider.
-                guard session.selectedAgent != .codexExec || first.queuedTurn != nil else { return nil }
-                return first
-            },
-            setFollowUpPending: { pending in
-                session.mcpFollowUpRunPending = pending
-            },
-            removeFirstQueuedFollowUp: {
-                guard !session.pendingInstructions.isEmpty else { return nil }
-                return session.pendingInstructions.removeFirst()
-            },
-            preservesStaleQueuedInput: { session.pendingInstructions.first?.canDeliverThroughInstructionWait == false },
-            appendError: { errorText in
-                session.appendItem(
-                    AgentChatItem.error(
-                        errorText,
-                        sequenceIndex: session.nextSequenceIndex
-                    )
-                )
-            },
-            finishActiveState: { ownership, terminalState, source in
-                session.agentTask = nil
-                session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-                session.setRunningStatus(nil, source: nil)
-                session.waitingPrompt = nil
-                session.runState = terminalState
-                _ = session.endRunAttempt(ifCurrent: ownership, source: source)
-            },
-            retainProcessRunIdentity: { runID, terminalTurnID in
-                AgentModeProcessRunIdentity.retainProcessRunID(
-                    runID,
-                    inTranscriptTurnID: terminalTurnID,
-                    for: session
-                )
-            },
-            sourceItemsRevision: {
-                session.sourceItemsRevision
-            },
-            assistantDeltaFlushGeneration: {
-                session.assistantDeltaFlushGeneration
-            },
-            latestFailureText: {
-                AgentTranscriptIO.latestErrorText(
-                    from: session.transcript,
-                    latestTurnOnly: true
-                ) ?? AgentTranscriptIO.latestErrorText(
-                    from: session.transcript,
-                    latestTurnOnly: false
-                )
-            }
+    ) -> any AgentRunTerminalSessionBinding {
+        AgentRunBoundTerminalSession(session: session, hooks: self)
+    }
+}
+
+@MainActor
+private final class AgentRunBoundTerminalSession: AgentRunTerminalSessionBinding {
+    private let session: AgentTabSession
+    private let hooks: AgentRunCoreHooks
+    private let successorFence: AgentRunStartStopFence
+    var terminalObservations: (any AgentRunTerminalObservationDelegate)?
+
+    init(session: AgentTabSession, hooks: AgentRunCoreHooks) {
+        self.session = session
+        self.hooks = hooks
+        successorFence = AgentRunStartStopFence(session: session)
+    }
+
+    var tabID: UUID {
+        session.tabID
+    }
+
+    var lifecycle: AgentRunAttemptLifecycle {
+        session.runLifecycle
+    }
+
+    func validatesOwnership(_ ownership: AgentRunOwnership, expectedRunID: UUID?) -> Bool {
+        session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: expectedRunID)
+    }
+
+    var providerDrainGeneration: UInt64 {
+        session.providerTerminalDrainGeneration
+    }
+
+    var terminalTurnID: UUID? {
+        session.items.last(where: { $0.kind == .user })?.id
+    }
+
+    var queuedFollowUp: AgentRunPendingInstruction? {
+        guard let first = session.pendingInstructions.first else { return nil }
+        // The native fallback queue owns ordinary retries for this provider.
+        guard session.selectedAgent != .codexExec || first.queuedTurn != nil else { return nil }
+        return first
+    }
+
+    func setFollowUpPending(_ pending: Bool) {
+        session.mcpFollowUpRunPending = pending
+    }
+
+    func removeFirstQueuedFollowUp() -> AgentRunPendingInstruction? {
+        guard !session.pendingInstructions.isEmpty else { return nil }
+        return session.pendingInstructions.removeFirst()
+    }
+
+    var preservesStaleQueuedInput: Bool {
+        session.pendingInstructions.first?.canDeliverThroughInstructionWait == false
+    }
+
+    func appendError(_ text: String) {
+        session.appendItem(AgentChatItem.error(text, sequenceIndex: session.nextSequenceIndex))
+    }
+
+    func finishActiveState(ownership: AgentRunOwnership, terminalState: AgentSessionRunState, source: String) {
+        session.agentTask = nil
+        session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
+        session.setRunningStatus(nil, source: nil)
+        session.waitingPrompt = nil
+        session.runState = terminalState
+        _ = session.endRunAttempt(ifCurrent: ownership, source: source)
+    }
+
+    func retainProcessRunIdentity(_ runID: UUID, terminalTurnID: UUID) {
+        AgentModeProcessRunIdentity.retainProcessRunID(runID, inTranscriptTurnID: terminalTurnID, for: session)
+    }
+
+    var sourceItemsRevision: Int {
+        session.sourceItemsRevision
+    }
+
+    var assistantDeltaFlushGeneration: UInt64 {
+        session.assistantDeltaFlushGeneration
+    }
+
+    var latestFailureText: String? {
+        AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: true)
+            ?? AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: false)
+    }
+
+    func flushPendingAssistantDelta() {
+        hooks.transcript.flushPendingAssistantDelta(session)
+    }
+
+    func finalizeStreamingItems() {
+        hooks.transcript.finalizeStreamingItems(session)
+    }
+
+    func finalizePendingToolCalls(_ terminalState: AgentSessionRunState) {
+        hooks.transcript.finalizePendingToolCalls(session, terminalState)
+    }
+
+    func finalizeNonCodexTurnUsage() {
+        hooks.usage.finalizeNonCodexTurnUsage(session, nil, nil, nil)
+    }
+
+    func cancelPendingInteractions(reviewReason: String) {
+        hooks.interactions.cancelPendingQuestion(session)
+        hooks.interactions.cancelPendingApproval(session)
+        hooks.interactions.cancelPendingApplyEditsReview(session, reviewReason)
+        hooks.interactions.cancelPendingWorktreeMergeReview(session, reviewReason)
+    }
+
+    func finalizeAttachments(reservationID: UUID?, disposition: DomainAgentRunAttachmentTurnDisposition) {
+        hooks.attachments.finalizeAttachmentsForTurn(session, reservationID, disposition)
+    }
+
+    func setAgentRunInactive() {
+        hooks.presentation.setAgentRunActive(session, false)
+    }
+
+    func prepareTerminalPublication() {
+        hooks.terminalSettlement.prepareTerminalPublication(session)
+    }
+
+    func makeTerminalPublicationEnvelope(
+        ownership: AgentRunOwnership,
+        terminalState: AgentSessionRunState,
+        expectedRunID: UUID?,
+        failureReason: DomainAgentRunSnapshot.FailureReason?
+    ) -> AgentRunTerminalPublicationEnvelope? {
+        hooks.terminalSettlement.makeTerminalPublicationEnvelope(
+            session,
+            ownership,
+            terminalState,
+            expectedRunID,
+            failureReason
         )
+    }
+
+    func updateBindings() {
+        hooks.bindingObservation.updateBindings(session)
+    }
+
+    func notifyAgentTurnComplete() {
+        hooks.presentation.notifyAgentTurnComplete(session)
+    }
+
+    func notifyAgentTurnFailed(_ errorText: String?) {
+        hooks.presentation.notifyAgentTurnFailed(session, errorText)
+    }
+
+    func scheduleSave() {
+        hooks.persistence.scheduleSave(session)
+    }
+
+    func publishTerminalCommit(
+        revision: AgentRunTerminalCommitRevision,
+        successorKind: AgentRunEpochTransitionKind?
+    ) async -> AgentRunTerminalPublicationResult {
+        await hooks.interactions.drainPendingEffects(session)
+        return await hooks.terminalSettlement.publishTerminalCommit(session, revision, successorKind)
+    }
+
+    func permitsTerminalSuccessor(
+        revision: AgentRunTerminalCommitRevision,
+        publicationResult: AgentRunTerminalPublicationResult
+    ) -> Bool {
+        hooks.queuedWorkRecovery.isCurrentSessionBinding(session, successorFence)
+            && successorFence.permitsTerminalSuccessor(of: session, revision: revision, publication: publicationResult)
+    }
+
+    func startFollowUpRun(_ instruction: AgentRunPendingInstruction) {
+        hooks.continuation.startFollowUpRun(session, instruction)
+    }
+
+    func onSelfCompactTerminalSettled(
+        revision: AgentRunTerminalCommitRevision,
+        publicationResult: AgentRunTerminalPublicationResult,
+        teardownSettled: @escaping AgentDispatchCondition
+    ) {
+        hooks.terminalSettlement.onSelfCompactTerminalSettled(session, revision, publicationResult, teardownSettled)
     }
 }
 

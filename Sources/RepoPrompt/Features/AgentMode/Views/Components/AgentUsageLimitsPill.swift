@@ -1,7 +1,7 @@
 import Foundation
 import RepoPromptDesignSystem
 import RepoPromptProviderQuota
-import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 /// Dual gauge: the outer ring is the account-wide (weekly) window and matches the printed
@@ -115,8 +115,8 @@ struct AgentUsageLimitsPill: View {
 private struct AgentUsageLimitsPillContent: View {
     let target: ProviderQuotaSettingsTarget
     let windowID: Int
-    @ObservedObject var indicator: ProviderQuotaIndicatorStore
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    let indicator: ProviderQuotaIndicatorStore
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var surfaceID = UUID()
     @State private var isPopoverPresented = false
 
@@ -150,7 +150,7 @@ private struct AgentUsageLimitsPillContent: View {
             HStack(spacing: 4) {
                 if presentation.isReached {
                     Image(systemName: "exclamationmark.circle.fill")
-                        .font(fontScale.preset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
                         .foregroundStyle(Color.orange)
                 } else if let fraction = presentation.ringFraction {
                     UsageDualGauge(
@@ -160,7 +160,7 @@ private struct AgentUsageLimitsPillContent: View {
                     .frame(width: presentation.sessionFraction == nil ? 11 : 14, height: presentation.sessionFraction == nil ? 11 : 14)
                 }
                 Text(detailsOnly ? "Usage" : presentation.label)
-                    .font(fontScale.preset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(tint)
             }

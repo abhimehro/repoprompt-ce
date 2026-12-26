@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -6,6 +7,7 @@ import RepoPromptDomainRuntime
 /// Owns resume-recovery staging and ordinary handoff consumption. Workspace context is supplied
 /// as a value by the host; neither a presentation nor its lifetime is delivery authority.
 @MainActor
+@Observable
 final class AgentSessionHandoffRuntime {
     enum RecoveryResult {
         case unchanged, staged(AgentPendingHandoffState), refused
@@ -128,7 +130,7 @@ final class AgentSessionHandoffRuntime {
         }
     }
 
-    private var summaryBySessionID: [UUID: SummaryGeneration] = [:]
+    @ObservationIgnored private var summaryBySessionID: [UUID: SummaryGeneration] = [:]
 
     struct ProviderSwitchSummaryContext: Equatable {
         let interviewPreference: Bool
@@ -334,7 +336,7 @@ final class AgentSessionHandoffRuntime {
         return generation
     }
 
-    weak var scope: AgentSessionRuntimeStore.Scope?
+    @ObservationIgnored weak var scope: AgentSessionRuntimeStore.Scope?
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -516,10 +518,13 @@ final class AgentSessionHandoffRuntime {
         // Every integrity guard is evaluated before any source-liveness classification, so a
         // force can never run its quiesce while a protected state holds.
         // A worktree relocation mutates bindings, not provider state; it stays uninterruptible.
+        if session.composerState.hasDispatchingTurns || scope.attachments.hasUnsettledFiles(for: session) {
+            return .hard(AgentSessionLinkSendFailure.targetBusy.message)
+        }
         if session.pendingSelfWorktreeRelocation != nil {
             return .hard("changing_execution_location")
         }
-        var snapshot = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        var snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false,
             ignoresComposerSubmissionInFlight: ownsComposerClaim
         )
@@ -548,12 +553,10 @@ final class AgentSessionHandoffRuntime {
         {
             return .hard(AgentSessionLinkSendFailure.targetBusy.message)
         }
-        // A latched compact failure is integrity state (a failed required save or an unconfirmed
-        // delivery), not live work — it stays hard. Only a compact still in flight is forceable.
-        if session.selfCompactState.latest?.outcome == .recoveryRequired
-            || session.selfCompactState.latest?.outcome == .deliveryUnknown
-            || session.selfCompactState.latest?.noteDelivery == .deliveryUnknown
-        {
+        // An unresolved compact failure is integrity state (a failed required save or an unconfirmed
+        // delivery), not live work — it stays hard until a later turn gets its reply. Only a
+        // compact still in flight is forceable.
+        if session.selfCompactState.hasUnresolvedSettlement(in: session.transcript) {
             return .hard("pending_self_compact")
         }
         if host.claudeCoordinator.hasPendingResumeTransfer(for: session) { return .forceable(.sessionTransfer) }

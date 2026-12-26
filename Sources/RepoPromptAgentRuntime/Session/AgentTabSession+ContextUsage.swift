@@ -1,7 +1,6 @@
 import Foundation
 import RepoPromptDomainRuntime
 
-@MainActor
 package extension AgentTabSession {
     typealias ProviderSwitchContextSnapshot = AgentProviderSwitchContextSnapshot
     typealias WithdrawnContextCountVouch = AgentWithdrawnContextCountVouch
@@ -124,7 +123,7 @@ package extension AgentTabSession {
         acpBackgroundCompactionSettleTask?.cancel()
         let deadline = Date().addingTimeInterval(max(0, duration))
         acpBackgroundCompactionSettlesAt = deadline
-        acpBackgroundCompactionSettleTask = Task { @MainActor [weak self] in
+        acpBackgroundCompactionSettleTask = Task { [weak self] in
             let nanoseconds = UInt64(max(0, deadline.timeIntervalSinceNow) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanoseconds)
             guard !Task.isCancelled,

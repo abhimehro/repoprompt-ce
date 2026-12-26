@@ -1,7 +1,6 @@
 import AppKit
 import RepoPromptDesignSystem
 import RepoPromptInstrumentation
-import RepoPromptSettingsCore
 import SwiftUI
 
 // MARK: - Oracle Pill
@@ -131,12 +130,9 @@ enum AgentOraclePillLogic {
         session.oracleGroupID != nil && (session.oracleGroupSize ?? 1) > 1
     }
 
-    static func aggregateOracleCount(configuredAdditionalCount: Int, sessions: [ChatSession]) -> Int {
-        guard let latest = sessions.max(by: { $0.savedAt < $1.savedAt }) else {
-            return 1 + configuredAdditionalCount
-        }
-        guard latest.oracleGroupID != nil else { return 1 }
-        return min(max(latest.oracleGroupSize ?? 1, 1), 5)
+    static func aggregateOracleCount(for session: ChatSession) -> Int {
+        guard session.oracleGroupID != nil else { return 1 }
+        return min(max(session.oracleGroupSize ?? 1, 1), 5)
     }
 
     static func latestStreamingSession(
@@ -207,7 +203,7 @@ enum AgentOraclePillLogic {
 /// More prominent when streaming. Clicking opens a wide popover with chat transcript.
 struct AgentOraclePill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var oracleViewModel: OracleViewModel
+    let oracleViewModel: OracleViewModel
     let windowID: Int
     let currentTabID: UUID?
     let activeAgentSessionID: UUID?
@@ -231,11 +227,7 @@ struct AgentOraclePill: View {
     @State private var copyAllFeedback: CopyAllFeedback?
     @State private var autoScrollEnabled = false
     @State private var openRequestGeneration: UInt64 = 0
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    @ObservedObject private var settingsStore = GlobalSettingsStore.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var eligibleTabSessions: [ChatSession] {
         guard let tabID = currentTabID else { return [] }
@@ -259,25 +251,13 @@ struct AgentOraclePill: View {
         currentTabID.map(oracleViewModel.sessions(forTabID:)) ?? []
     }
 
-    private var oracleCount: Int {
-        let workspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        let configuredAdditional = settingsStore
-            .effectiveAgentModelsProfile(workspaceID: workspaceID)
-            .additionalOracleModelRaws.count
-        return AgentOraclePillLogic.aggregateOracleCount(
-            configuredAdditionalCount: configuredAdditional,
-            sessions: currentTabSessions
-        )
-    }
-
-    private var isStreaming: Bool {
-        guard let latestTabSession else { return false }
-        if let groupID = latestTabSession.oracleGroupID {
+    private func isSessionStreaming(_ session: ChatSession) -> Bool {
+        if let groupID = session.oracleGroupID {
             return currentTabSessions.contains {
                 $0.oracleGroupID == groupID && oracleViewModel.streamingSessions.contains($0.id)
             }
         }
-        return oracleViewModel.streamingSessions.contains(latestTabSession.id)
+        return oracleViewModel.streamingSessions.contains(session.id)
     }
 
     private func presentedSession(for presentation: PopoverPresentation) -> ChatSession? {
@@ -312,17 +292,15 @@ struct AgentOraclePill: View {
         }
     }
 
-    private var hasAnySessions: Bool {
-        latestTabSession != nil
-    }
-
     var body: some View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.statusPills.oracle")
         #endif
         let presentation = presentedPopover
         Group {
-            if hasAnySessions {
+            if let latestTabSession {
+                let oracleCount = AgentOraclePillLogic.aggregateOracleCount(for: latestTabSession)
+                let isStreaming = isSessionStreaming(latestTabSession)
                 let cornerRadius = AgentPillMetrics.cornerRadius()
                 Button {
                     openPopover(chatID: nil)
@@ -393,13 +371,12 @@ struct AgentOraclePill: View {
             openRequestGeneration &+= 1
             reconcilePresentedSession()
         }
-        .onReceive(oracleViewModel.workspaceManager.$activeWorkspaceID) { _ in
+        // Invalidate an in-flight open even if the selection returns to the same ID before the next render.
+        .onReceive(oracleViewModel.workspaceManager.events.activeWorkspaceIDChanges.dropFirst()) { nextID in
+            // Delivery precedes assignment, so reconciling against the getter would reuse the old workspace.
+            guard nextID != oracleViewModel.workspaceManager.activeWorkspaceID else { return }
             openRequestGeneration &+= 1
-            if presentedPopover?.isExplicit == true {
-                presentedPopover = nil
-            } else {
-                reconcilePresentedSession()
-            }
+            presentedPopover = nil
         }
         .onChange(of: activeAgentSessionID) { _, _ in
             reconcilePresentedSession()

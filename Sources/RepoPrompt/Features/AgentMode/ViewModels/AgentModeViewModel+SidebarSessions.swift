@@ -85,7 +85,7 @@ extension AgentModeViewModel {
         AgentModeSidebarSessionBuilder.searchFields(
             title: AgentSessionRestoreSupport.normalizedSessionTitle(entry?.name ?? stashedTab.tab.name),
             entry: entry,
-            runState: entry.flatMap { AgentSessionRunState(rawValue: $0.lastRunStateRaw ?? "") },
+            runState: sidebarWriters.archivedState(for: stashedTab.tab, entry: entry, in: self),
             isMCPControlled: entry?.isMCPOriginated == true,
             worktree: nil,
             mergeAttention: nil,
@@ -430,6 +430,16 @@ extension AgentModeViewModel {
         )
     }
 
+    func sidebarRunState(for row: SidebarSession, in projection: SidebarListProjection) -> AgentSessionRunState {
+        guard let id = row.sessionID else { return .idle }
+        if let local = sessions[row.tabID] {
+            return local.activeAgentSessionID == id ? local.runState : .idle
+        }
+        guard let writer = projection.foreignWriters[row.tabID], writer.identity.sessionID == id,
+              writer.identity.workspaceID == sidebarRuntimeWorkspaceID else { return .idle }
+        return writer.state
+    }
+
     private func sidebarUnsentForegroundDraftTabIDs(for workspaceID: UUID?, tabs: [ComposeTabState]) -> Set<UUID> {
         guard let workspaceID, sidebarRuntimeWorkspaceID == workspaceID else { return [] }
         return Set(tabs.compactMap { tab in
@@ -508,6 +518,7 @@ extension AgentModeViewModel {
             allTabs: tabs,
             rowTabs: rowTabs,
             sessions: liveSessions,
+            foreignWriters: AgentSidebarWriterObserver.projection(for: cacheKey.tabMetadataSignatures, workspaceID: workspaceID),
             authoritativeSessionIDByTabID: authoritativeSessionIDByTabID,
             sessionIndex: currentIndex,
             sessionListSortDates: ownerValidatedSessionListSortDates,
@@ -689,8 +700,7 @@ extension AgentModeViewModel {
         let pagedArchivedTabs = searchActive
             ? archivedSessionTabs.sortedTabs
             : Array(archivedSessionTabs.sortedTabs.prefix(sidebarSnapshot.archivedVisibleSessionCount))
-        // Selection (shift-range, Cmd-A, bulk targets) follows the displayed order: group sections
-        // first, and rows hidden inside a collapsed group are not selectable.
+        // Selection follows displayed pin, group and date sections, skipping collapsed rows.
         let displayedActiveRows = isOverseersTab ? pagedSessions : Self.sidebarDisplayOrder(
             pagedSessions,
             collapsedGroups: sidebarSnapshot.collapsedSidebarGroups,
@@ -704,6 +714,7 @@ extension AgentModeViewModel {
         assert(Set(renderedSelectionOrder).count == renderedSelectionOrder.count)
         let projection = SidebarListProjection(
             workspaceID: workspaceID,
+            foreignWriters: AgentSidebarWriterObserver.projection(for: key.composeTabMetadataSignatures, workspaceID: workspaceID),
             isOwnerPending: key.restorePresentation.isOwnerPending,
             filteredSessions: filteredSessions,
             pagedSessions: pagedSessions,
@@ -1220,12 +1231,12 @@ extension AgentModeViewModel {
         let requestedUnpinnedCount = max(0, visibleSessionCount ?? sessionSidebarVisibleSessionCount)
         // Pins and their required visible ancestors are exempt from the ordinary-row page cap.
         #if DEBUG
-            let requestedVisibleCount = Self.sidebarPageRows(
+            let requestedVisibleCount = AgentSidebarSessionPaging.pageRows(
                 containingUnpinned: requestedUnpinnedCount, in: filteredSessions
             ).count
         #endif
         let activeIndex = currentTabID.flatMap { tabID in filteredSessions.firstIndex { $0.tabID == tabID } }
-        let result = Self.sidebarPageRows(
+        let result = AgentSidebarSessionPaging.pageRows(
             containingUnpinned: requestedUnpinnedCount, in: filteredSessions, throughIndex: activeIndex
         ).count
         #if DEBUG
@@ -1243,40 +1254,6 @@ extension AgentModeViewModel {
             )
         #endif
         return result
-    }
-
-    /// Page ordinary rows independently from pins and their required visible ancestors. A prefix
-    /// cannot do this: ordinary siblings can exhaust it before the next pin-bearing thread.
-    /// Flattened depths already account for missing parents and cycles promoted to roots.
-    private static func sidebarPageRows(
-        containingUnpinned unpinnedLimit: Int,
-        in rows: [SidebarSession],
-        throughIndex: Int? = nil
-    ) -> [SidebarSession] {
-        var parentIndexByIndex = [Int?](repeating: nil, count: rows.count)
-        var stack: [Int] = []
-        for index in rows.indices {
-            while let parent = stack.last, rows[parent].depth >= rows[index].depth {
-                stack.removeLast()
-            }
-            parentIndexByIndex[index] = stack.last
-            stack.append(index)
-        }
-        var pinBearing = rows.map(\.isPinned)
-        for index in rows.indices.reversed() where pinBearing[index] {
-            if let parent = parentIndexByIndex[index] {
-                pinBearing[parent] = true
-            }
-        }
-
-        var unpinnedSeen = 0
-        return rows.indices.compactMap { index in
-            if !pinBearing[index] {
-                guard unpinnedSeen < unpinnedLimit || index <= (throughIndex ?? -1) else { return nil }
-                unpinnedSeen += 1
-            }
-            return rows[index]
-        }
     }
 
     func effectiveSidebarVisibleSessionCount(
@@ -1305,7 +1282,7 @@ extension AgentModeViewModel {
         // The Overseers tab is small and grouped; paging would split children from their overseer.
         guard ui.sessionSidebar.snapshot.sidebarTab != .overseers else { return filteredSessions }
         let activeIndex = currentTabID.flatMap { tabID in filteredSessions.firstIndex { $0.tabID == tabID } }
-        return Self.sidebarPageRows(
+        return AgentSidebarSessionPaging.pageRows(
             containingUnpinned: max(0, visibleSessionCount ?? sessionSidebarVisibleSessionCount),
             in: filteredSessions, throughIndex: activeIndex
         )
@@ -1348,9 +1325,21 @@ extension AgentModeViewModel {
         in tabs: [ComposeTabState],
         currentTabID: UUID?,
         searchText: String? = nil,
-        visibleSessionCount: Int? = nil
+        visibleSessionCount: Int? = nil,
+        parentsOnly: Bool = false
     ) -> UUID? {
-        let orderedTabIDs = sidebarDisplayOrder(
+        if parentsOnly, ui.sessionSidebar.snapshot.sidebarTab == .overseers {
+            // An overseer may also appear earlier as a child. Parent navigation needs both
+            // occurrences, while ordinary selection and shortcuts keep the first one.
+            let presentation = sidebarOverseerPresentation(
+                sidebarSessions(for: tabs), liveRelations: sidebarLiveOverseerRelations(),
+                searchText: searchText ?? sessionSidebarSearchText, currentTabID: currentTabID
+            )
+            return Self.adjacentParentSidebarSessionTabID(
+                from: activeTabID, forward: forward, rows: presentation.renderedRows.map(\.session)
+            )
+        }
+        let displayed = sidebarDisplayOrder(
             pagedSidebarSessions(
                 for: tabs,
                 currentTabID: currentTabID,
@@ -1359,7 +1348,10 @@ extension AgentModeViewModel {
             ),
             searchText: searchText ?? sessionSidebarSearchText
         )
-        .map(\.tabID)
+        if parentsOnly {
+            return Self.adjacentParentSidebarSessionTabID(from: activeTabID, forward: forward, rows: displayed)
+        }
+        let orderedTabIDs = displayed.map(\.tabID)
         guard !orderedTabIDs.isEmpty else { return nil }
         guard orderedTabIDs.count > 1 else { return orderedTabIDs.first }
         guard let activeTabID,
@@ -1404,8 +1396,7 @@ extension AgentModeViewModel {
         )
     }
 
-    /// Active rows in displayed order: sidebar group sections first (rows of a collapsed group
-    /// omitted), then everything else. Row order never depends on the date sections.
+    /// Active rows in displayed order, omitting rows hidden by collapsed groups.
     static func sidebarDisplayOrder(
         _ rows: [SidebarSession],
         collapsedGroups: Set<String>,
@@ -1442,7 +1433,8 @@ extension AgentModeViewModel {
             return activeIndex == rootIndex ? nil : rootTabID
         }
         guard let activeTabID,
-              let activeIndex = rows.firstIndex(where: { $0.tabID == activeTabID })
+              let activeIndex = rootIndices.first(where: { rows[$0].tabID == activeTabID })
+              ?? rows.firstIndex(where: { $0.tabID == activeTabID })
         else {
             return rows[forward ? rootIndices[0] : rootIndices[rootIndices.count - 1]].tabID
         }
@@ -1454,7 +1446,7 @@ extension AgentModeViewModel {
     }
 
     /// Next session (in sidebar order, wrapping) with an unseen completed, failed, or waiting badge.
-    /// Follows the rendered group-first order without paging or collapse, then any rows that
+    /// Follows the rendered section order without paging or collapse, then any rows that
     /// rendering hides, so badges in collapsed groups or threads stay reachable.
     func nextAttentionSidebarSessionTabID(from activeTabID: UUID?, in tabs: [ComposeTabState]) -> UUID? {
         let rows = sidebarSessions(for: tabs)

@@ -12,7 +12,6 @@ import RepoPromptWorkspaceContext
 //
 
 import AppKit
-import Combine
 import Foundation
 import JSONSchema
 import Logging
@@ -214,13 +213,13 @@ extension MCPServerViewModel {
                     }
                 #endif
                 if let context = tabContext, context.origin == .askOracle {
-                    let window = try requireTargetWindow()
-                    let execution = try oracleVM.agentOracleExecution(context: context) {
-                        try await requireCaller()
-                        try Task.checkCancellation()
-                        guard !window.isClosing, window.workspaceManager.activeWorkspaceID == context.workspaceID else { throw MCPFileToolAuthorityFailure.superseded }
-                    }
-                    return try await execution.send(args, context: context)
+                    return try await MCPPhysicalOracleToolService.sendWindowAskOracle(
+                        args: args,
+                        context: context,
+                        oracleVM: oracleVM,
+                        window: requireTargetWindow(),
+                        requireCaller: requireCaller
+                    )
                 }
                 return try await oracleVM.tool_chatSendWithConfiguredRoster(
                     args: args,
@@ -605,14 +604,6 @@ extension MCPServerViewModel {
                 await resolveAgentSessionLinkObserverEndpoint(route: routeResources, metadata: metadata, targetWindow: targetWindow)
             },
             captureCallOrigin: { AgentSelfMCPCallOrigin.current },
-            enterNoop: { window, origin, invocationID, argumentsAreEmpty in
-                window.agentModeViewModel.enterSelfNoopBody(
-                    origin: origin, invocationID: invocationID, argumentsAreEmpty: argumentsAreEmpty
-                )
-            },
-            acceptNoop: { window, origin, endpoint, invocationID in
-                window.agentModeViewModel.acceptSelfNoopBody(origin: origin, endpoint: endpoint, invocationID: invocationID)
-            },
             readSelf: { window, endpoint, origin in
                 window.agentModeViewModel.linkExecutionRuntime.agentSelfContextSnapshot(endpoint: endpoint, origin: origin)
             },
@@ -788,13 +779,7 @@ extension MCPServerViewModel {
             },
             executeAgentSelf: { [weak self] args in
                 guard let self else {
-                    if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfNoop {
-                        throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
-                    }
                     throw MCPError.internalError("Window deallocated while executing self_compact")
-                }
-                if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfNoop {
-                    return try await agentSelfToolService(route: routeResources).executeNoop(args: args)
                 }
                 if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfConfigureWake {
                     return try await agentSelfToolService(route: routeResources).configureWake(args: args)
@@ -1658,6 +1643,9 @@ extension MCPServerViewModel {
                 if newest.map({ scope.sequence > $0.sequence }) ?? true { newest = scope }
             }
         }
-        dashboardWindowToolName = newest?.toolName
+        let nextToolName = newest?.toolName
+        if dashboardWindowToolName != nextToolName {
+            dashboardWindowToolName = nextToolName
+        }
     }
 }

@@ -31,7 +31,6 @@ final class AgentSessionLinkRuntimeBridge {
     typealias SendRejection = AgentSessionLinkSendRejection
     typealias SendOutcome = AgentSessionLinkSendOutcome
     typealias StopOutcome = AgentSessionLinkStopOutcome
-    typealias QueueOutcome = AgentSessionLinkQueueOutcome
 
     /// The same immutable authority reference used to construct `shared`. Pure membership
     /// queries can reach its actor directly without a presentation/MainActor forwarding hop.
@@ -79,7 +78,7 @@ final class AgentSessionLinkRuntimeBridge {
         let endpoint: DomainAgentSessionLinkEndpointIdentity
         let sourceSequence: UInt64
         let snapshot: DomainAgentSessionObservationSnapshot
-        let runFacts: AgentRunQuietFacts?
+        let supplementalNeedsUser: Bool?
     }
 
     final class TargetPublicationChain {
@@ -430,10 +429,6 @@ final class AgentSessionLinkRuntimeBridge {
         menuCatalog = nil
         sidebarObserverIndex = nil
         projectedEndpoints.removeAll()
-        // Queued sends die with the process by design. They are pre-authorization for a delivery the
-        // user is not present for, and quitting ends the turn that authorized them; nothing about a
-        // queued message is expected back next launch.
-        discardPendingSendsForTermination()
         // Queued notices die with the process by design: they were only ever owed to a *future*
         // naturally started turn, and quitting means there is none.
         passiveNoticesByObserver.removeAll()
@@ -525,7 +520,6 @@ final class AgentSessionLinkRuntimeBridge {
     /// observation immediately produces a burst of identical rebuilds. Publishing those would advance
     /// the authority's `change_sequence` and wake waiters for a state that never changed.
     var lastPublishedSnapshotBySession: [UUID: DomainAgentSessionObservationSnapshot] = [:]
-    let pendingSendState = PendingSendState()
     /// Injected so the bridge never imports the MCP connection actor in tests.
     let toolAdvertisementInvalidator: @Sendable (UUID) async -> Void
     /// Reconciliation clock for status-edge timestamps. Injected so a test can assert that the
@@ -576,8 +570,8 @@ final class AgentSessionLinkRuntimeBridge {
             return .init(envelope.snapshot.status)
         }
 
-        func test_pairedRunFacts(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> AgentRunQuietFacts? {
-            await authority.observationSnapshot(forTargetEndpoint: endpoint)?.runFacts
+        func test_pairedSupplementalNeedsUser(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool? {
+            await authority.observationSnapshot(forTargetEndpoint: endpoint)?.supplementalNeedsUser
         }
 
         /// Deterministic completion supersession; no production suspension is added.
@@ -698,7 +692,7 @@ final class AgentSessionLinkRuntimeBridge {
         self.now = now
         self.monotonicNow = monotonicNow
         continuityChangeCancellable = NotificationCenter.default.publisher(for: .agentOverseerContinuityDidChange)
-            .sink { [weak self] _ in
+            .sink { @Sendable [weak self] _ in
                 Task { @MainActor [weak self] in await self?.refreshContinuityDiagnostics() }
             }
     }

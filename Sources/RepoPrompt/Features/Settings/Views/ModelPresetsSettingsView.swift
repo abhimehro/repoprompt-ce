@@ -4,14 +4,14 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct ModelPresetsSettingsView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject var presetsManager = ModelPresetsManager.shared
+    let promptViewModel: PromptViewModel
+    var presetsManager = ModelPresetsManager.shared
 
     @State private var showingAddPreset = false
     @State private var editingPreset: ModelPreset?
 
     /// "Presets hidden" flag is owned by GlobalSettingsStore.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     private var presetsTemporarilyDisabled: Bool {
         globalSettings.mcpTemporarilyDisablePresets()

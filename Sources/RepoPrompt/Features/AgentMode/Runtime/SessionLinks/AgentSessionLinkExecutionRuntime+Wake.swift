@@ -401,9 +401,7 @@ extension AgentSessionLinkExecutionRuntime {
                 agentSessionLinkSetAutoWakePhase(.awaitingSettlement, wakeID: wakeID, endpoint: endpoint)
                 // One owned task subscribes to the next readiness event and is cancelled with the
                 // attempt. There is no yield loop, timer, or second queue authority.
-                for await _ in session.monitorReadinessChangePublisher.values {
-                    break
-                }
+                await session.waitForMonitorReadinessChange()
                 continue
             }
 
@@ -695,7 +693,6 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> Bool {
         let effectiveID = agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID)
         guard effectiveID.isAutoWakeFamily else {
-            session.noteAcceptedTaskInput() // Prior ordinary physical dispatch cannot become routine.
             return true
         }
         guard let wakeID = effectiveID.autoWakeID else { return false }
@@ -729,8 +726,6 @@ extension AgentSessionLinkExecutionRuntime {
                 attempt.physicalOutcome = .ambiguous
                 session.oversight.pendingAutoWake = attempt
                 session.noteMonitorObservationInputsChanged()
-            } else {
-                session.noteAcceptedTaskInput() // Reentry cannot borrow periodic quiet origin.
             }
             return true
         }
@@ -799,16 +794,6 @@ extension AgentSessionLinkExecutionRuntime {
                 return false
             }
             guard let fingerprint = attempt.wakeFingerprint else { return false }
-            if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner) {
-                let mode = session.quietLedger.provider(owner: owner) == .init(agentKind: session.selectedAgent)
-                    && claim.observerEndpoint == attempt.observerEndpoint
-                    && attempt.admissionBasis == .routineStatusOrOverflow
-                    && claim.passive?.receipt.deliveredAttentionOccurrences.isEmpty == true
-                    ? claim.routineQuietMode : nil
-                session.quietLedger.recordPhysicalDispatch(
-                    owner: owner, wakeID: wakeID, routineQuietMode: mode, alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
-                )
-            }
             attempt.phase = .dispatching
             attempt.attemptedFingerprint = AgentSessionLinkPassiveStatusNotices
                 .WakeEligibilityFingerprint(
@@ -836,16 +821,12 @@ extension AgentSessionLinkExecutionRuntime {
                 endpoint: attempt.observerEndpoint,
                 session: session
             )
-            session.monitorObservationSignal.send(())
+            session.emitMonitorObservationSignal()
             requestUIRefresh(tabID: session.tabID)
             agentSessionLinkLogAutoWakeGate(
                 attempt.observerEndpoint,
                 attempt.attemptedFingerprint,
                 "dispatching"
-            )
-        } else if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner) {
-            session.quietLedger.recordPhysicalDispatch(
-                owner: owner, wakeID: wakeID, routineQuietMode: nil, alreadyAcquired: true
             )
         }
         return true
@@ -1262,7 +1243,6 @@ extension AgentSessionLinkExecutionRuntime {
         if attempt.isPeriodic, attempt.periodicProducerDispatchID != dispatchID { return }
         attempt.task?.cancel()
         session.oversight.pendingAutoWake = nil
-        session.monitorObservationSignal.send(())
         requestUIRefresh(tabID: session.tabID)
         agentSessionLinkLogAutoWakeGate(
             attempt.observerEndpoint,
@@ -1318,8 +1298,6 @@ extension AgentSessionLinkExecutionRuntime {
               attempt.phase == .scheduled || attempt.phase == .awaitingSettlement
         else { return nil }
         let stopFence = AgentRunStartStopFence(session: session)
-        attempt.routineQuietCandidate = attempt.admissionBasis == .routineStatusOrOverflow
-            && agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .idleFollowUp
         attempt.phase = .preparingDispatch
         attempt.attemptedFingerprint = nil
         attempt.physicalOutcome = .notAttempted
@@ -1347,13 +1325,10 @@ extension AgentSessionLinkExecutionRuntime {
                           agentSessionLinkPeriodicProducerHasSettled(session) else { continue }
                     attempt.task?.cancel()
                     session.oversight.pendingAutoWake = nil
-                    session.noteMonitorObservationInputsChanged()
                     agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
                     return
                 }
-                for await _ in session.monitorReadinessChangePublisher.values {
-                    break
-                }
+                await session.waitForMonitorReadinessChange()
                 continue
             }
             if attempt.phase == .cancelledBeforeDispatch {
@@ -1374,9 +1349,7 @@ extension AgentSessionLinkExecutionRuntime {
             case .notAttempted, .ambiguous:
                 // The run still owns preparation/call settlement. Await the next readiness or
                 // physical-boundary publication; cancellation tears down this exact subscription.
-                for await _ in session.monitorReadinessChangePublisher.values {
-                    break
-                }
+                await session.waitForMonitorReadinessChange()
             }
         }
     }
@@ -1503,7 +1476,7 @@ extension AgentSessionLinkExecutionRuntime {
               let session = sessions[endpoint.tabID],
               agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
               session.permitsBoundOperationAndSave,
-              !session.liveItemIDs.contains(wakeID)
+              !session.containsHostMarkerID(wakeID)
         else {
             return
         }
@@ -1595,7 +1568,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
         // A .sending marker already owned by this live run means the handover is in flight on the
         // very turn this continuation resumes; refusing here would deadlock the wake's own turn.
-        let switchInFlightOnActiveRun = Self.providerSwitchIsInFlightOnActiveRun(session)
+        let switchInFlightOnActiveRun = AgentSessionLinkDeliveryReadiness.providerSwitchIsInFlightOnActiveRun(session)
         if !switchInFlightOnActiveRun, case .failure = await providerSwitchSendAdmission(
             session: session, input: claim.fragment, skipsAugmentation: true,
             inputAlreadyIncludesSupplement: true, autoWakeID: wakeID,

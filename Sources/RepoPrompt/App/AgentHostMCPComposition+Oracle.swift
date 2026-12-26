@@ -40,7 +40,7 @@ extension AgentSessionRuntimeHost {
                 bindingTransitionGeneration: session.bindingTransitionGeneration,
                 stopFence: .init(session: session), settled: { [weak scope] in
                     scope?.noteSettlementChanged()
-                    WindowStatesManager.shared.schedulePreparedOversightCleanup()
+                    WindowStatesManager.shared.sessionLinkHost.schedulePreparedOversightCleanup()
                 }
             ) { [weak self] in
                 !WindowStatesManager.shared.isTerminating
@@ -180,6 +180,7 @@ extension AgentSessionRuntimeHost {
         context.toolSettlement = scope.execution?.oracleToolSettlementCallbacks(session: session, invocationID: invocation.invocationID, toolName: MCPWindowToolName.askOracle, isOwnerCurrent: {
             origin.command.isCurrent
         })
+        context.worktreeScopeIsCurrent = origin.worktreeScopeIsCurrent
         return context
     }
 }

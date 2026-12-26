@@ -6,20 +6,19 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
-    @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject var modelCoordinator: AgentSelectedFilesModelCoordinator
+    @Bindable var promptManager: PromptViewModel
+    let modelCoordinator: AgentSelectedFilesModelCoordinator
     let exportContext: AgentContextExportViewContext
     let renderSnapshot: AgentContextExportRenderSnapshot
     let isSwitchBlankingSelectedFiles: Bool
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var copyStatus: CopyStatus = .idle
     @State private var fullContextCopyGeneration: UInt = 0
     @State private var showCopyError = false
     @State private var showCopyPresetPopover = false
     @State private var showFileTreePopover = false
     @State private var showCodeMapPopover = false
-    @State private var showCodeMapButtons = OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     @State private var showGitPopover = false
     @State private var showPromptsPopover = false
     @State private var storedPromptEditorMode: AgentContextStoredPromptEditorMode?
@@ -65,10 +64,6 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
         PresetPresentation(id: BuiltInCopyPresets.manual.id, label: "Manual", icon: "slider.horizontal.3")
     ]
 
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
     var body: some View {
         let state = makeRenderState()
 
@@ -85,16 +80,15 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .onAppear {
-            updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons)
-            refreshIfNeeded()
-        }
+        .onAppear { refreshIfNeeded() }
         .onDisappear {
             if !isSwitchBlankingSelectedFiles {
                 modelCoordinator.cancelLoading(keepLoadedModel: true)
             }
         }
-        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges, perform: updateCodeMapButtonVisibility)
+        .onChange(of: showCodeMapButtons, initial: true) { _, shown in
+            if !shown { showCodeMapPopover = false }
+        }
         .onReceive(exportContext.selectionChangesPublisher) { change in
             guard !isSwitchBlankingSelectedFiles else { return }
             guard !exportContext.promptManager.isSwitchingComposeTab else { return }
@@ -139,13 +133,8 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
         }
     }
 
-    private func updateCodeMapButtonVisibility(_ buttons: Set<OptionalToolbarButton>) {
-        let shown = OptionalToolbarButton.codeMaps.isVisible(in: buttons)
-        guard showCodeMapButtons != shown else { return }
-        showCodeMapButtons = shown
-        if !shown {
-            showCodeMapPopover = false
-        }
+    private var showCodeMapButtons: Bool {
+        OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     }
 
     var isContextModelRefreshBlanked: Bool {
@@ -849,7 +838,7 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
 }
 
 private struct AgentContextDrawerGitPopover: View {
-    @ObservedObject var gitViewModel: GitViewModel
+    @Bindable var gitViewModel: GitViewModel
     let currentInclusion: GitInclusion
     let fontPreset: FontScalePreset
     let onInclusionChange: (GitInclusion) -> Void
@@ -1146,7 +1135,7 @@ private struct AgentContextDrawerGitPopover: View {
 }
 
 private struct GitSearchField: View {
-    @ObservedObject var gitViewModel: GitViewModel
+    @Bindable var gitViewModel: GitViewModel
     let fontPreset: FontScalePreset
 
     var body: some View {
@@ -1176,7 +1165,7 @@ private struct GitSearchField: View {
 }
 
 private struct AgentContextDrawerGitFileRow: View {
-    @ObservedObject var gitViewModel: GitViewModel
+    let gitViewModel: GitViewModel
     let file: VCSUncommittedFile
     let fontPreset: FontScalePreset
 

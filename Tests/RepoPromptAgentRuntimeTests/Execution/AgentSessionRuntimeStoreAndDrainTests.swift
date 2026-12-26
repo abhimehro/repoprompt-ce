@@ -1,5 +1,7 @@
 import Combine
 import Foundation
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
@@ -8,6 +10,37 @@ import XCTest
 private enum AgentSessionHostDrainTestEffects {
     static var empty: AgentSessionHostDrainRuntime.EffectJoin {
         .init(hasPending: { _ in false }, drain: { _ in }, hasPendingInScope: { false }, drainScope: {})
+    }
+}
+
+private final class AgentSessionHostDrainTestOwner: AgentSessionDrainOwner {}
+
+@MainActor
+private final class AgentSessionScopeAppDelegateSpy: AgentSessionScopeAppDelegate {
+    var hasPendingWorktree = false
+    var drainedWorktrees = 0
+    var onDrainLinkSendEffects: (@MainActor (AgentTabSession) async -> Void)?
+    var onDrainLinkStopEffects: (@MainActor (AgentTabSession) async -> Void)?
+
+    func submitDirectFollowUp(_: AgentDirectSendQueue.Input, to _: AgentTabSession) async {
+        XCTFail("Unexpected direct-send submission during drain")
+    }
+
+    func hasPendingWorktreeTransitions() -> Bool {
+        hasPendingWorktree
+    }
+
+    func drainWorktreeTransitions() async {
+        drainedWorktrees += 1
+        hasPendingWorktree = false
+    }
+
+    func drainLinkSendEffects(for session: AgentTabSession) async {
+        await onDrainLinkSendEffects?(session)
+    }
+
+    func drainLinkStopEffects(for session: AgentTabSession) async {
+        await onDrainLinkStopEffects?(session)
     }
 }
 
@@ -40,6 +73,117 @@ private func waitUntil(
 
 @MainActor
 final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
+    func testObservedMembershipFollowsOnlyTheRequestedTabAcrossBulkReplacementAndRemoval() {
+        let runtime = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = runtime.makeScope()
+        let tab = UUID(), other = UUID()
+        let original = scope.makeSession(tabID: tab)
+        let replacement = scope.makeSession(tabID: tab)
+        let sibling = scope.makeSession(tabID: other)
+        scope.installSession(original)
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        func track(_ expected: AgentTabSession) {
+            withObservationTracking {
+                XCTAssertTrue(scope.observation[tab] === expected)
+            } onChange: {
+                changes.withLock { $0 += 1 }
+            }
+        }
+        track(original)
+        scope.replaceSessions([tab: original, other: sibling])
+        scope.removeSession(tabID: other)
+        XCTAssertEqual(changes.withLock { $0 }, 0)
+        scope.replaceSessions([tab: replacement])
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        track(replacement)
+        scope.removeSession(tabID: tab)
+        XCTAssertEqual(changes.withLock { $0 }, 2)
+        XCTAssertNil(scope.observation[tab])
+    }
+
+    func testWriterRunStateFollowsOnlyUniqueLiveCarrier() throws {
+        @MainActor
+        final class Deletion {
+            var status: AgentSessionDeletionStatus = .live
+        }
+        let deletion = Deletion()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in deletion.status }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let other = store.makeScope()
+        let tab = UUID(), id = UUID(), workspace = UUID()
+        let session = scope.makeSession(tabID: tab)
+        let binding = AgentPersistentSessionBindingIdentity(tabID: tab, sessionID: id, workspaceID: workspace)
+        session.installPersistentSessionBinding(binding)
+        session.runState = .running
+        scope.replaceSessions([tab: session])
+        func read() -> AgentSessionRuntimeStore.WriterRunState? {
+            store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: id)
+        }
+        #if DEBUG
+            var visits = 0
+            store.test_onWriterScopeVisit = { visits += 1 }
+        #endif
+        let initial = try XCTUnwrap(read())
+        #if DEBUG
+            XCTAssertEqual(visits, 1, "Unrelated scopes must not be visited for a sidebar row")
+            store.test_onWriterScopeVisit = nil
+        #endif
+        XCTAssertEqual(initial.state, .running)
+        XCTAssertFalse(scope.presentation.hasPresenter(for: session))
+        XCTAssertNil(store.writerRunState(workspaceID: UUID(), tabID: tab, sessionID: id))
+        XCTAssertNil(store.writerRunState(workspaceID: workspace, tabID: UUID(), sessionID: id))
+        XCTAssertNil(store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: UUID()))
+        let duplicate = other.makeSession(tabID: UUID())
+        duplicate.installPersistentSessionBinding(.init(tabID: duplicate.tabID, sessionID: id, workspaceID: UUID()))
+        other.replaceSessions([duplicate.tabID: duplicate])
+        XCTAssertNil(read(), "A conflicting claim in another workspace cannot be filtered out before checking uniqueness")
+        other.replaceSessions([:])
+        XCTAssertEqual(read(), initial)
+        deletion.status = .deleting
+        XCTAssertNil(read())
+        deletion.status = .deleted
+        XCTAssertNil(read())
+        deletion.status = .live
+        session.installPersistentSessionBinding(.init(tabID: tab, sessionID: UUID(), workspaceID: workspace))
+        XCTAssertNil(read())
+        session.installPersistentSessionBinding(binding)
+        XCTAssertNotEqual(try XCTUnwrap(read()).identity, initial.identity)
+        scope.beginRetirement()
+        XCTAssertNil(read())
+    }
+
+    func testWriterRunStateInvalidatesOnInstallTransitionAndRemoval() async throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let tab = UUID(), id = UUID(), workspace = UUID()
+        let session = scope.makeSession(tabID: tab)
+        session.installPersistentSessionBinding(.init(tabID: tab, sessionID: id, workspaceID: workspace))
+        var observed: [AgentSessionRunState?] = []
+        let token = store.observeWriterRunStateChanges { changed in
+            guard changed.contains(id) else { return }
+            observed.append(store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: id)?.state)
+        }
+        defer { token.cancel() }
+        scope.replaceSessions([tab: session])
+        try await waitUntil("writer registration") { observed == [.idle] }
+        let archive = store.makeLaneArchiveAdmission([.init(workspaceID: workspace, tabID: tab, sessionID: id)])
+        XCTAssertTrue(archive.acquire())
+        try await waitUntil("archive hides the badge") { observed == [.idle, nil] }
+        archive.release()
+        try await waitUntil("aborted archive restores the badge") { observed == [.idle, nil, .idle] }
+        for state: AgentSessionRunState in [.running, .waitingForApproval, .failed, .idle, .running, .completed] {
+            let expected = observed + [state]
+            session.runState = state
+            try await waitUntil("writer transition to \(state)") { observed == expected }
+        }
+        scope.replaceSessions([:])
+        try await waitUntil("writer release") { observed.last == .some(nil) }
+        scope.replaceSessions([tab: session])
+        try await waitUntil("writer reinstallation") { observed.last == .some(.completed) }
+        scope.beginRetirement()
+        try await waitUntil("writer retirement before removal") { observed.last == .some(nil) }
+    }
+
     func testMissingManagedOrSelfCompactJoinCapabilityRetainsWithoutProbeOrRelease() async {
         for missingSelfCompact in [false, true] {
             let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
@@ -52,7 +196,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
                 scope.acknowledgeDrain()
             }
             var probes = 0
-            let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+            let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
                 managedInput: missingSelfCompact ? AgentSessionHostDrainTestEffects.empty : nil,
                 selfCompact: missingSelfCompact ? nil : AgentSessionHostDrainTestEffects.empty,
                 finishProvider: { _ in XCTFail("Missing capability is not provider teardown permission") },
@@ -92,7 +236,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
                     session.noteMonitorObservationInputsChanged()
                 }
             })
-            let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+            let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
                 managedInput: selfCompact ? AgentSessionHostDrainTestEffects.empty : join,
                 selfCompact: selfCompact ? join : AgentSessionHostDrainTestEffects.empty,
                 finishProvider: { _ in }, probe: { _, current in current() }
@@ -137,7 +281,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         let finishedPump = Task<Void, Never> {}
         await finishedPump.value
         session.codexFallbackPumpTask = finishedPump
-        let original = NSObject(), replacement = NSObject()
+        let original = AgentSessionHostDrainTestOwner(), replacement = AgentSessionHostDrainTestOwner()
         let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: original, adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in }, probe: { _, current in current() }
@@ -170,7 +314,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
             scope.replaceSessions([session.tabID: session])
             weakScope = scope
             weakSession = session
-            let owner = NSObject()
+            let owner = AgentSessionHostDrainTestOwner()
             let runtime = AgentSessionHostDrainRuntime.begin(scope: scope, owner: owner, adapters: .init(
                 managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
                 finishProvider: { [owner] _ in withExtendedLifetime(owner) {} }, probe: { _, current in current() }
@@ -204,7 +348,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         let entered = expectation(description: "probe suspended")
         let gate = AgentSessionLinkStopSignal<Bool>()
         var probes = 0
-        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in }, probe: { _, _ in
                 probes += 1
@@ -245,12 +389,14 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
 
         let replacementRunID = UUID()
         var stopJoinCount = 0
-        scope.appHooks.drainLinkSendEffectsForSession = { exact in
+        let delegate = AgentSessionScopeAppDelegateSpy()
+        delegate.onDrainLinkSendEffects = { exact in
             XCTAssertTrue(exact === session)
             exact.installRunID(replacementRunID)
         }
-        scope.appHooks.drainLinkStopEffectsForSession = { _ in stopJoinCount += 1 }
-        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+        delegate.onDrainLinkStopEffects = { _ in stopJoinCount += 1 }
+        scope.appDelegate = delegate
+        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in XCTFail("A stale drain cannot finish provider work") },
             probe: { _, _ in false }
@@ -277,7 +423,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         }
         var captures = 0
         var finishes = 0
-        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             captureProvider: { _ in
                 captures += 1
@@ -302,7 +448,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         let entered = expectation(description: "blocked probe entered")
         let siblingReleased = expectation(description: "sibling probe entered")
         let gate = AgentSessionLinkStopSignal<Bool>()
-        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in }, probe: { session, current in
                 if session === blocked { entered.fulfill()
@@ -343,7 +489,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
                     scope.noteSettlementChanged()
                 }
             )
-            let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+            let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
                 managedInput: selfCompact ? AgentSessionHostDrainTestEffects.empty : joins,
                 selfCompact: selfCompact ? joins : AgentSessionHostDrainTestEffects.empty,
                 finishProvider: { _ in XCTFail("Removed objects are not new provider targets") }, probe: { _, _ in false }
@@ -373,7 +519,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         }
         scope.continuation.scheduleTypedACPFollowUp(session: session, instruction: .providerOnly("unstarted"), launch: nil)
         await fulfillment(of: [entered], timeout: 5)
-        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in }, probe: { _, current in current() }
         ))
@@ -401,7 +547,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
             let session = scope.makeSession(tabID: UUID())
             scope.replaceSessions([session.tabID: session])
             let normalizedRunID = UUID()
-            let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+            let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
                 managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
                 captureProvider: { original in
                     XCTAssertTrue(original === session)
@@ -679,10 +825,11 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     func testCommandCapabilityRejectsConflictsAndSameIdentityRebind() throws {
         let workspaceID = UUID()
         let claim = AgentSessionCreationClaim(workspaceID: workspaceID)
-        var deletionInProgress = false
+        @MainActor final class Deletion { var inProgress = false }
+        let deletion = Deletion()
         let store = AgentSessionRuntimeStore(
             deletionStatus: { sessionID in
-                deletionInProgress && sessionID == claim.sessionID ? .deleting : .live
+                deletion.inProgress && sessionID == claim.sessionID ? .deleting : .live
             },
             reconcileContextWindow: { _ in }
         )
@@ -699,10 +846,10 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertNil(AgentSessionRuntimeStore.WriterReceipt(command), "Persistent provider tasks require restored admission")
         XCTAssertTrue(command.isCurrent)
         XCTAssertEqual(command.identity.restoration, session.currentRestorationBindingToken)
-        deletionInProgress = true
+        deletion.inProgress = true
         XCTAssertFalse(command.isCurrent)
         XCTAssertEqual(writer.query()?.commandRejection, .deleted)
-        deletionInProgress = false
+        deletion.inProgress = false
         XCTAssertTrue(command.isCurrent)
         let replica = AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })
         replica.installPersistentSessionBinding(binding)
@@ -920,5 +1067,30 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertTrue(scope.settlement(for: session).isSettled)
         scope.replaceSessions([session.tabID: AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })])
         XCTAssertEqual(scope.settlement(for: session).blockers, [.notInstalled])
+    }
+
+    func testTypedScopeAppDelegateBlocksSettlementAndDrainsWithoutClosureBag() async {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let delegate = AgentSessionScopeAppDelegateSpy()
+        scope.appDelegate = delegate
+        let session = scope.makeSession(tabID: UUID())
+        scope.replaceSessions([session.tabID: session])
+
+        delegate.hasPendingWorktree = true
+        XCTAssertTrue(scope.hasPendingHostEffects)
+        XCTAssertTrue(scope.settlement(for: session).blockers.contains(.worktree))
+
+        delegate.hasPendingWorktree = false
+        XCTAssertTrue(scope.settlement(for: session).isSettled)
+
+        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
+            managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
+            finishProvider: { _ in }, probe: { _, current in current() }
+        ))
+        drain.attemptRecovery()
+        let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+        XCTAssertEqual(outcome, .released)
+        XCTAssertGreaterThanOrEqual(delegate.drainedWorktrees, 1)
     }
 }

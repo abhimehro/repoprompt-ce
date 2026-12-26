@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptWorkspaceCore
 
 /// Admission for commands from an executable Agent route. A transport receipt proves the
@@ -83,7 +84,7 @@ struct AgentRunHostAdmission {
 
     func resolveStartSelection(
         arguments: [String: Value], resolvedTabID: UUID?, message: String
-    ) async throws -> AgentRunMCPToolService.StartSelection {
+    ) async throws -> AgentRunStartSelection {
         try await requireCurrent()
         guard let initialAvailability = activation.modelAvailability else { throw MCPFileToolAuthorityFailure.superseded }
         let selection = try await AgentRunMCPToolService.resolveStartSelection(
@@ -143,7 +144,12 @@ struct AgentRunHostAdmission {
     }
 
     func executeAgentRun(_ args: [String: Value]) async throws -> Value {
-        switch try makeHostToolService().resolveOperation(args) {
+        let operation = try makeHostToolService().resolveOperation(args)
+        if [.start, .steer, .respond].contains(operation), AgentWorkflowReference.isPresent(in: args) {
+            try await AgentWorkflowReference.prepareCatalog()
+            try await requireCurrent()
+        }
+        return switch operation {
         case .start: try await executeCanonicalStart(args)
         case .poll: try await executeControlRead(args, poll: true)
         case .wait: try await executeControlRead(args, poll: false)

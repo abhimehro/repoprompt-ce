@@ -1,10 +1,10 @@
 import Darwin
 import Foundation
 import os
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptMCPCore
 import RepoPromptProcess
 
 package actor ACPAgentSessionController {
@@ -406,19 +406,52 @@ package actor ACPAgentSessionController {
 
     var state: State = .idle {
         didSet {
+            _ = idleRetirement.admitWork()
             // A controller that can no longer run turns advertises nothing, whichever path retired it
             // (prompt or protocol failure, process exit, shutdown).
             switch state {
             case .failed, .closing, .closed:
                 clearAdvertisedCommands()
+                resetAntigravityToolInventory()
             case .idle, .launching, .initialized, .openingSession, .sessionOpen, .promptRunning:
                 break
             }
         }
     }
 
+    var idleRetirement = AgentIdleRetirement()
+
+    package func claimIdleRetirement() -> AgentIdleRetirement.Claim? {
+        guard !hasExecutionInFlight, heldSteeringReplacement == nil, supersededPromptTurnID == nil,
+              pendingPermissionRequests.isEmpty, antigravityOpenToolIDs.isEmpty,
+              !antigravityToolInventoryUncertain else { return nil }
+        return idleRetirement.claim()
+    }
+
+    package enum ToolInventory: Equatable {
+        case empty, open, uncertain
+    }
+
+    /// ACP updates lack a turn ID. Keep observed open-tool activity across prompt boundaries so
+    /// reconnect cannot retire a controller while a spanning native tool call is still open.
+    /// Tool IDs are opaque. Canonically equivalent Unicode spellings can name different calls.
+    var antigravityOpenToolIDs: Set<Data> = []
+    var antigravityToolInventoryUncertain = false
+
+    /// Native tools run inside this controller's process, so none is open before its first prompt
+    /// or after it can no longer run turns.
+    func resetAntigravityToolInventory() {
+        antigravityOpenToolIDs.removeAll()
+        antigravityToolInventoryUncertain = false
+    }
+
+    package var antigravityToolInventory: ToolInventory {
+        antigravityToolInventoryUncertain ? .uncertain : antigravityOpenToolIDs.isEmpty ? .empty : .open
+    }
+
     /// Provider-owned execution readiness, independent of the app's published run state.
     package var hasExecutionInFlight: Bool {
+        if processRetirementTask != nil, state != .closing { return false }
         if activePromptTurnID != nil { return true }
         switch state {
         case .launching, .initialized, .openingSession, .promptRunning, .closing:
@@ -433,7 +466,8 @@ package actor ACPAgentSessionController {
     var stderrChannel: FileHandleChunkChannel?
     var stdoutConsumerTask: Task<Void, Never>?
     var stderrConsumerTask: Task<Void, Never>?
-    var processWaitTask: Task<Void, Never>?
+    var processExitObserver: ChildProcessExitObserver?
+    var processRetirementTask: Task<Void, Never>?
     var shutdownTask: Task<Void, Never>?
     var stdoutFramer = LineFramer()
     var stderrFramer = LineFramer()
@@ -458,35 +492,6 @@ package actor ACPAgentSessionController {
     var recentDevinToolCallIDs: [String] = []
     var activePromptTurnID: UUID?
     var antigravityHeadlessTools: AntigravityHeadlessToolPolicy?
-
-    /// ACP updates lack a turn ID. Keep the observed open-tool inventory across prompt boundaries,
-    /// and never treat an overlapping prompt response as an idle-start completion.
-    /// Tool IDs are opaque. Canonically equivalent Unicode spellings can name different calls.
-    var antigravityOpenToolIDs: Set<Data> = [] {
-        didSet { publishAntigravityInventory() }
-    }
-
-    var antigravityToolInventoryUncertain = false {
-        didSet { publishAntigravityInventory() }
-    }
-
-    package enum ToolInventory {
-        case empty, open, uncertain
-    }
-
-    private nonisolated let inventorySnapshot = OSAllocatedUnfairLock(initialState: ToolInventory.empty)
-
-    private func publishAntigravityInventory() {
-        let snapshot: ToolInventory = antigravityToolInventoryUncertain ? .uncertain : antigravityOpenToolIDs.isEmpty ? .empty : .open
-        inventorySnapshot.withLock { $0 = snapshot }
-    }
-
-    /// The final synchronous prompt handoff cannot suspend to query the controller.
-    package nonisolated var antigravityToolInventory: ToolInventory {
-        inventorySnapshot.withLock { $0 }
-    }
-
-    var antigravityIdleStartTurnID: UUID?
     var activePromptRequestKey: String?
     var supersededPromptTurnID: UUID?
     var supersededPromptRequestKey: String?
@@ -530,6 +535,7 @@ package actor ACPAgentSessionController {
     var configuredAntigravityPermissionModeID: String?
     var expectedMCPRunID: UUID?
     var registeredExpectedAgentPID: pid_t?
+    var expectedPIDRegistration: Task<Void, Never>?
     #if DEBUG
         let rawACPCaptureURL: URL?
     #endif
@@ -626,6 +632,34 @@ package actor ACPAgentSessionController {
         #endif
     }
 
+    deinit {
+        eventsContinuation?.finish()
+        // A running retirement or shutdown task keeps the controller alive until
+        // cleanup is complete. Otherwise the last owner may have dropped a live
+        // session without a shutdown call. Transfer only this launch's resources.
+        guard shutdownTask == nil, processRetirementTask == nil else { return }
+        stdoutChannel?.close()
+        stderrChannel?.close()
+        process?.stdin?.closeFile()
+        let group = process?.processGroupID
+        let heartbeat = oracleRequestContext?.heartbeat
+        let observer = processExitObserver
+        let pid = registeredExpectedAgentPID
+        let name = mcpClientNameHint
+        let runID = expectedMCPRunID
+        Task { [host, provider, launchConfiguration] in
+            await heartbeat?.stop()
+            if let observer {
+                await ProcessTermination.terminateObservedProcessFamily(observer: observer, processGroupID: group)
+            }
+            if let pid, let name {
+                await host.clearExpectedAgentPID(pid, clientName: name, runID: runID)
+            }
+            await provider.cleanupLaunchArtifacts(for: launchConfiguration)
+            await host.finishControllerResources()
+        }
+    }
+
     package var hasReusableSession: Bool {
         state == .sessionOpen && process != nil && sessionID != nil
     }
@@ -718,7 +752,7 @@ package actor ACPAgentSessionController {
     /// The app may attach routing resources only to this still-live original process host.
     /// This is not session command admission or evidence of shutdown completion.
     package func hostForRoutingHandoff(expectedRunID: UUID) -> (any ACPAgentSessionHost)? {
-        guard expectedMCPRunID == expectedRunID, shutdownTask == nil,
+        guard expectedMCPRunID == expectedRunID, shutdownTask == nil, processRetirementTask == nil,
               state != .closing, state != .closed
         else { return nil }
         return host
@@ -769,7 +803,7 @@ package actor ACPAgentSessionController {
         _ modeID: String,
         yolo: Bool,
         allowPrivilegeIncrease: Bool = true,
-        isCurrent: (@MainActor @Sendable () -> Bool)? = nil
+        isCurrent: (@Sendable () async -> Bool)? = nil
     ) async throws {
         guard provider.providerID == .antigravity, await isCurrent?() != false,
               !yolo || antigravityFullAccessIsCurrent,
@@ -814,7 +848,7 @@ package actor ACPAgentSessionController {
     }
 
     func applyAntigravityPermissionModeSerialized(
-        _ modeID: String, yolo: Bool, changeID: UUID, isCurrent: (@MainActor @Sendable () -> Bool)?
+        _ modeID: String, yolo: Bool, changeID: UUID, isCurrent: (@Sendable () async -> Bool)?
     ) async throws {
         guard await isCurrent?() != false, antigravityPermissionChange?.id == changeID,
               !yolo || antigravityFullAccessIsCurrent else { return }
@@ -855,7 +889,7 @@ package actor ACPAgentSessionController {
         var testSteeringInterruptEntryWaiter: CheckedContinuation<Void, Never>?
         var testSteeringInterruptGate: CheckedContinuation<Void, Never>?
 
-        package func test_replayQuietNotifications(
+        package func test_replayNotifications(
             _ packets: [(String, [String: Any])], sessionID: String, loadReplay: Bool, activePrompt: Bool = true
         ) async -> [NormalizedAgentRuntimeEvent] {
             self.sessionID = sessionID
@@ -900,7 +934,7 @@ package actor ACPAgentSessionController {
                 return false
             }
         #endif
-        guard state == .sessionOpen, process != nil, sessionID != nil else { return false }
+        guard state == .sessionOpen, process != nil, sessionID != nil, idleRetirement.admitWork() else { return false }
         heldSteeringReplacement = nil
         didEmitTerminal = false
         lastPromptFailurePreservedSession = false
@@ -914,8 +948,8 @@ package actor ACPAgentSessionController {
         openCodeLimitGrace = grace
     }
 
-    package func bootstrap(permitsLaunch: (@MainActor @Sendable () -> Bool)? = nil) async throws -> BootstrapResult {
-        guard state == .idle else {
+    package func bootstrap(permitsLaunch: (@Sendable () async -> Bool)? = nil) async throws -> BootstrapResult {
+        guard state == .idle, idleRetirement.admitWork() else {
             throw ControllerError.invalidState(expected: "idle", actual: state)
         }
         try ProviderProcessLaunchPolicy.check(allowsLaunchInTests: allowsProviderProcessLaunchForTesting)
@@ -999,20 +1033,27 @@ package actor ACPAgentSessionController {
             throw error
         }
         process = spawned
+        let observer = ChildProcessExitObserver.observe(pid: spawned.pid)
+        processExitObserver = observer
         do {
             try startReaders(stdout: spawned.stdout, stderr: spawned.stderr)
         } catch {
-            spawned.stdout.readabilityHandler = nil
-            spawned.stderr.readabilityHandler = nil
-            spawned.stdin?.closeFile()
-            process = nil
-            _ = await ProcessTermination.terminateAndReap(pid: spawned.pid, processGroupID: spawned.processGroupID)
+            // Both descriptors are validated before either reader takes ownership.
+            try? spawned.stdout.close()
+            try? spawned.stderr.close()
             state = .failed
+            await retireProcess().value
             throw ControllerError.protocolViolation("Failed to start ACP process readers: \(error.localizedDescription)")
         }
+        defer {
+            if state != .sessionOpen, state != .closing, state != .closed {
+                // Keep the failed bootstrap phase for diagnostic callers. Resource
+                // retirement independently prevents any later prompt admission.
+                retireProcess()
+            }
+        }
         await registerExpectedAgentPIDIfNeeded(spawned.pid)
-        guard state == .launching, oracleRequestContext == nil || process != nil else {
-            await clearExpectedAgentPIDIfNeeded()
+        guard state == .launching, process != nil else {
             if oracleRequestContext != nil {
                 if state != .closing, state != .closed {
                     state = .failed
@@ -1021,7 +1062,7 @@ package actor ACPAgentSessionController {
             }
             throw ControllerError.transportClosed
         }
-        startProcessWaitTask(for: spawned)
+        startProcessWaitTask(for: observer)
         oracleRequestContext?.heartbeat?.start()
         await recordRunLaunchContract(
             event: "acp_launch_contract_resolved",
@@ -1156,7 +1197,7 @@ package actor ACPAgentSessionController {
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
         replacementToken: SteeringReplacementToken? = nil,
-        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
+        acknowledgeBeforeTerminal: (@Sendable () async -> Void)? = nil
     ) async throws {
         if steeringActivePrompt {
             try Task.checkCancellation()

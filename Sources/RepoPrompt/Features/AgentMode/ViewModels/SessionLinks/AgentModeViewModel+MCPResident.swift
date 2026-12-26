@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
 
@@ -156,7 +157,7 @@ extension AgentModeViewModel {
     /// Sanitized value-only snapshot. The exact owner is authorized by the calling surface;
     /// source text and protected interaction payloads are never projected here.
     static func mcpResidentStatusSnapshot(_ session: AgentTabSession, sessionID: UUID, title: String) -> AgentRunMCPSnapshot {
-        let state = Self.statusProjection(for: session).status
+        let state = AgentSessionLinkObservationProjection.statusProjection(for: session).status
         let status: AgentRunMCPSnapshot.Status = if state == .awaitingUser {
             .waitingForInput
         } else if state == .running {
@@ -202,8 +203,8 @@ extension AgentModeViewModel {
         counts: (idle: Int, running: Int, awaitingUser: Int, unavailable: Int)
     ) -> Value {
         .object([
-            "status": .string(statusProjection(for: session).status.rawValue),
-            "context": AgentSessionLinkResponseRenderer.contextLoadValue(observationContextLoad(for: session)),
+            "status": .string(AgentSessionLinkObservationProjection.statusProjection(for: session).status.rawValue),
+            "context": AgentSessionLinkResponseRenderer.contextLoadValue(session.observationContextLoad),
             "lane_count": .int(counts.idle + counts.running + counts.awaitingUser + counts.unavailable),
             "lane_states": .object([
                 "idle": .int(counts.idle), "running": .int(counts.running),
@@ -227,14 +228,6 @@ extension AgentModeViewModel {
         AgentMCPResidentTaskEnvelope.displayText(text, origin: origin, attribution: attribution)
     }
 
-    nonisolated static func externalClientMessageFrame(_ text: String, context: String?) -> String {
-        let body = AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(text))
-        let contextFrame = if let context, !context.isEmpty {
-            "<context>\n\(AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(context)))\n</context>\n"
-        } else { "" }
-        return "<client_message source=\"local_client\" verified=\"false\">\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
-    }
-
     func agentsMapResidentWriter(_ target: MCPResidentTarget) -> AgentSessionRuntimeStore.Command? {
         guard let command = linkExecutionRuntime.admit(endpoint: target.endpoint),
               command.writer.session === target.session, command.isCurrent else { return nil }
@@ -249,19 +242,6 @@ extension AgentModeViewModel {
 
     private static let residentPersistenceError = "Client task input was not dispatched because its transcript could not be saved. Check the session in the app before retrying."
 
-    private func hasProtectedResidentPrompt(_ session: TabSession) -> Bool {
-        session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil
-            || mcpRuntime.mcpPendingInteraction(for: session).map { $0.kind != .instruction } == true
-    }
-
-    private func hasAgentsMapProtectedPrompt(_ session: TabSession, includesHookGateOperation: Bool = true) -> Bool {
-        hasProtectedResidentPrompt(session)
-            || (includesHookGateOperation && session.hasActiveCodexHookGateOperation)
-            || !session.queuedUserInputRequests.isEmpty
-            || !session.queuedMCPElicitationRequests.isEmpty
-            || (session.runState == .waitingForUser && session.instructionContinuation == nil)
-    }
-
     static func agentsMapProviderRefusal(
         _ provider: AgentProviderKind?
     ) -> (AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code)? {
@@ -275,7 +255,7 @@ extension AgentModeViewModel {
         _ target: MCPResidentTarget
     ) -> (AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code)? {
         let session = target.session
-        if hasAgentsMapProtectedPrompt(session) {
+        if mcpRuntime.hasAgentsMapProtectedPrompt(session) {
             return (.needsApproval, .protectedPrompt)
         }
         if session.isAwaitingWorkspaceAdoption {
@@ -285,12 +265,8 @@ extension AgentModeViewModel {
             return (.busy, .notSendable)
         }
         if let refusal = Self.agentsMapProviderRefusal(session.selectedAgent) { return refusal }
-        switch AgentSessionLinkSteerAdmission.evaluate(
-            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                session: session, endpointMatchesGrant: true, isClosing: false
-            ),
-            runStateIsActive: session.runState.isActive, pendingPromptExists: false,
-            route: agentSessionLinkManagedSteerRoute(for: session)
+        switch session.directSendAdmission(
+            route: agentSessionLinkManagedSteerRoute(for: session), direct: true
         ) {
         case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
             return (.needsApproval, .providerReview)
@@ -341,7 +317,7 @@ extension AgentModeViewModel {
         externalInputMetadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: "Agents Map"),
         windowIsCurrent: @escaping @MainActor () -> Bool
     ) async -> AgentsMapDirectSend.Response {
-        let frame = Self.externalClientMessageFrame(text, context: externalInputMetadata.context)
+        let frame = AgentSessionMCPRuntime.externalClientMessageFrame(text, context: externalInputMetadata.context)
         guard let receipt = AgentSessionRuntimeStore.WriterReceipt(writer) else {
             return AgentsMapDirectSendService.refusal(
                 .submit(id: requestID, target: incarnation, text: text), status: .closedOrMissing, code: .targetChanged
@@ -376,21 +352,13 @@ extension AgentModeViewModel {
                 return result(.queued, itemID: itemID, admitted: true, accepted: true)
             case .steered, .runStarted, .deliveredToWaitingInstruction:
                 return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
-            case .providerPromptWritten:
-                // Active ACP steers settle `.providerPromptWritten` on every definite transport
-                // write (uncertain writes settle `.unconfirmed` -> `outcome_unknown`). The frozen v1
-                // direct-send status enum has no `submitted` value, so `.sent` reports that the
-                // frame reached the live provider transport (unlike `.queued` local deferral),
-                // not that the provider accepted it. Idle ACP startup observes a different
-                // boundary and may report `outcome_unknown` after a provider rejection.
-                return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
-            case .persisted, .runStartFailed:
+            case .providerPromptWritten, .persisted, .runStartFailed:
                 return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
             }
         case .active(_, .notAccepted, nil):
             return result(.busy, reason: .init(.notSendable))
         case let .active(_, _, itemID):
-            // Every active route schedules the initial save. A withdrawal that only schedules
+            // A steer with an appended row schedules the initial save. A withdrawal that only schedules
             // its compensating save cannot prove the row never became durable.
             return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
         case let .idle(.delivered(delivery), _):
@@ -417,7 +385,7 @@ extension AgentModeViewModel {
                 if !windowIsCurrent() || !writer.isCurrent {
                     return result(.closedOrMissing, reason: .init(.targetChanged))
                 }
-                if hasAgentsMapProtectedPrompt(target.session) {
+                if mcpRuntime.hasAgentsMapProtectedPrompt(target.session) {
                     return result(.needsApproval, reason: .init(.protectedPrompt))
                 }
                 return result(.busy, reason: .init(.notSendable))
@@ -429,7 +397,7 @@ extension AgentModeViewModel {
         session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity, displayText: String,
         frame: String, workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment],
         externalInputMetadata: AgentExternalInputMetadata?,
-        targetIsCurrent: @escaping @MainActor () -> Bool
+        targetIsCurrent: @escaping AgentDispatchCondition
     ) async throws -> MCPInstructionDispatch {
         try Task.checkCancellation()
         let result = await submitResidentTask(
@@ -469,7 +437,7 @@ extension AgentModeViewModel {
         frame: String, workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment],
         externalInputMetadata: AgentExternalInputMetadata?,
         originatingCommand: AgentSessionRuntimeStore.Command?,
-        targetIsCurrent: @escaping @MainActor () -> Bool
+        targetIsCurrent: @escaping AgentDispatchCondition
     ) async -> ResidentTaskOutcome {
         let busy = ResidentTaskOutcome.refused(.busy, .notSendable, legacy: Self.mcpResidentBusyError)
         guard !session.isAwaitingWorkspaceAdoption else { return busy }
@@ -487,19 +455,16 @@ extension AgentModeViewModel {
             return busy
         }
         let protectedPrompt = originatingCommand == nil
-            ? hasProtectedResidentPrompt(session) : hasAgentsMapProtectedPrompt(session)
+            ? mcpRuntime.hasProtectedResidentPrompt(session) : mcpRuntime.hasAgentsMapProtectedPrompt(session)
         guard !protectedPrompt else {
             return .refused(.needsApproval, .protectedPrompt, legacy: Self.mcpResidentProtectedError)
         }
         if originatingCommand != nil, let (status, code) = Self.agentsMapProviderRefusal(session.selectedAgent) {
             return .refused(status, code, legacy: Self.mcpResidentBusyError)
         }
-        let admission = AgentSessionLinkSteerAdmission.evaluate(
-            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                session: session, endpointMatchesGrant: true, isClosing: false
-            ),
-            runStateIsActive: session.runState.isActive, pendingPromptExists: false,
-            route: agentSessionLinkManagedSteerRoute(for: session)
+        let admission = session.directSendAdmission(
+            route: agentSessionLinkManagedSteerRoute(for: session),
+            direct: originatingCommand != nil
         )
         if !attachments.isEmpty {
             guard case .idleTurn = admission else {
@@ -507,15 +472,14 @@ extension AgentModeViewModel {
             }
             _ = attachmentRuntime
         }
-        let mapFence: (@MainActor () -> Bool)? = if originatingCommand != nil {
-            { @MainActor [weak self, weak session] in
-                guard let self, let session else { return false }
-                // A first-turn launch installs its own hook gate even when there is no review.
-                // Actual pending reviews are always protected, including this launch's own review.
-                return targetIsCurrent() && !hasAgentsMapProtectedPrompt(session, includesHookGateOperation: false)
-            }
-        } else {
-            nil
+        let mapFence = originatingCommand == nil ? nil : mcpRuntime.directDispatchFence(for: session, targetIsCurrent: targetIsCurrent)
+        if let originatingCommand, session.selectedAgent.acpProviderID != nil, admission == .steer(.acpQueued) {
+            guard let externalInputMetadata, workflow == nil, attachments.isEmpty else { return busy }
+            let queued = session.enqueueDirectSend(
+                displayText, metadata: externalInputMetadata, endpoint: endpoint,
+                command: originatingCommand, routeIsCurrent: targetIsCurrent
+            )
+            return queued ? .active(.acpQueued, .delivered(.queuedFollowUp), itemID: nil) : busy
         }
         switch admission {
         case let .blocked(failure):
@@ -554,27 +518,13 @@ extension AgentModeViewModel {
             guard case let .claimed(claim) = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
                 return busy
             }
-            let stopFence = AgentRunStartStopFence(session: session)
-            let payload = AgentSessionLinkMessageEnvelope.providerPayload(
-                envelope: frame, workflow: workflow,
-                housekeeping: runtimeHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance())
+            let (outcome, itemID) = await mcpRuntime.persistResidentTurn(
+                using: linkExecutionRuntime, session: session, endpoint: endpoint, claim: claim,
+                displayText: displayText, frame: frame, workflow: workflow,
+                routeSupport: runtimeHost.effectiveWorkflowRouteToolSupport,
+                externalInputMetadata: externalInputMetadata, attachments: attachments,
+                targetIsCurrent: targetIsCurrent, mapFence: mapFence
             )
-            var itemID: UUID?
-            let outcome = await linkExecutionRuntime.persistAndStartNoncomposerTurn(
-                session: session, tabID: session.tabID, workspaceID: endpoint.workspaceID,
-                claim: claim, displayText: displayText, providerMessage: payload, workflow: workflow,
-                attribution: nil, externalInputMetadata: externalInputMetadata, stopFence: stopFence,
-                attachments: attachments, prePersistIsCurrent: mapFence,
-                noteAppended: { itemID = $0 }
-            ) {
-                targetIsCurrent() && (mapFence?() ?? true)
-                    && self.composerSubmitRuntime.isCurrent(claim) && stopFence.permitsStart(of: session)
-                    && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                        session: session, endpointMatchesGrant: true, isClosing: false,
-                        ignoresComposerSubmissionInFlight: true,
-                        ignoresProviderSwitchStalenessAfterAcceptance: true
-                    )) == nil
-            }
             return .idle(outcome, itemID: itemID)
         }
     }

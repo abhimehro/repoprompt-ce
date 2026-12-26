@@ -111,7 +111,6 @@ extension AgentSessionLinkExecutionRuntime {
             endpoint: endpoint,
             session: session
         )
-        session.monitorObservationSignal.send(())
         requestUIRefresh(tabID: endpoint.tabID)
         return .scheduled
     }
@@ -545,7 +544,6 @@ extension AgentSessionLinkExecutionRuntime {
         // This is the reservation coordinator, not the producer. Do not cancel periodicProducerTask.
         attempt.task?.cancel()
         session.oversight.pendingAutoWake = nil
-        session.noteMonitorObservationInputsChanged()
         agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
     }
 
@@ -592,7 +590,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard !session.isComposerSubmissionInFlight else { return .isComposerSubmissionInFlight }
         guard !session.isPreparingInitialWorktree else { return .isPreparingInitialWorktree }
         guard !session.isChangingExecutionLocation else { return .isChangingExecutionLocation }
-        guard session.pendingInstructions.isEmpty else { return .pendingInstructions }
+        guard session.pendingInstructions.isEmpty, !session.hasPendingDirectSends else { return .pendingInstructions }
         guard session.pendingACPSteeringInstructions.isEmpty else { return .pendingACPSteeringInstructions }
         guard session.pendingClaudeSteeringInstructions.isEmpty else { return .pendingClaudeSteeringInstructions }
         guard !session.isSettlingACPBackgroundCompaction else { return .isSettlingACPBackgroundCompaction }

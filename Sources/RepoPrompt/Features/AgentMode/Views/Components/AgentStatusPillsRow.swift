@@ -7,9 +7,12 @@ import SwiftUI
 
 struct AgentStatusPillsRow: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @State private var shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons
+    private var shownButtons: Set<OptionalToolbarButton> {
+        GlobalSettingsStore.shared.shownOptionalToolbarButtons
+    }
+
     let agentModeVM: AgentModeViewModel?
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     let computerUse: AgentComputerUseComposerProps
     let computerUseTarget: AgentComposerSubmitTarget?
     let toggleComputerUse: (UUID, ObjectIdentifier) async -> Void
@@ -80,8 +83,6 @@ struct AgentStatusPillsRow: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: snapshot.selectedWorkflow?.id)
-        .onAppear { shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons }
-        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges) { shownButtons = $0 }
     }
 
     private var leadingPills: some View {
@@ -244,6 +245,10 @@ struct AgentStatusPillsRow: View {
                     runtimeVM: runtimeVM,
                     currentTabID: snapshot.currentTabID,
                     activeAgentSessionID: snapshot.activeAgentSessionID,
+                    codexWindow: snapshot.codexWindow,
+                    setCodexWindow: { selection, target in
+                        agentModeVM.setCodexContextWindow(selection, for: target)
+                    },
                     worktreeBindingsProvider: { sessionID, tabID in
                         agentModeVM.worktreeBindings(forAgentSessionID: sessionID, tabID: tabID)
                     }
@@ -262,11 +267,11 @@ struct AgentWorkspaceContextPill: View {
     let title: String
     let systemImage: String
     let action: () -> Void
-    @ObservedObject private var fonts = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     var body: some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
-                .font(fonts.preset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, AgentPillMetrics.horizontalPadding())
                 .frame(height: AgentPillMetrics.height())

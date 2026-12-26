@@ -22,10 +22,6 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
             runtime.canonicalTool(name: MCPWindowToolName.agentSelf, freshnessPolicy: .none) { [dependencies] _, args in
                 try await dependencies.executeAgentSelf(args)
             },
-            runtime.canonicalTool(name: MCPWindowToolName.selfNoop, freshnessPolicy: .none) { [dependencies] invocation, args in
-                _ = try await dependencies.requireAgentModeConnection(invocation.context, MCPWindowToolName.selfNoop)
-                return try await dependencies.executeAgentSelf(args)
-            },
             runtime.canonicalTool(name: MCPWindowToolName.selfConfigureWake, freshnessPolicy: .none) { [dependencies] invocation, args in
                 _ = try await dependencies.requireAgentModeConnection(invocation.context, MCPWindowToolName.selfConfigureWake)
                 return try await dependencies.executeAgentSelf(args)
@@ -33,7 +29,7 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
             runtime.canonicalTool(name: MCPWindowToolName.shareThoughts, freshnessPolicy: .none) { [dependencies] invocation, args in
                 try await Self.executeShareThoughts(args: args, invocationContext: invocation.context, dependencies: dependencies)
             },
-            runtime.canonicalTool(name: MCPWindowToolName.setStatus, freshnessPolicy: .none) { [dependencies] invocation, args in
+            runtime.canonicalTool(name: MCPWindowToolName.setStatus, freshnessPolicy: .none, effectBoundary: .claimedByImplementation) { [dependencies] invocation, args in
                 try await Self.executeSetStatus(args: args, invocationContext: invocation.context, dependencies: dependencies)
             },
             runtime.canonicalTool(name: MCPWindowToolName.waitForNextInstruction, freshnessPolicy: .none) { [dependencies] invocation, args in
@@ -91,6 +87,8 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
         // Invariant: background status updates are tab-scoped and must not steal tab focus.
         let appliedName: String? = try await MainActor.run {
             guard let sessionNameToApply else { return nil }
+            // Same main-actor turn as the rename: an expired call can no longer apply it late.
+            try MCPToolEffectAdmission.claimCurrent()
             let didRename = try targetWindow.agentModeViewModel.renameSession(
                 target: target,
                 to: sessionNameToApply,

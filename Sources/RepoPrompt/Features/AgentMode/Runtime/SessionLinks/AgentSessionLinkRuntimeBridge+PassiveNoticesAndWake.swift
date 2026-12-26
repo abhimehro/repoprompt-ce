@@ -1,5 +1,3 @@
-import AppKit
-import Combine
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
@@ -23,7 +21,7 @@ extension AgentSessionLinkRuntimeBridge {
     private func autoWakeConfigurationTarget(
         _ observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         operation: AgentSessionLinkAutoWakeDiagnostics.WakePolicyOperation
-    ) async -> (AgentSessionLinkEndpointHost, AgentSessionLinkEndpointCandidate, Int)? {
+    ) async -> (any AgentSessionLinkWakePolicyHost, AgentSessionLinkEndpointCandidate, Int)? {
         guard let host else {
             AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeHostMissing)
             return nil
@@ -162,7 +160,7 @@ extension AgentSessionLinkRuntimeBridge {
     private func managementEndpointsAreEligible(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
-        host: any AgentSessionLinkEndpointHost
+        host: any AgentSessionOversightLaunchHost
     ) -> Bool {
         let candidates = host.agentSessionLinkCandidates()
         guard let observer = candidates.first(where: { $0.domainEndpoint == observerEndpoint }),
@@ -561,7 +559,7 @@ extension AgentSessionLinkRuntimeBridge {
         command: AgentSessionLinkAutoWakeSnoozeCommand,
         origin: AgentSessionLinkAutoWakeSnoozeOrigin
     ) async -> Result<AgentSessionLinkAutoWakeSnoozeMutationOutcome, AgentSessionLinkAutoWakeSnoozeFailure> {
-        let host: AgentSessionLinkEndpointHost
+        let host: any AgentSessionLinkWakePolicyHost
         switch await resolveAutoWakeSnoozeHost(
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID,
@@ -608,7 +606,7 @@ extension AgentSessionLinkRuntimeBridge {
         targetSessionID: UUID,
         expectedReference: DomainAgentSessionLinkReference,
         operation: AgentSessionLinkAutoWakeDiagnostics.WakePolicyOperation
-    ) async -> Result<AgentSessionLinkEndpointHost, AgentSessionLinkAutoWakeSnoozeFailure> {
+    ) async -> Result<any AgentSessionLinkWakePolicyHost, AgentSessionLinkAutoWakeSnoozeFailure> {
         guard !isFrozenForTermination else {
             AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeFrozen)
             return .failure(.shuttingDown)

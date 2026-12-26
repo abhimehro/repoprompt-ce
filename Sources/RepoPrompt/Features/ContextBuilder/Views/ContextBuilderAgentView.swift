@@ -218,25 +218,13 @@ enum ContextBuilderBehaviorPresentation: Equatable {
 }
 
 struct ContextBuilderAgentView: View {
-    @ObservedObject var viewModel: ContextBuilderAgentViewModel
-    @ObservedObject var oracleViewModel: OracleViewModel
+    @Bindable var viewModel: ContextBuilderAgentViewModel
+    let oracleViewModel: OracleViewModel
+    @Binding var planningModelName: String
+    let availableModels: [AIModel]
     let windowID: Int
     var availableWidth: CGFloat
     let openGeneratedAnswerChat: (ContextBuilderGeneratedAnswerRoute) -> Void
-
-    init(
-        viewModel: ContextBuilderAgentViewModel,
-        oracleViewModel: OracleViewModel,
-        windowID: Int,
-        availableWidth: CGFloat,
-        openGeneratedAnswerChat: @escaping (ContextBuilderGeneratedAnswerRoute) -> Void
-    ) {
-        _viewModel = ObservedObject(wrappedValue: viewModel)
-        _oracleViewModel = ObservedObject(wrappedValue: oracleViewModel)
-        self.windowID = windowID
-        self.availableWidth = availableWidth
-        self.openGeneratedAnswerChat = openGeneratedAnswerChat
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -299,7 +287,7 @@ struct ContextBuilderAgentView: View {
     // MARK: - Context Builder Prompts
 
     @State private var showPromptsOverlay = false
-    @ObservedObject private var promptStorage = ContextBuilderPromptStorage.shared
+    private let promptStorage = ContextBuilderPromptStorage.shared
 
     // MARK: - Background Plan Section
 
@@ -402,8 +390,7 @@ struct ContextBuilderAgentView: View {
 
     /// The primary Oracle model that will be used for follow-up generation.
     private var planModelName: String {
-        let rawValue = oracleViewModel.promptViewModel.planningModelName
-        return AIModel.fromModelName(rawValue)?.displayName ?? "Select an Oracle model"
+        AIModel.fromModelName(planningModelName)?.displayName ?? "Select an Oracle model"
     }
 
     /// Text describing what MCP will do after Context Builder completes
@@ -700,8 +687,8 @@ struct ContextBuilderAgentView: View {
     /// Inline model picker for plan generation
     private var planModelPicker: some View {
         OptimizedModelPicker(
-            selection: $oracleViewModel.promptViewModel.planningModelName,
-            availableModels: oracleViewModel.promptViewModel.availableModels,
+            selection: $planningModelName,
+            availableModels: availableModels,
             font: .callout,
             widthStyle: .flexible()
         )

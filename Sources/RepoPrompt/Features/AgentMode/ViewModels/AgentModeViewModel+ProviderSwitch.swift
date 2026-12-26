@@ -78,6 +78,7 @@ extension AgentModeViewModel {
     /// committed .cancelled run must not count as live forever.
     private func providerSwitchSourceIsSettled(_ session: TabSession) -> Bool {
         !session.runState.isActive && session.agentTask == nil && !session.terminalCommitInProgress && session.activeRunOwnership == nil
+            && !session.composerState.hasDispatchingTurns && !runtimeSessionStore.attachments.hasUnsettledFiles(for: session)
     }
 
     enum ProviderSwitchDeadline: Hashable {
@@ -510,7 +511,7 @@ extension AgentModeViewModel {
         let nextSequence = session.nextSequenceIndex
         let state = session.runState
         let originalSlot = preview.originalHandoff
-        let stale = AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session)
+        let stale = AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session)
         let composition = preview.composition
         let wrapped = composeProviderSwitchPreviewDraft(composition, destination: preview.destination, session: session)
         let live: @MainActor () -> Bool = { [weak self] in
@@ -805,7 +806,7 @@ extension AgentModeViewModel {
                 transcript: session.transcript, items: session.items,
                 nextSequence: session.nextSequenceIndex, state: session.runState,
                 originalSlot: preview.originalHandoff,
-                stale: AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session), source: source,
+                stale: AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session), source: source,
                 reference: preview.historyReference, budget: budget
             )
             let carrier: AgentProviderHandover.Carrier? = switch preview.selected ?? .history {
@@ -829,17 +830,10 @@ extension AgentModeViewModel {
     }
 
     private func providerSwitchClaim(_ preview: ProviderSwitchPreview, discard: Bool = false, allowsPendingStartWithdrawal: Bool = true) -> AgentComposerSubmitClaim? {
-        guard providerSwitchPreviewIsCurrent(preview, content: !discard), let session = providerSwitchSession(for: preview), providerSwitchHasExactOwner(session),
-              let target = makeComposerSubmitTarget(tabID: preview.tabID, session: session) else { return nil }
-        let attempt = AgentComposerSubmitAttempt(
-            id: UUID(),
-            target: target,
-            inputRevision: 0,
-            noticeRevision: 0,
-            rawDraftSnapshot: session.draftText
+        guard providerSwitchPreviewIsCurrent(preview, content: !discard), let session = providerSwitchSession(for: preview), providerSwitchHasExactOwner(session) else { return nil }
+        return AgentReconnectAction.claimProviderLifecycleMutation(
+            in: self, session: session, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal
         )
-        guard case let .claimed(claim) = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal) else { return nil }
-        return claim
     }
 
     /// Explicit Generate is one ordinary source run. It never consumes the composer's workflow or
@@ -1002,10 +996,10 @@ extension AgentModeViewModel {
         let handoff = claim.scope.handoff
         guard let mutation = handoff.beginProviderSwitchMutation(command: command, previewID: preview.id) else { return false }
         providerSwitchBackgroundOutcome = nil
-        objectWillChange.send()
+        events.sendStateChange()
         defer {
             handoff.endProviderSwitchMutation(mutation.id)
-            objectWillChange.send()
+            events.sendStateChange()
         }
         func current() -> Bool {
             // Forcing deliberately mutates the source's live state (declines interactions, stops
@@ -1113,7 +1107,7 @@ extension AgentModeViewModel {
                 guard let retire = handoff.detachProviderForSwitch(
                     claim: claim, mutationID: mutation.id, retirementOverride: retirementOverride
                 ) else { return false }
-                objectWillChange.send()
+                events.sendStateChange()
                 _ = await providerSwitchAwaitDeadline(.retirementTail) { await retire()
                     return true
                 }

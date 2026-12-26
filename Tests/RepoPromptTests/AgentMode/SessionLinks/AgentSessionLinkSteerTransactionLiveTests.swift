@@ -328,8 +328,7 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                 let fixture = try makeFixture()
                 let session = fixture.session
                 session.installRunID(UUID())
-                let owner = session.beginRunAttempt(source: "waiting-quiet-race")
-                session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
+                let owner = session.beginRunAttempt(source: "waiting-owner-race")
                 session.runState = .waitingForUser
 
                 let resumed = Task { @MainActor in
@@ -351,12 +350,11 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                 } else {
                     XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "accepted task", tabID: fixture.tabID), .submitted)
                 }
-                XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner), "Acceptance precedes serial/augmentation waits")
                 XCTAssertTrue(session.items.contains { $0.kind == .user })
                 if replaceOwner {
                     _ = session.beginRunAttempt(source: "replacement-owner")
                 } else {
-                    session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
+                    _ = session.endRunAttempt(ifCurrentAttemptID: owner.attemptID, source: "waiting-owner-race")
                 }
                 session.codexDispatchSerialGate.finish(ticket)
                 try await AsyncTestWait.waitUntil("stale prepared row rollback") {
@@ -367,10 +365,8 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                 session.instructionContinuation?.resume(throwing: CancellationError())
                 session.instructionWait = nil
                 _ = try? await resumed.value
-                XCTAssertEqual(session.quietLedger.facts?.ordinaryThrough, 1)
                 if replaceOwner {
-                    let successor = try XCTUnwrap(session.activeRunOwnership)
-                    XCTAssertTrue(session.quietLedger.isOpen(owner: successor))
+                    XCTAssertNotNil(session.activeRunOwnership)
                 }
             }
         }
@@ -783,32 +779,37 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         session.selectedAgent = .claudeCode
         scope.replaceSessions([session.tabID: session])
         let tools = MCPToolExecutionRuntime()
-        let links = scope.makeLinkExecution(routeID: MCPRouteIdentityAllocator.allocateHost().routeID, commands: .init(
-            isAvailable: { true }, modelAvailability: { .init() }, workspaceID: { _ in workspaceID },
-            input: scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder()),
-            workspacePaths: { [] }, inputWorkspace: { session, command in
-                XCTAssertTrue(command?.writer.session === session)
-                XCTAssertTrue(command?.isCurrent == true)
-                return try await inputWorkspace(session)
-            }, initialThreadInput: { session, command in
-                XCTAssertTrue(command?.writer.session === session)
-                XCTAssertTrue(command?.isCurrent == true)
-                return try await initialThreadInput(session)
-            },
-            modelDisplayName: { $0.selectedModelRaw },
-            start: { _, _, _, _, _, _ in XCTFail("Active managed input must not call the legacy start adapter")
-                return nil
-            },
-            managedInputEnvironment: { _ in
-                .init(
-                    workspaceID: workspaceID,
-                    resourcesAreCurrent: inputResourcesAreCurrent,
-                    settings: .shared,
-                    tools: tools,
-                    validateResources: validateInputResources
-                )
-            }
-        ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
+        let links = scope.makeLinkExecution(
+            routeID: MCPRouteIdentityAllocator.allocateHost().routeID,
+            commands: TestLinkExecutionCommands(
+                scope: scope,
+                workspaceID: workspaceID,
+                inputWorkspace: { session, command in
+                    XCTAssertTrue(command?.writer.session === session)
+                    XCTAssertTrue(command?.isCurrent == true)
+                    return try await inputWorkspace(session)
+                },
+                initialThreadInput: { session, command in
+                    XCTAssertTrue(command?.writer.session === session)
+                    XCTAssertTrue(command?.isCurrent == true)
+                    return try await initialThreadInput(session)
+                },
+                managedInputEnvironment: { _ in
+                    .init(
+                        workspaceID: workspaceID,
+                        resourcesAreCurrent: inputResourcesAreCurrent,
+                        settings: .shared,
+                        tools: tools,
+                        validateResources: validateInputResources
+                    )
+                },
+                start: { _, _, _, _, _, _ in
+                    XCTFail("Active managed input must not call the legacy start adapter")
+                    return nil
+                }
+            ),
+            diagnostics: NoopAgentSessionLinkCatalogEventSink()
+        )
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
         let candidate = AgentSessionLinkEndpointCandidate(
             windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
@@ -861,7 +862,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
             _ = try? await response.value
         }
         let request = request()
-        let host = WindowStatesManager.shared
+        let host = WindowStatesManager.shared.sessionLinkHost
         XCTAssertNil(host.window(withID: f.candidate.windowID))
         let outcome = await host.agentSessionLinkPerformSteer(
             to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed }
@@ -934,7 +935,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         f.scope.replaceSessions([:])
         sibling = nil
         XCTAssertNotNil(retainedSibling(), "The actual producer must retain its exact object, not only its address")
-        let drain = AgentSessionHostDrainRuntime.begin(scope: f.scope, owner: NSObject(), adapters: .init(
+        let drain = AgentSessionHostDrainRuntime.begin(scope: f.scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: join, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in XCTFail("Removed objects are not current provider participants") },
             probe: { _, _ in XCTFail("No census cannot prove orphan producer exit")

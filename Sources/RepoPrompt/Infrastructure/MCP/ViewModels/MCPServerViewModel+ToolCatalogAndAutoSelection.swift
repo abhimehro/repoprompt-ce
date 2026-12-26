@@ -12,7 +12,6 @@ import RepoPromptWorkspaceContext
 //
 
 import AppKit
-import Combine
 import Foundation
 import JSONSchema
 import Logging
@@ -1006,7 +1005,7 @@ extension MCPServerViewModel {
             tabID: UUID?,
             expectedRunID: UUID?
         ) -> [DebugReadFileAutoSelectionTarget] {
-            routeResources.runRouteBindings.tabContextByConnectionID.compactMap { connectionID, context in
+            routeResources.runRouteBindings.tabContextByConnectionID.snapshot.compactMap { connectionID, context in
                 guard context.windowID == windowID else { return nil }
                 if let targetConnectionID, connectionID != targetConnectionID { return nil }
                 if targetConnectionID == nil {

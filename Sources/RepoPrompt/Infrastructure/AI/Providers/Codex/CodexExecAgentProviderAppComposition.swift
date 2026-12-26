@@ -5,6 +5,7 @@ import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptProcess
+import RepoPromptShared
 
 extension CodexExecAgentConfig {
     init(
@@ -101,7 +102,7 @@ private final class CodexExecAppHost: CodexExecAgentHost {
 
     func toolOverrideArguments() -> [String] {
         let toolPolicy = CodexOverrides.ToolPolicy(
-            toolOutputTokenLimit: MCPIntegrationHelper.desiredCodexToolOutputTokenLimit,
+            toolOutputTokenLimit: CodexOverrides.desiredToolOutputTokenLimit,
             shellToolEnabled: false,
             webSearchRequestEnabled: nil,
             multiAgentEnabled: false,

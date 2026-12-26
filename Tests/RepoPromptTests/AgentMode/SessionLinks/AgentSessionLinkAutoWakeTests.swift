@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import Observation
 import os
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
@@ -554,13 +555,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let installed = expectation(description: "instruction installed \(drift)")
             var bindings = 0
             var interactions = 0
-            let attachment = f.scope.presentation.attach(f.session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
                 binding: { _ in
                     bindings += 1
                     XCTAssertNotNil(f.session.instructionWait, "Publish the receipt before waiting state")
                     if bindings == 1 { installed.fulfill() }
-                }, interaction: { _ in interactions += 1 }
+                },
+                interaction: { _ in interactions += 1 }
             ))
             defer { f.scope.presentation.detach(attachment) }
             let waiting = Task { try await f.runtime.waitForInstruction(command: command, waitID: waitID, prompt: "Original", timeoutSeconds: nil) }
@@ -654,6 +655,109 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(drained)
         XCTAssertTrue(tools.hasActiveChildAgentRunWaits(runID: unrelatedRunID))
         tools.endAgentRunWaitScope(unrelatedWait.token, completion: completion)
+    }
+
+    func testCompletedTurnUnblocksProviderSwitchAfterFailedSelfCompaction() async throws {
+        let (host, f, resources, provider, _, _, _) = try await hostStartupFixture()
+        let session = f.session
+        provider.environment["ACP_ASSISTANT_TEXT_ON_PROMPT"] = "Carrying on."
+        provider.usesDefaultNormalizer = true
+        session.selfCompactState = .init(latest: .malformedRecovery())
+        let settled = session.selfCompactState
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("pending_self_compact"))
+
+        let prompt = "Carry on"
+        let row = AgentChatItem.user(prompt, sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let outcome = AgentRunStartOutcomeRecorder()
+        _ = try await host.scope.startup.start(
+            session: session, initialMessage: prompt, directStartOptions: .init(initialUserItemID: row.id), startOutcome: outcome,
+            claudeCoordinator: host.claudeCoordinator, links: f.runtime,
+            environment: host.makeStartupEnvironment(resources: resources)
+        )
+        XCTAssertTrue(outcome.outcome.didStart)
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("pending_self_compact"))
+        let producer = try XCTUnwrap(session.agentTask)
+        try await routeScriptedHostProvider(session)
+        await producer.value
+
+        XCTAssertEqual(session.runState, .completed)
+        try await AsyncTestWait.waitUntil("provider switch clears once the turn settles") {
+            host.scope.handoff.providerSwitchTransitionAdmission(session) == .clear
+        }
+        XCTAssertEqual(session.selfCompactState, settled)
+    }
+
+    func testFailedSendKeepsWhatTheEarlierTurnProvedAboutSelfCompaction() async throws {
+        let reply = "Carrying on."
+        for stopsMidReply in [true, false] {
+            let (host, f, resources, provider, _, _, _) = try await hostStartupFixture()
+            let session = f.session
+            provider.usesDefaultNormalizer = true
+            // The scheduler holds the first turn open so it can be stopped after a partial reply.
+            let scheduler = try AgentSessionLinkACPPromptScheduler(
+                directory: URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
+            )
+            defer {
+                if stopsMidReply { scheduler.exitNow() }
+            }
+            provider.environment = stopsMidReply
+                ? ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": scheduler.fifoPath]
+                : ["ACP_ASSISTANT_TEXT_ON_PROMPT": reply]
+            session.selfCompactState = .init(latest: .malformedRecovery())
+
+            func send(_ prompt: String) async throws -> Task<Void, Never> {
+                let row = AgentChatItem.user(prompt, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(row)
+                let outcome = AgentRunStartOutcomeRecorder()
+                _ = try await host.scope.startup.start(
+                    session: session, initialMessage: prompt, directStartOptions: .init(initialUserItemID: row.id), startOutcome: outcome,
+                    claudeCoordinator: host.claudeCoordinator, links: f.runtime,
+                    environment: host.makeStartupEnvironment(resources: resources)
+                )
+                XCTAssertTrue(outcome.outcome.didStart)
+                let producer = try XCTUnwrap(session.agentTask)
+                _ = try await routeScriptedHostProvider(session)
+                return producer
+            }
+
+            let first = try await send("Carry on")
+            if stopsMidReply {
+                _ = try await scheduler.waitForPrompt(1)
+                scheduler.emitChunk(1, text: reply)
+                try await AsyncTestWait.waitUntil("partial reply arrives") {
+                    session.items.contains { $0.kind == .assistant && $0.text.contains(reply) }
+                }
+                await host.scope.execution?.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+            }
+            await first.value
+            XCTAssertEqual(session.runState, stopsMidReply ? .cancelled : .completed)
+            XCTAssertTrue(session.items.contains { $0.kind == .assistant && $0.text.contains(reply) })
+            if !stopsMidReply {
+                session.appendItem(.system("A host notice after the reply", sequenceIndex: session.nextSequenceIndex))
+            }
+
+            provider.environment = ["ACP_FAIL_METHOD": "session/prompt"]
+            // Force the second send through a fresh process so it sees the failing environment.
+            await session.acpController?.shutdown()
+            session.acpController = nil
+            let second = try await send("Try again")
+            await second.value
+            try await AsyncTestWait.waitUntil("failed send settles") {
+                session.agentTask == nil && !session.terminalCommitInProgress
+            }
+
+            XCTAssertEqual(session.runState, .failed)
+            XCTAssertEqual(session.transcript.turns.count, 2)
+            XCTAssertEqual(session.transcript.turns.first?.terminalState, stopsMidReply ? .cancelled : .completed)
+            if stopsMidReply {
+                XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("pending_self_compact"))
+            } else {
+                try await AsyncTestWait.waitUntil("provider switch clears once the failed send settles") {
+                    host.scope.handoff.providerSwitchTransitionAdmission(session) == .clear
+                }
+            }
+        }
     }
 
     func testCanonicalProviderSwitchSummarySettlesWithoutPresenter() async throws {
@@ -814,7 +918,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
         XCTAssertTrue(FileManager.default.fileExists(atPath: imageURL.path))
         XCTAssertFalse(session.items.contains(where: { $0.id == row.id }))
-        XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+        XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
     }
 
     func testCanonicalComposerPublicationRefusalUsesPrepublicationCleanupOnly() async throws {
@@ -921,15 +1025,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(submissions.clearSubmittedDraft(claim))
         var didRefresh = false
         var deliveryWasOwnedAtRefresh = false
-        let presentation = scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in },
+        let presentation = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             binding: { observed in
                 deliveryWasOwnedAtRefresh = scope.messageDelivery.hasPending(for: ObjectIdentifier(observed))
                 didRefresh = scope.observation.catchUpDerivedTranscriptIfNeeded(for: observed, reason: .liveMutation)
                     || didRefresh
             }
         ))
+        defer { scope.presentation.detach(presentation) }
 
         let row = AgentChatItem.user(brief, dispatchedProviderText: message)
         let admission = submissions.acceptCanonicalInput(.init(
@@ -1556,9 +1659,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             _ = await AgentSessionHostDrainRuntime.shutdown([drain])
         }
         let session = f.session
-        let attachment = host.scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }
-        ))
+        let attachment = host.scope.presentation.attach(session, presenter: TestAgentSessionPresenter())
         let outcome = AgentRunStartOutcomeRecorder()
         let prompt = "Persist the admitted turn after detaching"
         // The direct startup runtime consumes the row published by its caller.
@@ -1923,7 +2024,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             _ = await creationSaveGate.requirement()
         }
         var frames: [AgentTranscriptPanePresentation] = []
-        let snapshots = agent.ui.transcript.$snapshot.sink { snapshot in
+        let snapshots = agent.ui.transcript.observeSnapshotsForTesting { snapshot in
             if snapshot.currentTabID == createdTabID { frames.append(snapshot.panePresentation) }
         }
         guard case let .accepted(send) = agent.enqueuePresentedComposerInput(
@@ -2346,7 +2447,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         if reattach {
             let original = try XCTUnwrap(presentation.currentAttachment(for: session))
             replacement = presentation.attachCurrent(
-                session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }),
+                session, presenter: TestAgentSessionPresenter(),
                 isDestinationCurrent: { [weak agent, weak session] in
                     guard let agent, let session else { return false }
                     return agent.sessions[session.tabID] === session
@@ -2494,7 +2595,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let authority = DomainAgentSessionLinkAuthority(identity: .init(
                 runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
             ))
-            let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared, toolAdvertisementInvalidator: { _ in })
+            let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared.sessionLinkHost, toolAdvertisementInvalidator: { _ in })
             var notifiedTargetIDs: [UUID] = []
             let notification = NotificationCenter.default.publisher(
                 for: .agentSessionLinkOverseerProjectionDidChange, object: agent
@@ -2636,7 +2737,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let observerSession = try XCTUnwrap(host.scope.sessions[siblingTab.id])
             observerSession.hasLoadedPersistedState = false
             let transition = observerSession.beginPersistentBindingTransition()
-            let leakedPhysicalAlias = WindowStatesManager.shared.agentSessionLinkCandidates().contains {
+            let leakedPhysicalAlias = WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCandidates().contains {
                 $0.sessionID == observerID && $0.windowID == window.windowID
             }
             XCTAssertFalse(leakedPhysicalAlias, "Unhydrated canonical session must not leak a physical window alias")
@@ -2869,7 +2970,15 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 let retained = await window.workspaceRuntimeRegistry?.runtime(for: workspace.id)
                 XCTAssertTrue(retained?.fileContextStore === rootLease.resources.files, "The running Agent still holds the original workspace runtime")
             }
+            let adopted = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                XCTAssertNil(agent.observedSession(for: session.tabID))
+            } onChange: {
+                adopted.withLock { $0 = true }
+            }
             try await activateVisibleLifetimeWorkspace(workspace, in: window)
+            XCTAssertTrue(adopted.withLock { $0 }, "Returning to a retained host must refresh an empty lookup.")
+            XCTAssertTrue(agent.observedSession(for: session.tabID) === session)
             if otherRoot != nil {
                 let visible = await window.workspaceFilesViewModel.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
                 XCTAssertEqual(visible.map(\.id), rootIDs)
@@ -3112,7 +3221,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let executor = try XCTUnwrap(host.scope.linkExecution)
         let endpoint = try XCTUnwrap(executor.agentSessionLinkObserverEndpoint(tabID: session.tabID))
-        let windows = WindowStatesManager.shared
+        let windows = WindowStatesManager.shared.sessionLinkHost
         let candidate = try XCTUnwrap(windows.agentSessionLinkCandidate(for: endpoint, includeLocation: false))
         var earlyResult: Result<Value, Error>?
         let question = Task<Value, Error> { @MainActor in
@@ -3252,9 +3361,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let authority = DomainAgentSessionLinkAuthority(identity: .init(
             runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
         ))
-        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared, toolAdvertisementInvalidator: { _ in })
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared.sessionLinkHost, toolAdvertisementInvalidator: { _ in })
         if let intentStore { await bridge.bootstrapIntentStore(intentStore) }
-        let candidates = WindowStatesManager.shared.agentSessionLinkCandidates(forSessionIDs: [observerID, targetSessionID], includeLocation: false)
+        let candidates = WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: [observerID, targetSessionID], includeLocation: false)
         XCTAssertEqual(candidates[observerID]?.map(\.domainEndpoint), [endpoint])
         XCTAssertEqual(candidates[targetSessionID]?.map(\.windowID), [host.routeID])
         let added = await bridge.addMonitorLink(observerSessionID: observerID, rawTargetSessionID: targetSessionID.uuidString)
@@ -3431,7 +3540,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             try await prepareNewChatReprompt(agent: agent, workspace: workspace, target: target, approved: prompt)
         }
         var selectionHistory: [UUID?] = []
-        let selections = window.promptManager.$activeComposeTabID.sink { selectionHistory.append($0) }
+        let selections = window.promptManager.activeComposeTabIDChanges.sink { selectionHistory.append($0) }
         defer { selections.cancel() }
         let saveGate = AutoWakeCatalogAuthorityGate()
         let originalSaver = host.scope.persistence.saver
@@ -3653,7 +3762,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var visited: [Int] = []
         var staleIntent: UUID?
         for index in [1, 2] {
-            let intent = try XCTUnwrap(manager.beginRuntimeVisitIntent(sessionID))
+            let intent = try XCTUnwrap(manager.sessionLinkHost.beginRuntimeVisitIntent(sessionID))
             if index == 1 { staleIntent = intent }
             let result = await window.navigateAgentDeepLinkTab(
                 session.tabID, sessionID: sessionID, workspaceID: workspace.id, existingVisitIntent: intent
@@ -3663,8 +3772,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(writes, 1, "Neither passive inventory nor a visit retries storage")
         XCTAssertTrue(visited.isEmpty)
         try FileManager.default.removeItem(at: destination)
-        let warningID = WindowStatesManager.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
-        let recovery = Task { await manager.retryRetainedAgentHostDrain(warningID: warningID) }
+        let warningID = AppAgentSessionLinkHost.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
+        let recovery = Task { await manager.sessionLinkHost.retryRetainedAgentHostDrain(warningID: warningID) }
         try await AsyncTestWait.waitUntil("explicit recovery enters the real writer") { writes == 2 }
         let cancelled = Task { await drain.wait(until: .now.advanced(by: .seconds(5))) }
         cancelled.cancel()
@@ -4731,27 +4840,28 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             windowID: routeID, workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID,
             persistentBindingGeneration: binding.generation, bindingTransitionGeneration: session.bindingTransitionGeneration
         )
-        let runtime = scope.linkExecution ?? scope.makeLinkExecution(routeID: endpoint.windowID, commands: .init(
-            isAvailable: isAvailable,
-            modelAvailability: { .init() },
-            workspaceID: { _ in workspaceID },
-            input: scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder()),
-            workspacePaths: { [] }, inputWorkspace: { _, _ in nil },
-            initialThreadInput: { session, _ in try await initialThreadInput(session) },
-            modelDisplayName: { $0.selectedModelRaw },
-            start: { command, text, _, _, outcome, _ in
-                XCTAssertTrue(command.isCurrent)
-                if let start { await start(command.writer.session, text, outcome) }
-                else { XCTFail("This fixture must never launch a provider") }
-                return nil
-            }
-        ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
+        let runtime = scope.linkExecution ?? scope.makeLinkExecution(
+            routeID: endpoint.windowID,
+            commands: TestLinkExecutionCommands(
+                scope: scope,
+                workspaceID: workspaceID,
+                isAvailable: isAvailable,
+                initialThreadInput: { session, _ in try await initialThreadInput(session) },
+                start: { command, text, _, _, outcome, _ in
+                    XCTAssertTrue(command.isCurrent)
+                    if let start { await start(command.writer.session, text, outcome) }
+                    else { XCTFail("This fixture must never launch a provider") }
+                    return nil
+                }
+            ),
+            diagnostics: NoopAgentSessionLinkCatalogEventSink()
+        )
         runtime.test_endpointRead = onEndpointRead
         if let workspace {
-            scope.persistence.composition = .init(
-                workspace: { workspace }, workspaceWithID: { $0 == workspace.id ? workspace : nil },
-                displayName: { _ in "Runtime send" }, isSuppressed: { false }, bypassesSuppression: { false },
-                isPreparedSavedHost: { true }, saveAdmission: { _ in nil },
+            scope.persistence.composition = TestPersistenceComposition(
+                workspace: { workspace },
+                workspaceWithID: { $0 == workspace.id ? workspace : nil },
+                displayName: "Runtime send",
                 creationIsCurrent: { $0.session.creationHandleIsCurrent($0) },
                 admitBinding: { $0.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) } }
             )
@@ -5114,7 +5224,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var release: CheckedContinuation<Void, Never>?
         defer { release?.resume() }
         let request = Task {
-            try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { _ in
+            try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { @MainActor _ in
                 await withCheckedContinuation { continuation in
                     release = continuation
                     entered.fulfill()
@@ -5177,8 +5287,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let baseText = "Exact provider input including the rendered supplement"
             let proof = origin == .user ? nil : await AgentSessionLinkProviderInputRelease.prove(claim, readProof: { _ in false })
             let text = proof == nil ? baseText : AgentSessionLinkPromptComposer.decorated(baseText, with: claim)
-            let attachment = f.scope.presentation.attach(f.session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
                 binding: { _ in
                     XCTAssertFalse(f.runtime.agentSessionLinkPromptClaimStore.isPending(claim), "Receipt precedes optional presentation")
                     available = false
@@ -5919,8 +6028,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let runID = try XCTUnwrap(session.runID)
         let attemptID = UUID()
         let completion = AgentSelfCompactNativeCompletionCoordinator(
-            load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-            isCurrentOwner: { _ in true }, dispatchNote: { _, _ in false }
+            host: SessionSelfCompactNativeCompletionTestHost(session: session)
         )
         defer { completion.cancelRuntimeWork() }
         XCTAssertTrue(completion.bindCompact(.init(requestID: noteID.requestID, stage: .compact), runID: runID, runAttemptID: attemptID))
@@ -6370,38 +6478,39 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             let leaseGate = TestReleaseFence(name: "dedicated Claude note bootstrap")
             defer { leaseGate.release() }
             let completion = AgentSelfCompactNativeCompletionCoordinator(
-                load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-                isCurrentOwner: { _ in true },
-                dispatchNote: { requestID, admissible in
-                    guard admissible() else { return false }
-                    session.selfCompactState.active?.phase = .dispatchingNote
-                    let fence = AgentRunStartStopFence(session: session)
-                    if exit == "entryStop" { session.stopState.invalidateScheduledStarts() }
-                    await runner.startRun(
-                        tabID: fixture.tabID, session: session, origin: origin,
-                        initialUserMessage: "", initialMessageForRun: AgentSelfCompactNoteEnvelope.frame("continue safely"),
-                        attachments: [], makeLease: { runID in
-                            MCPBootstrapLease(
-                                spec: .agentMode(tabID: fixture.tabID, runID: runID, gateID: UUID(), windowID: 1, agent: .claudeCode),
-                                mcpServerEnabler: { await leaseGate.enterAndWait()
-                                    return exit == "leaseCancellation"
-                                },
-                                policyInstaller: { spec in await MCPRoutingWaiter.notifyRouted(runID: spec.runID) },
-                                policyClearer: { _ in }
-                            )
-                        },
-                        selfCompactDispatchID: .init(requestID: requestID, stage: .note), stopFence: fence
-                    )
-                    return true
-                }
+                host: SessionSelfCompactNativeCompletionTestHost(
+                    session: session,
+                    dispatchNote: { requestID, admissible in
+                        guard admissible() else { return false }
+                        session.selfCompactState.active?.phase = .dispatchingNote
+                        let fence = AgentRunStartStopFence(session: session)
+                        if exit == "entryStop" { session.stopState.invalidateScheduledStarts() }
+                        await runner.startRun(
+                            tabID: fixture.tabID, session: session, origin: origin,
+                            initialUserMessage: "", initialMessageForRun: AgentSelfCompactNoteEnvelope.frame("continue safely"),
+                            attachments: [], makeLease: { runID in
+                                MCPBootstrapLease(
+                                    spec: .agentMode(tabID: fixture.tabID, runID: runID, gateID: UUID(), windowID: 1, agent: .claudeCode),
+                                    mcpServerEnabler: { await leaseGate.enterAndWait()
+                                        return exit == "leaseCancellation"
+                                    },
+                                    policyInstaller: { spec in await MCPRoutingWaiter.notifyRouted(runID: spec.runID) },
+                                    policyClearer: { _ in }
+                                )
+                            },
+                            selfCompactDispatchID: .init(requestID: requestID, stage: .note), stopFence: fence
+                        )
+                        return true
+                    }
+                )
             )
             session.selfCompactNativeCompletion = completion
-            defer { completion.cancelRuntimeWork() }
+            defer { session.selfCompactNativeCompletion = nil }
             XCTAssertTrue(completion.bindCompact(
                 .init(requestID: noteID.requestID, stage: .compact), runID: compactRunID, runAttemptID: compactAttemptID
             ))
             var publishedParked = false
-            let observation = session.monitorReadinessChangePublisher.sink { _ in
+            let observation = session.observeMonitorReadinessChanges {
                 MainActor.assumeIsolated {
                     if session.selfCompactState.active?.phase == .parked { publishedParked = true }
                 }
@@ -6478,13 +6587,16 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             session.selfCompactState.active?.admittedSupport = .claudeCode
             session.selfCompactDispatchIsCurrent = { refusal != "staleDispatch" }
             let completion = AgentSelfCompactNativeCompletionCoordinator(
-                load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-                isCurrentOwner: { _ in true }, dispatchNote: { _, _ in XCTFail("No note may dispatch")
-                    return false
-                }
+                host: SessionSelfCompactNativeCompletionTestHost(
+                    session: session,
+                    dispatchNote: { _, _ in
+                        XCTFail("No note may dispatch")
+                        return false
+                    }
+                )
             )
-            defer { completion.cancelRuntimeWork() }
             session.selfCompactNativeCompletion = refusal == "missingCoordinator" ? nil : completion
+            defer { session.selfCompactNativeCompletion = nil }
             let dispatchID = AgentSelfCompactionDispatchID(requestID: refusal == "bindRejected" ? UUID() : noteID.requestID, stage: .compact)
             try await runner.startRun(
                 tabID: fixture.tabID, session: session,
@@ -6904,7 +7016,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             render: AgentSessionLinkPrompts.rendered
         ))
         XCTAssertEqual(reOwed.laneGuidanceMode, .full)
-        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 17 supersedes"))
+        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 19 supersedes"))
         XCTAssertEqual(reOwed.inventoryGuidanceRevision, AgentSessionLinkPrompts.currentInventoryGuidanceRevision)
         XCTAssertTrue(reOwed.fragment.contains("`compact`"))
         XCTAssertTrue(reOwed.fragment.contains("`stop`"))
@@ -7973,7 +8085,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         func failAfterHandoff(_ message: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage) async throws {
             let attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
             if !attempt.isManual { XCTAssertEqual(attempt.requiredOverseerMessageOccurrence, message.occurrence) }
-            let claim = try reserveQuietWake(fixture)
+            let claim = try reservePendingWake(fixture)
             let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
             XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
             let released = runtime.agentSessionLinkHandoffProviderInput(
@@ -8151,7 +8263,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             runtime.agentSessionLinkPublishPassiveStatusNotices(Self.laneSnapshot(
                 observerEndpoint: observer, targetIndices: [], laneIndices: [0], overseerMessages: [message]
             ), to: observer)
-            let claim = try reserveQuietWake(fixture)
+            let claim = try reservePendingWake(fixture)
             XCTAssertEqual(session.oversight.pendingAutoWake?.requiredOverseerMessageOccurrence, message.occurrence)
             let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim)
             XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID))
@@ -8179,8 +8291,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 }
             )
             controller.test_installThreadState(threadID: "synthetic")
-            let receipt = try? await controller.startUserTurnWithPreparedPermissions(
-                text: released.text(""), attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil
+            let endpoint: any CodexSessionControlling = controller
+            let receipt = try? await endpoint.startUserTurnWithPreparedPermissions(
+                text: released.text(""), attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil, isolation: #isolation
             ) {
                 let retry = try runtime.agentSessionLinkRetryPendingBaseline(
                     for: session, dispatchID: claim.dispatchID, claim: XCTUnwrap(released.claim), proof: proof
@@ -8205,7 +8318,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let snapshot = try publishWakeWithStatusAndMessage(fixture)
         session.runState = .idle
         let wake = try XCTUnwrap(session.oversight.pendingAutoWake)
-        let claim = try reserveQuietWake(fixture)
+        let claim = try reservePendingWake(fixture)
         defer { runtime.cancelAgentSessionLinkAutoWake(for: snapshot.observerEndpoint, reason: .eligibilityLost) }
         let message = try XCTUnwrap(claim.overseerMessage)
         let instructions = runtime.providerSwitchInstructionStrings(session)
@@ -8296,7 +8409,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             let runtime = fixture.viewModel.linkExecutionRuntime
             let snapshot = try publishWakeWithStatusAndMessage(fixture)
             let message = try XCTUnwrap(snapshot.overseerMessages.first)
-            let claim = try reserveQuietWake(fixture)
+            let claim = try reservePendingWake(fixture)
             let runAttemptID = UUID()
             let prompt = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: runAttemptID)
             let batchID = UUID()
@@ -8498,7 +8611,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         session.oversight.routineWakeIntervalSeconds = 300
         session.runState = .running
         try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-        let claim = try reserveQuietWake(fixture)
+        let claim = try reservePendingWake(fixture)
         XCTAssertNil(claim.overseerMessage)
         let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim)
         XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID))
@@ -8525,7 +8638,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let clock = installSnoozeClock(fixture)
         try enableRoutineInterval(fixture, clock: clock, seconds: 300)
         let snapshot = try publishWakeWithStatusAndMessage(fixture)
-        let claim = try reserveQuietWake(fixture)
+        let claim = try reservePendingWake(fixture)
         XCTAssertNotNil(session.oversight.pendingAutoWake?.requiredOverseerMessageOccurrence)
         XCTAssertEqual(claim.passive?.receipt.deliveredStatuses.count, 1)
         XCTAssertEqual(claim.overseerMessage?.occurrence, snapshot.overseerMessages.first?.occurrence)
@@ -10129,11 +10242,6 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertNotNil(fixture.session.instructionContinuation)
 
         try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-        let reserved = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
-        let waitingClaim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
-            for: fixture.session, dispatchID: .autoWake(wakeID: reserved.wakeID)
-        ))
-        XCTAssertFalse(waitingClaim.routineQuietCheckIn, "a supported provider's waiting continuation is still ordinary")
         let response = try await waiting.value
         guard case let .laneUpdateAutoWake(wakeID) = response.origin else {
             return XCTFail("expected the waiting continuation to preserve lane-update origin")
@@ -10640,7 +10748,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
 
         fixture.session.runState = .idle
-        let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        let readiness = AgentSessionLinkDeliveryReadiness.snapshot(
             session: fixture.session,
             endpointMatchesGrant: true,
             isClosing: false
@@ -12394,6 +12502,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     }
 
     func testUnlinkedKeepAliveReachesNativeProviderWithoutCatalog() async throws {
+        try await runUnlinkedKeepAlive(afterStoppedReply: false)
+    }
+
+    func testPeriodicReplyCannotCompleteAnEarlierStoppedRequest() async throws {
+        try await runUnlinkedKeepAlive(afterStoppedReply: true)
+    }
+
+    private func runUnlinkedKeepAlive(afterStoppedReply: Bool) async throws {
         // Startup can reload connection flags. Use the test runner's isolated defaults, never
         // a real CLI connection or the user's defaults, and restore the fixture flag on exit.
         let defaults = UserDefaults.standard
@@ -12402,7 +12518,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         defer { defaults.set(previousConnection, forKey: "ClaudeCodeConnected") }
         let tabID = UUID()
         let controller = MonitorFakeNativeController()
-        await controller.setImmediateReplyDuringSend(true)
+        await controller.setImmediateReplyDuringSend(!afterStoppedReply)
+        addTeardownBlock { await controller.shutdown() }
         let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: tabID, name: "Unlinked Keep-alive")
         let viewModel = AgentModeViewModel(
             testWindowID: 41,
@@ -12423,6 +12540,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let sessionID = UUID()
         _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        if afterStoppedReply {
+            session.selfCompactState = .init(latest: .malformedRecovery(at: Date(timeIntervalSince1970: 1)))
+            session.appendItem(.user("Carry on", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(.assistant("Stopped here", sequenceIndex: session.nextSequenceIndex))
+            session.runState = .cancelled
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+            XCTAssertEqual(session.transcript.turns.last?.terminalState, .cancelled)
+        }
         let runtime = viewModel.linkExecutionRuntime
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
         viewModel.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
@@ -12443,6 +12568,17 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let sends = await controller.sentMessages
         XCTAssertEqual(sends, [AgentSessionLinkExecutionRuntime.periodicWakeMessage])
         XCTAssertNil(session.oversight.lastOversightWakeDispatch)
+        if afterStoppedReply {
+            await controller.completeLastTurn(text: "Periodic reply")
+            try await AsyncTestWait.waitUntil("The periodic turn settled through the native runner", timeout: 25) {
+                !session.runState.isActive && !session.terminalCommitInProgress && session.agentTask == nil
+            }
+            XCTAssertEqual(session.runState, .completed)
+            XCTAssertTrue(session.items.contains { $0.kind == .assistant && $0.text.contains("Periodic reply") })
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+            XCTAssertEqual(session.transcript.turns.count, 1)
+            XCTAssertTrue(session.selfCompactState.hasUnresolvedSettlement(in: session.transcript))
+        }
     }
 
     func testKeepAliveProjectionDoesNotArmOrReplaceDeadlinesAcross300Chats() throws {
@@ -12637,9 +12773,6 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let released = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: id, claim: claim, proof: proof)
         let original = try XCTUnwrap(released.claim)
         XCTAssertEqual(original.overseerMessage?.occurrence, message.occurrence)
-        XCTAssertNil(released.routineQuietMode)
-        XCTAssertNil(released.appendingPeriodicQuietInstruction(for: .antigravity))
-        XCTAssertNil(released.appendingPeriodicQuietInstruction(for: .codexExec))
         fence.revoke()
         XCTAssertThrowsError(try runtime.agentSessionLinkRetryPendingBaseline(
             for: session, dispatchID: .codexNativeSend(UUID()), claim: original, proof: proof
@@ -12650,33 +12783,6 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertNil(retry?.passive)
         session.oversight.periodicIdleWakeEnabled = false
         XCTAssertThrowsError(try runtime.agentSessionLinkRetryPendingBaseline(for: session, dispatchID: id, claim: original, proof: proof))
-    }
-
-    func testAntigravityPeriodicClaimlessReleaseUsesCapturedTokenAndRepeatIsOrdinary() async throws {
-        let (fixture, clock, endpoint) = try periodicFixture()
-        fixture.session.selectedAgent = .antigravity
-        seedMarkerLifetimeBaseline(fixture)
-        let runtime = fixture.viewModel.linkExecutionRuntime
-        let natural = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .headlessRun(runID: UUID())))
-        runtime.acceptAgentSessionLinkPromptClaim(natural)
-        let wakeID = try reservePeriodic(fixture, clock: clock, endpoint: endpoint)
-        fixture.session.oversight.pendingAutoWake?.phase = .preparingDispatch
-        let owner = fixture.session.beginRunAttempt(source: "test.periodic.token")
-        fixture.session.runState = .running
-        let rawID = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: owner.attemptID)
-        let monitoring = runtime.agentSessionLinkDecoratedProviderText(AgentSessionLinkExecutionRuntime.periodicWakeMessage, session: fixture.session, dispatchID: rawID)
-        XCTAssertNil(monitoring.claim)
-        let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: nil)
-        XCTAssertEqual(proof.routineQuietMode, .exactZeroToolToken)
-        XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: rawID))
-        let released = runtime.agentSessionLinkHandoffProviderInput(for: fixture.session, dispatchID: rawID, claim: nil, proof: proof)
-        XCTAssertEqual(released.routineQuietMode, .exactZeroToolToken)
-        XCTAssertTrue(released.text(AgentSessionLinkExecutionRuntime.periodicWakeMessage).contains("reply with exactly [rp:noop]"))
-        XCTAssertEqual(fixture.session.quietLedger.routineWakeID(owner: owner), wakeID)
-        XCTAssertFalse(fixture.session.liveItemIDs.contains(wakeID))
-        let repeatRelease = runtime.agentSessionLinkHandoffProviderInput(for: fixture.session, dispatchID: rawID, claim: nil, proof: proof)
-        XCTAssertNil(repeatRelease.routineQuietMode)
-        XCTAssertTrue(fixture.session.quietLedger.hasOrdinaryOccurrence(owner: owner))
     }
 
     func testPeriodicEmptyQueueAcquiresAndAcceptsWithoutAClaimOrRoutineStamp() throws {
@@ -12801,50 +12907,6 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         await finalizer.value
         XCTAssertNil(fixture.session.oversight.pendingAutoWake)
         XCTAssertNil(fixture.session.oversight.periodicDeadline)
-    }
-
-    func testAntigravityIntegratedRunnerCertifiesSuccessiveClaimlessPeriodicWakes() async throws {
-        let (fixture, clock, endpoint) = try periodicFixture()
-        fixture.session.selectedAgent = .antigravity
-        fixture.session.providerSessionID = "restored"
-        seedMarkerLifetimeBaseline(fixture)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("QuietPeriodicACP-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let script = try AgentSessionLinkACPServerScript.write(to: directory)
-        let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path, environment: ["ACP_LOAD": "1", "ACP_REPLY_TO_QUIET_TOKEN": "1"])
-        provider.usesDefaultNormalizer = true
-        let harness = AgentSessionLinkRunnerHarness(
-            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
-            acpProviderFactory: { _, _ in provider }, workspacePath: directory.path,
-            sessionLinkHost: fixture.viewModel, replayTranscript: true,
-            antigravityHostIsDrained: { runID in !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: endpoint.windowID, runID: runID) }
-        )
-        let runtime = fixture.viewModel.linkExecutionRuntime
-        let membership = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .headlessRun(runID: UUID())))
-        runtime.acceptAgentSessionLinkPromptClaim(membership)
-        var firstController: ACPAgentSessionController?
-        for ordinal in 1 ... 2 {
-            runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
-            let wakeID = try reservePeriodic(fixture, clock: clock, endpoint: endpoint)
-            let startup = try startPeriodicACP(fixture, harness: harness, wakeID: wakeID, endpoint: endpoint)
-            await startup.value
-            await fixture.session.agentTask?.value
-            XCTAssertEqual(fixture.session.runState, .completed)
-            XCTAssertEqual(provider.promptedMessages.count, ordinal)
-            XCTAssertTrue(try XCTUnwrap(provider.promptedMessages.last).userMessage.contains("reply with exactly [rp:noop]"))
-            XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: UInt64(ordinal), ordinaryThrough: 0))
-            XCTAssertEqual(fixture.session.items.filter { $0.quietCheckInWakeID == wakeID }.map(\.text), ["[rp:noop]"])
-            XCTAssertFalse(fixture.session.liveItemIDs.contains(wakeID))
-            XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-            if ordinal == 1 {
-                firstController = try XCTUnwrap(fixture.session.acpController)
-            } else {
-                XCTAssertTrue(fixture.session.acpController === firstController)
-            }
-            fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        }
-        await fixture.session.acpController?.shutdown()
     }
 
     func testPeriodicACPResumeFailurePreservesIdentityAndHandoffWithoutPrompting() async throws {
@@ -13520,7 +13582,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
 
 // C3: real claim reservation, preparation and physical fences; no provider process is launched.
 extension AgentSessionLinkAutoWakeTests {
-    private func reserveQuietWake(_ fixture: Fixture) throws -> AgentSessionLinkOutboundPromptClaim {
+    private func reservePendingWake(_ fixture: Fixture) throws -> AgentSessionLinkOutboundPromptClaim {
         let reserved = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
         reserved.task?.cancel()
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
@@ -13532,324 +13594,20 @@ extension AgentSessionLinkAutoWakeTests {
         return claim
     }
 
-    private func beginAndAcquireQuietWake(_ fixture: Fixture, claim: AgentSessionLinkOutboundPromptClaim) throws -> AgentRunOwnership {
-        let owner = fixture.session.beginRunAttempt(source: "test.quiet.physical")
-        fixture.session.runState = .running
-        // The adapter sees a running session, but must reuse the qualification frozen while idle.
-        XCTAssertEqual(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .codexNativeSend(UUID())), claim)
-        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
-        return owner
-    }
-
-    /// Marker-lifetime tests isolate the typed declaration owner, not catalog/native association.
-    /// Keep the ordinary fake catalog unchanged: it must not advertise an unproved quiet hint.
-    private func seedMarkerLifetimeBaseline(_ fixture: Fixture) {
-        XCTAssertNil(fixture.session.activeRunOwnership)
-        fixture.session.runState = .completed
-        fixture.session.appendItem(.user("Existing ordinary request", sequenceIndex: fixture.session.nextSequenceIndex))
-        fixture.session.appendItem(.assistant("Existing ordinary conclusion", sequenceIndex: fixture.session.nextSequenceIndex))
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        XCTAssertNotNil(fixture.session.transcript.turns.last?.request)
-    }
-
-    private func beginMarkerLifetimeOwner(_ fixture: Fixture, wakeID: UUID, routine: Bool = true) throws -> AgentRunOwnership {
-        XCTAssertNil(fixture.session.activeRunOwnership)
-        if fixture.session.runID == nil { fixture.session.installRunID(UUID()) }
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        let owner = fixture.session.beginRunAttempt(source: "test.marker-lifetime.typed-owner")
-        XCTAssertNotNil(fixture.session.quietLedger.baseline(owner: owner), "A completed ordinary turn must precede declaration setup")
-        fixture.session.runState = .running
-        fixture.session.quietLedger.recordPhysicalDispatch(
-            owner: owner, wakeID: wakeID, routineQuietCheckIn: routine, alreadyAcquired: false,
-            sourceRevision: fixture.session.sourceItemsRevision
-        )
-        return owner
-    }
-
-    private func beginMarkerLifetimeAttempt(
-        _ fixture: Fixture, claim: AgentSessionLinkOutboundPromptClaim, routine: Bool = true
-    ) throws -> AgentRunOwnership {
-        // Acquire the reservation before installing the isolated declaration owner. The real
-        // missing-evidence claim remains ordinary; no production hint gate is bypassed or changed.
-        XCTAssertFalse(claim.routineQuietCheckIn)
-        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
-        let wakeID = try XCTUnwrap(claim.dispatchID.autoWakeID)
-        let owner = try beginMarkerLifetimeOwner(fixture, wakeID: wakeID, routine: routine)
-        if routine {
-            var attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
-            XCTAssertEqual(attempt.wakeID, wakeID)
-            XCTAssertNil(attempt.quietMarkerProducerLifetime)
-            // This existing nonsemantic owner supplies ARC cleanup only, never certification.
-            attempt.quietMarkerProducerLifetime = try AgentQuietMarkerProducerLifetime(
-                wakeID: wakeID, binding: XCTUnwrap(fixture.session.currentRestorationBindingToken), session: fixture.session
-            )
-            fixture.session.oversight.pendingAutoWake = attempt
-        }
-        return owner
-    }
-
-    @discardableResult
-    private func appendMarkerLifetimeDeclaration(_ fixture: Fixture, owner: AgentRunOwnership, wakeID: UUID) throws -> UUID {
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-        let runID = try XCTUnwrap(fixture.session.runID)
-        let hostInvocationID = UUID()
-        XCTAssertTrue(fixture.session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID))
-        XCTAssertEqual(fixture.session.quietLedger.declarationBodyEntryCardinality(owner: owner), 0)
-        XCTAssertTrue(fixture.session.quietLedger.enterDeclarationBody(owner: owner, hostInvocationID: hostInvocationID))
-        XCTAssertTrue(fixture.session.quietLedger.acceptDeclarationBody(
-            owner: owner, hostInvocationID: hostInvocationID, wakeID: wakeID,
-            origin: .init(endpoint: endpoint, runID: runID, runAttemptID: owner.attemptID),
-            currentEndpoint: endpoint, currentRunID: runID
-        ))
-        // Direct owner fixtures do not run the tracker that completes a pending call row.
-        // One completed canonical execution preserves H without later pending-tool repair.
-        fixture.session.appendItem(.init(
-            kind: .toolResult, text: "{\"result\":\"done\"}", toolName: "self_noop", toolInvocationID: hostInvocationID,
-            toolArgsJSON: "{}", toolResultJSON: "{\"result\":\"done\"}", toolIsError: false,
-            sequenceIndex: fixture.session.nextSequenceIndex
-        ))
-        return hostInvocationID
-    }
-
-    private func assertSavedMarkerLifetimeRowsSurviveFreshRestore(
-        _ fixture: Fixture, savedTranscript: AgentTranscript? = nil, file: StaticString = #filePath, line: UInt = #line
-    ) throws {
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        let source = savedTranscript ?? fixture.session.transcript
-        let sourceRows = AgentTranscriptIO.workingSourceItems(from: source)
-        let expectedIDs = Set(sourceRows.filter { $0.quietCheckInWakeID != nil }.map(\.id))
-        XCTAssertFalse(expectedIDs.isEmpty, file: file, line: line)
-        // Normal persistence saves the canonical transcript WITH its local baseline carrier,
-        // not a raw source-array import that intentionally lacks that projection context.
-        let payload = try AgentSession(
-            id: fixture.sessionID, workspaceID: XCTUnwrap(fixture.workspaceManager.activeWorkspace?.id),
-            composeTabID: fixture.tabID, name: "Marker lifetime", transcript: source,
-            lastRunState: AgentSessionRunState.completed.rawValue
-        )
-        let loaded = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(payload))
-        let transcript = try XCTUnwrap(loaded.transcript, file: file, line: line)
-        let restored = AgentModeViewModel.TabSession(tabID: fixture.tabID)
-        restored.setItemsSilently(AgentTranscriptIO.workingSourceItems(from: transcript), reason: .persistedSessionHydration)
-        restored.transcript = transcript
-        XCTAssertTrue(restored.quietLedger.hiddenSourceIDs.isEmpty, file: file, line: line)
-        XCTAssertEqual(restored.quietLedger.facts, .zero, file: file, line: line)
-        XCTAssertEqual(Set(restored.items.filter { $0.quietCheckInWakeID != nil }.map(\.id)), expectedIDs, file: file, line: line)
-        let display = AgentTranscriptProjectionBuilder.build(from: transcript, excludingQuiet: true)
-        XCTAssertTrue(Set(display.workingRows.map(\.id)).isDisjoint(with: expectedIDs), "Saved stamps hide certified rows without a run ledger", file: file, line: line)
-        XCTAssertFalse(display.workingRows.contains { $0.toolName == "self_noop" || $0.text == "Declared closing" || $0.text == "private reasoning" }, file: file, line: line)
-        let ordinaryText = Set(restored.items.filter {
-            $0.quietCheckInWakeID == nil && ($0.kind == .user || $0.kind == .assistant)
-        }.map(\.text))
-        for text in ordinaryText {
-            XCTAssertTrue(display.workingRows.contains { $0.text == text }, "Restore must retain ordinary baseline text", file: file, line: line)
-        }
-    }
-
-    func testAntigravityColdAndRenewedCatalogQualifyExactTokenAndProviderSwapDemotes() async throws {
-        for variant in ["cold", "renewed", "swap"] {
-            let swapsProvider = variant == "swap"
-            let fixture = try makeFixture(catalogReady: variant == "renewed", fenceProviderLaunch: true)
-            fixture.session.selectedAgent = .antigravity
-            seedMarkerLifetimeBaseline(fixture)
-            try publishInventory(fixture, revision: 1)
-            fixture.session.oversight.autoWakeOnUpdates = true
-            try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-            let claim = try reserveQuietWake(fixture)
-            XCTAssertEqual(claim.routineQuietMode, .exactZeroToolToken)
-            XCTAssertTrue(claim.fragment.contains("reply with exactly [rp:noop]"))
-            XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.selfNoopHintIsCurrent(for: fixture.session))
-            let owner = fixture.session.beginRunAttempt(source: "test.quiet.token")
-            fixture.session.runState = .running
-            if variant == "renewed" {
-                _ = try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: false)
-            }
-            if swapsProvider {
-                fixture.session.selectedAgent = .claudeCode
-            }
-            let proof = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
-            XCTAssertEqual(proof.claim?.routineQuietMode, swapsProvider ? nil : .exactZeroToolToken)
-            if !swapsProvider {
-                XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
-                XCTAssertNotNil(fixture.session.quietLedger.candidateStartKey(owner: owner))
-                XCTAssertNil(fixture.session.quietLedger.displayCandidate)
-            }
-        }
-    }
-
-    func testAntigravityNonemptyOrUncertainInventoryOmitsLinkedAndPeriodicQuietInstructions() async throws {
-        for (periodic, known) in [(false, true), (true, true), (false, false), (true, false)] {
-            let fixture: Fixture
-            let wakeID: UUID
-            let rawID: AgentSessionLinkPromptDispatchID
-            if periodic {
-                let (configured, clock, endpoint) = try periodicFixture()
-                fixture = configured
-                fixture.session.selectedAgent = .antigravity
-                seedMarkerLifetimeBaseline(fixture)
-                let membership = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .headlessRun(runID: UUID())))
-                fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(membership)
-                wakeID = try reservePeriodic(fixture, clock: clock, endpoint: endpoint)
-                fixture.session.oversight.pendingAutoWake?.phase = .preparingDispatch
-                rawID = .headlessRun(runID: UUID())
-            } else {
-                fixture = try makeFixture(catalogReady: false, fenceProviderLaunch: true)
-                fixture.session.selectedAgent = .antigravity
-                seedMarkerLifetimeBaseline(fixture)
-                try publishInventory(fixture, revision: 1)
-                fixture.session.oversight.autoWakeOnUpdates = true
-                try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-                wakeID = try XCTUnwrap(fixture.session.oversight.pendingAutoWake?.wakeID)
-                fixture.session.oversight.pendingAutoWake?.task?.cancel()
-                rawID = .autoWake(wakeID: wakeID)
-            }
-            let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: "/unused")
-            let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
-            let controller = try ACPAgentSessionController(provider: provider, runRequest: request)
-            XCTAssertEqual(controller.antigravityToolInventory, .empty)
-            var update = ["sessionUpdate": "tool_call", "status": "pending"]
-            if known { update["toolCallId"] = "open" }
-            _ = await controller.test_replayQuietNotifications([("session/update", ["sessionId": "warm", "update": update])], sessionID: "warm", loadReplay: false)
-            XCTAssertEqual(controller.antigravityToolInventory, known ? .open : .uncertain)
-            fixture.session.acpController = controller
-            let runtime = fixture.viewModel.linkExecutionRuntime
-            if !periodic {
-                let claim = try reserveQuietWake(fixture)
-                XCTAssertNil(claim.routineQuietMode)
-                XCTAssertFalse(claim.fragment.contains("reply with exactly [rp:noop]"))
-            }
-            let owner = fixture.session.beginRunAttempt(source: "test.uncertain.token")
-            fixture.session.runState = .running
-            let monitoring = runtime.agentSessionLinkDecoratedProviderText("routine", session: fixture.session, dispatchID: rawID)
-            let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: monitoring.claim)
-            XCTAssertNil(proof.routineQuietMode)
-            XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: rawID))
-            let released = runtime.agentSessionLinkHandoffProviderInput(for: fixture.session, dispatchID: rawID, claim: monitoring.claim, proof: proof)
-            XCTAssertNil(released.routineQuietMode)
-            XCTAssertFalse(released.text("routine").contains("reply with exactly [rp:noop]"))
-            XCTAssertNil(fixture.session.quietLedger.candidateStartKey(owner: owner))
-            await controller.shutdown()
-        }
-    }
-
-    func testMissingReturnedNoopEvidenceKeepsPhysicalOriginAndReentryOrdinary() throws {
-        for provider in [AgentProviderKind.codexExec, .claudeCode] {
-            let fixture = try makeFixture(fenceProviderLaunch: true)
-            fixture.session.selectedAgent = provider
-            try publishInventory(fixture, revision: 1)
-            fixture.session.oversight.autoWakeOnUpdates = true
-            try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-            let claim = try reserveQuietWake(fixture)
-            XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.selfNoopHintIsCurrent(for: fixture.session), "A family-ready fixture without the returned definition is not quiet support")
-            XCTAssertFalse(claim.routineQuietCheckIn)
-            XCTAssertFalse(claim.fragment.contains("Nothing needed? Call self_noop"))
-            let owner = try beginAndAcquireQuietWake(fixture, claim: claim)
-            XCTAssertNil(fixture.session.quietLedger.candidateStartKey(owner: owner))
-            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
-            fixture.session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
-            XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1))
-            XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.isEmpty)
-            XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.quiet.complete"))
-            let replacement = fixture.session.beginRunAttempt(source: "test.quiet.replay")
-            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
-            fixture.session.sealQuietCheckIn(owner: replacement, terminalState: .completed, normal: true, hasSuccessor: false)
-            XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: 2, ordinaryThrough: 2))
-        }
-    }
-
-    func testManualAttentionAndUnqualifiedProviderClaimsStayOrdinary() throws {
-        for mode in ["manual", "attention", "devin", "otherACP"] {
-            let fixture = try makeFixture(fenceProviderLaunch: true)
-            fixture.session.selectedAgent = mode == "devin" ? .devin : mode == "otherACP" ? .openCode : .codexExec
-            try publishInventory(fixture, revision: 1)
-            fixture.session.oversight.autoWakeOnUpdates = true
-            try publishLane(
-                fixture,
-                linkSetRevision: 1,
-                queueRevision: 1,
-                attentionRequests: mode == "attention" ? [Self.attentionRequest(0)] : []
-            )
-            if mode == "manual" {
-                var attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
-                attempt.admissionBasis = .manual
-                fixture.session.oversight.pendingAutoWake = attempt
-            }
-            let claim = try reserveQuietWake(fixture)
-            XCTAssertFalse(claim.routineQuietCheckIn, mode)
-            let owner = try beginAndAcquireQuietWake(fixture, claim: claim)
-            fixture.session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
-            XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1), mode)
-        }
-    }
-
-    func testClearPreservesPendingQuietMarkerButManualMarkerRemainsVisibleInSuccessor() async throws {
-        for manual in [false, true] {
-            let fixture = try makeFixture(fenceProviderLaunch: true)
-            fixture.session.selectedAgent = .codexExec
-            seedMarkerLifetimeBaseline(fixture)
-            try publishInventory(fixture, revision: 1)
-            fixture.session.oversight.autoWakeOnUpdates = true
-            try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-            if manual {
-                var attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
-                attempt.admissionBasis = .manual
-                fixture.session.oversight.pendingAutoWake = attempt
-            }
-            let old = try reserveQuietWake(fixture)
-            let oldBinding = fixture.session.currentRestorationBindingToken
-            let oldOwner = try beginMarkerLifetimeAttempt(fixture, claim: old, routine: !manual)
-            let oldWake = try XCTUnwrap(old.dispatchID.autoWakeID)
-            let oldProducer = fixture.session.retainQuietMarkerProducer(for: old)
-            if !manual { try appendMarkerLifetimeDeclaration(fixture, owner: oldOwner, wakeID: oldWake) }
-            fixture.session.sealQuietCheckIn(owner: oldOwner, terminalState: .completed, normal: true, hasSuccessor: false)
-            XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: oldOwner, source: "test.old.complete"))
-            fixture.session.runState = .completed
-            // Ambiguous coordinator settlement is NOT physical producer completion.
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: old.dispatchID)
-            fixture.viewModel.clearChat(tabID: fixture.tabID)
-            XCTAssertEqual(fixture.session.currentRestorationBindingToken, oldBinding)
-            XCTAssertEqual(fixture.session.quietLedger.hiddenSourceIDs.contains(oldWake), !manual)
-            seedMarkerLifetimeBaseline(fixture)
-            try publishLane(fixture, linkSetRevision: 1, queueRevision: 2, edgeSequenceOffset: 10)
-            let successor = try reserveQuietWake(fixture)
-            let newOwner = try beginMarkerLifetimeAttempt(fixture, claim: successor)
-            try appendMarkerLifetimeDeclaration(fixture, owner: newOwner, wakeID: XCTUnwrap(successor.dispatchID.autoWakeID))
-            // The captured old cohort, not a claim-cache entry, survives slot retirement/clear.
-            let callback = Task { @MainActor [lifetime = oldProducer] in
-                fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(old)
-                withExtendedLifetime(lifetime) {}
-            }
-            XCTAssertEqual(fixture.session.quietLedger.hiddenSourceIDs.contains(oldWake), !manual)
-            await callback.value
-            XCTAssertEqual(fixture.session.items.first(where: { $0.id == oldWake })?.id, oldWake)
-            XCTAssertTrue(fixture.session.quietLedger.hostMarkerIDs.contains(oldWake))
-            fixture.session.sealQuietCheckIn(owner: newOwner, terminalState: .completed, normal: true, hasSuccessor: false)
-            XCTAssertEqual(fixture.session.quietLedger.facts?.ordinaryThrough, manual ? 1 : 0)
-            XCTAssertEqual(fixture.session.quietLedger.hiddenSourceIDs.contains(oldWake), !manual)
-            XCTAssertEqual(fixture.session.items.first(where: { $0.id == oldWake })?.quietCheckInWakeID, manual ? nil : oldWake)
-            // Hydration retires the materialized ledger mask, not its durable row certificate.
-            let rows = fixture.session.items
-            fixture.session.setItemsSilently(rows, reason: .persistedSessionHydration)
-            XCTAssertFalse(fixture.session.quietLedger.hiddenSourceIDs.contains(oldWake))
-            XCTAssertEqual(fixture.session.items.first(where: { $0.id == oldWake })?.quietCheckInWakeID, manual ? nil : oldWake)
-            XCTAssertTrue(try fixture.session.quietLedger.hiddenSourceIDs.contains(XCTUnwrap(successor.dispatchID.autoWakeID)))
-            try assertSavedMarkerLifetimeRowsSurviveFreshRestore(fixture)
-        }
-    }
-
     func testLateW1AcceptanceCannotClearSameFingerprintW2StopOrFailure() throws {
         for stop in [false, true] {
             let fixture = try makeFixture(fenceProviderLaunch: true)
             try publishInventory(fixture, revision: 1)
             fixture.session.oversight.autoWakeOnUpdates = true
             try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-            let first = try reserveQuietWake(fixture)
+            let first = try reservePendingWake(fixture)
             XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: first.dispatchID))
             fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: first.dispatchID)
             let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
             XCTAssertTrue(fixture.viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(false, for: endpoint))
             XCTAssertTrue(fixture.viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(true, for: endpoint))
             try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-            let second = try reserveQuietWake(fixture)
+            let second = try reservePendingWake(fixture)
             XCTAssertNotEqual(first.dispatchID, second.dispatchID)
             XCTAssertEqual(first.passiveQueue, second.passiveQueue)
             XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: second.dispatchID))
@@ -13868,1085 +13626,28 @@ extension AgentSessionLinkAutoWakeTests {
             XCTAssertNotNil(fixture.session.oversight.pendingAutoWake, "genuinely new edge remains admissible")
         }
     }
-}
 
-private actor QuietMarkerProducerHolder {
-    private var lifetime: AgentQuietMarkerProducerLifetime?
-    init(_ lifetime: AgentQuietMarkerProducerLifetime?) {
-        self.lifetime = lifetime
-    }
-
-    func release() {
-        lifetime = nil
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    private func sealedPendingMarker() throws -> (Fixture, AgentSessionLinkOutboundPromptClaim) {
-        let fixture = try makeFixture(fenceProviderLaunch: true)
-        fixture.session.selectedAgent = .codexExec
-        seedMarkerLifetimeBaseline(fixture)
-        try publishInventory(fixture, revision: 1)
-        fixture.session.oversight.autoWakeOnUpdates = true
-        try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-        let claim = try reserveQuietWake(fixture)
-        let owner = try beginMarkerLifetimeAttempt(fixture, claim: claim)
-        let invocation = try appendMarkerLifetimeDeclaration(fixture, owner: owner, wakeID: XCTUnwrap(claim.dispatchID.autoWakeID))
-        fixture.session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
-        XCTAssertEqual(fixture.session.items.first(where: { $0.toolInvocationID == invocation })?.quietCheckInWakeID, claim.dispatchID.autoWakeID)
-        XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.pending.sealed"))
-        fixture.session.runState = .completed
-        return (fixture, claim)
-    }
-
-    func testLastProducerReleaseOnAndOffMainActorRetiresOnlyUnmaterializedMarker() async throws {
-        for offActor in [false, true] {
-            let (fixture, claim) = try sealedPendingMarker()
-            let wakeID = try XCTUnwrap(claim.dispatchID.autoWakeID)
-            var producer = fixture.session.retainQuietMarkerProducer(for: claim)
-            weak var lifetime = producer
-            XCTAssertNotNil(lifetime)
-            XCTAssertTrue(producer === fixture.session.retainQuietMarkerProducer(for: claim))
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: claim.dispatchID)
-            XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-            XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
-            if offActor {
-                let holder = QuietMarkerProducerHolder(producer)
-                producer = nil
-                XCTAssertNotNil(lifetime)
-                await holder.release()
-            } else { producer = nil }
-            try await AsyncTestWait.waitUntil("final release cleans pending ID on MainActor") {
-                await MainActor.run { !fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID) }
-            }
-            XCTAssertNil(lifetime)
-            XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 0))
-            try assertSavedMarkerLifetimeRowsSurviveFreshRestore(fixture)
-        }
-    }
-
-    func testQueuedMainActorCallbackStronglyRetainsSharedLifetimeAcrossClearAndSlotRetirement() async throws {
-        let (fixture, claim) = try sealedPendingMarker()
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        let savedBeforeClear = fixture.session.transcript
-        let wakeID = try XCTUnwrap(claim.dispatchID.autoWakeID)
-        var producer = fixture.session.retainQuietMarkerProducer(for: claim)
-        weak var lifetime = producer
-        let gate = AutoWakeCatalogAuthorityGate()
-        let callback = Task { @MainActor [producer] in
-            _ = await gate.requirement()
-            fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(claim)
-            withExtendedLifetime(producer) {}
-        }
-        await gate.waitUntilEntered()
-        producer = nil
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: claim.dispatchID)
-        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-        fixture.viewModel.clearChat(tabID: fixture.tabID)
-        XCTAssertNotNil(lifetime)
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
-        await gate.open()
-        await callback.value
-        try await AsyncTestWait.waitUntil("queued callback releases its producer lifetime") {
-            await MainActor.run { lifetime == nil }
-        }
-        XCTAssertTrue(fixture.session.liveItemIDs.contains(wakeID))
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID), "materialized marker retains its own verdict")
-        XCTAssertEqual(fixture.session.items.first(where: { $0.id == wakeID })?.quietCheckInWakeID, wakeID)
-        try assertSavedMarkerLifetimeRowsSurviveFreshRestore(fixture, savedTranscript: savedBeforeClear)
-        // Retain an actual source anchor after the working suffix no longer contains the row.
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        XCTAssertNotNil(fixture.session.fullTranscriptProjection.rowAnchorIndex[wakeID])
-        fixture.session.setItemsSilentlyForRetentionCompaction([])
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
-        fixture.session.clearDerivedTranscriptCaches()
-        XCTAssertFalse(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID), "both row and source anchor really retired")
-    }
-
-    func testLateFinalReleaseCannotPruneReplacementBindingAndSavedStampsSurviveEmptyLedgerRestore() async throws {
-        let (fixture, claim) = try sealedPendingMarker()
-        let previousInvocations = Set(fixture.session.items.compactMap(\.toolInvocationID))
-        let wakeID = try XCTUnwrap(claim.dispatchID.autoWakeID)
-        var producer = fixture.session.retainQuietMarkerProducer(for: claim)
-        weak var lifetime = producer
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: claim.dispatchID)
-        let old = fixture.session.currentRestorationBindingToken
-        _ = try XCTUnwrap(fixture.viewModel.test_installPersistentSessionBinding(
-            sessionID: UUID(), on: fixture.session, updateWorkspaceMetadata: true
-        ))
-        XCTAssertNotEqual(fixture.session.currentRestorationBindingToken, old)
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.isEmpty)
-        // Reuse the wake ID deliberately, but create a new current owner/body/canonical pair.
-        // The replacement producer belongs to this binding; old cleanup must not retire it.
-        seedMarkerLifetimeBaseline(fixture)
-        let successor = try beginMarkerLifetimeOwner(fixture, wakeID: wakeID)
-        let replacementProducer = try AgentQuietMarkerProducerLifetime(
-            wakeID: wakeID, binding: XCTUnwrap(fixture.session.currentRestorationBindingToken), session: fixture.session
-        )
-        defer { withExtendedLifetime(replacementProducer) {} }
-        let newInvocation = try appendMarkerLifetimeDeclaration(fixture, owner: successor, wakeID: wakeID)
-        XCTAssertFalse(previousInvocations.contains(newInvocation), "The replacement body has its own exact host identity, not copied declaration evidence")
-        fixture.session.sealQuietCheckIn(owner: successor, terminalState: .completed, normal: true, hasSuccessor: false)
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
-        producer = nil
-        try await AsyncTestWait.waitUntil("old producer reference releases") { await MainActor.run { lifetime == nil } }
-        // A MainActor round trip drains final-release work queued before it.
-        await Task { @MainActor in }.value
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
-        try assertSavedMarkerLifetimeRowsSurviveFreshRestore(fixture)
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    func testNativeClaudeSuspendedAcceptanceRetainsQuietMarkerAcrossClearAndSuccessor() async throws {
-        let fixture = try makeFixture()
-        fixture.session.selectedAgent = .claudeCode
-        seedMarkerLifetimeBaseline(fixture)
-        let projection = try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: true)
-        let routeToken = try XCTUnwrap(projection.routeToken)
-        fixture.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
-        fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in routeToken }
-        fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, tabID in
-            candidate == routeToken && tabID == fixture.tabID
-        }
-        try publishInventory(fixture, revision: 1)
-        fixture.session.oversight.autoWakeOnUpdates = true
-        try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-        let claim = try reserveQuietWake(fixture)
-        let owner = try beginMarkerLifetimeAttempt(fixture, claim: claim)
-        let gate = AutoWakeCatalogAuthorityGate()
-        await fixture.nativeController.setSendSuspension { _ = await gate.requirement() }
-        addTeardownBlock { await gate.open() }
-        let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(fixture.session.runID))
-        let producer = Task { @MainActor in
-            await fixture.viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(
-                session: fixture.session, text: "", attachments: [], intent: intent,
-                allowsCatalogRouteControllerRecovery: false
-            )
-        }
-        await gate.waitUntilEntered()
-        let wakeID = try XCTUnwrap(claim.dispatchID.autoWakeID)
-        try appendMarkerLifetimeDeclaration(fixture, owner: owner, wakeID: wakeID)
-        fixture.session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
-        XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 0))
-        XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.claude.sealed"))
-        fixture.session.runState = .completed
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        let savedBeforeClear = fixture.session.transcript
-        fixture.viewModel.clearChat(tabID: fixture.tabID)
-        weak var cohort = fixture.session.oversight.pendingAutoWake?.quietMarkerProducerLifetime
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: claim.dispatchID)
-        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-        XCTAssertNotNil(cohort, "only the suspended native local, not the retired reservation, owns this lifetime")
-        let successor = fixture.session.beginRunAttempt(source: "test.claude.successor")
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
-        await gate.open()
-        _ = await producer.value
-        XCTAssertTrue(fixture.session.liveItemIDs.contains(wakeID))
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
-        XCTAssertEqual(fixture.session.items.first(where: { $0.id == wakeID })?.quietCheckInWakeID, wakeID)
-        XCTAssertEqual(fixture.session.activeRunOwnership, successor)
-        try assertSavedMarkerLifetimeRowsSurviveFreshRestore(fixture, savedTranscript: savedBeforeClear)
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    func testAnchoredQuietRowsRetireAtProjectionInstallAndCannotBecomePendingOnReload() throws {
-        let fixture = try makeFixture(fenceProviderLaunch: true)
-        fixture.session.selectedAgent = .codexExec
-        seedMarkerLifetimeBaseline(fixture)
-        try publishInventory(fixture, revision: 1)
-        fixture.session.oversight.autoWakeOnUpdates = true
-        try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-        let claim = try reserveQuietWake(fixture)
-        let owner = try beginMarkerLifetimeAttempt(fixture, claim: claim)
-        let wakeID = try XCTUnwrap(claim.dispatchID.autoWakeID)
-        let producer = try XCTUnwrap(fixture.session.retainQuietMarkerProducer(for: claim))
-        defer { withExtendedLifetime(producer) {} }
-        try appendMarkerLifetimeDeclaration(fixture, owner: owner, wakeID: wakeID)
-        let thinking = AgentChatItem.thinking("private reasoning", sequenceIndex: fixture.session.nextSequenceIndex)
-        fixture.session.appendItem(thinking)
-        let assistant = AgentChatItem.assistant("Declared closing", sequenceIndex: fixture.session.nextSequenceIndex)
-        fixture.session.noteAcceptedStream(.init(type: "content", text: assistant.text), owner: owner)
-        fixture.session.appendItem(assistant)
-        fixture.session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
-        XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.rows.sealed"))
-        fixture.session.runState = .completed
-        let memberIDs = Set([thinking.id, assistant.id])
-        let rows = fixture.session.items.filter { memberIDs.contains($0.id) }
-        XCTAssertEqual(rows.count, 2)
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        let savedBeforeRemoval = fixture.session.transcript
-        let beforeRemoval = AgentTranscriptProjectionBuilder.build(from: savedBeforeRemoval, excludingQuiet: true)
-        for row in rows {
-            XCTAssertEqual(row.quietCheckInWakeID, wakeID)
-            XCTAssertFalse(fixture.session.quietLedger.hiddenSourceIDs.contains(row.id), "Member stamps are not pending-marker entries")
-            XCTAssertNotNil(fixture.session.fullTranscriptProjection.rowAnchorIndex[row.id])
-            XCTAssertFalse(beforeRemoval.workingRows.contains { $0.id == row.id })
-        }
-        _ = try fixture.session.removeItem(at: XCTUnwrap(fixture.session.items.firstIndex { $0.id == assistant.id }))
-        _ = try fixture.session.removeItem(at: XCTUnwrap(fixture.session.items.firstIndex { $0.id == thinking.id }))
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        let retainedDisplay = AgentTranscriptProjectionBuilder.build(from: fixture.session.transcript, excludingQuiet: true)
-        for row in rows {
-            XCTAssertFalse(fixture.session.liveItemIDs.contains(row.id))
-            XCTAssertFalse(fixture.session.quietLedger.hiddenSourceIDs.contains(row.id), "A retained member anchor cannot turn into a pending marker")
-            if fixture.session.fullTranscriptProjection.rowAnchorIndex[row.id] != nil {
-                XCTAssertFalse(retainedDisplay.workingRows.contains { $0.id == row.id }, "A retained canonical anchor keeps its saved certification")
-            }
-        }
-        // Retire any canonical prefix anchors through their actual cache owner, then install the
-        // empty presentation before hydration. Neither retired assistant nor thinking may become pending.
-        fixture.session.clearDerivedTranscriptCaches()
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        for row in rows {
-            XCTAssertNil(fixture.session.fullTranscriptProjection.rowAnchorIndex[row.id])
-            XCTAssertFalse(fixture.session.quietLedger.hiddenSourceIDs.contains(row.id))
-        }
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
-        fixture.session.setItemsSilently(rows, reason: .persistedSessionHydration)
-        fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
-        let restoredDisplay = AgentTranscriptProjectionBuilder.build(from: fixture.session.transcript, excludingQuiet: true)
-        for row in rows {
-            XCTAssertFalse(fixture.session.quietLedger.hiddenSourceIDs.contains(row.id), "rehydrated assistant/thinking cannot masquerade as pending markers")
-            XCTAssertEqual(fixture.session.items.first(where: { $0.id == row.id })?.quietCheckInWakeID, wakeID)
-            XCTAssertTrue(restoredDisplay.workingRows.contains { $0.id == row.id }, "A raw partial-row import without its ordinary baseline fails visible; it is not a normal persisted transcript")
-        }
-        XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID), "a genuinely capable unmaterialized marker stays pending")
-        XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 0))
-        try assertSavedMarkerLifetimeRowsSurviveFreshRestore(fixture, savedTranscript: savedBeforeRemoval)
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    func testPeriodicActualReservationWithPendingRowsFreezesOrdinaryClaimAndZeroQuietSentence() throws {
-        for provider in [AgentProviderKind.claudeCode, .codexExec] {
-            let (fixture, clock, endpoint) = try periodicFixture()
-            fixture.session.selectedAgent = provider
-            try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: true)
-            let wakeID = try reservePeriodic(fixture, clock: clock, endpoint: endpoint)
-            XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.admissionBasis, .periodic)
-            try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-            let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
-                for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)
-            ))
-            XCTAssertFalse(claim.routineQuietCheckIn)
-            XCTAssertFalse(claim.fragment.contains("Nothing needed? Call self_noop"))
-            XCTAssertFalse(
-                try XCTUnwrap(claim.passive).receipt.deliveredStatuses.isEmpty,
-                "negative control carries real pending content, not an absent claim"
-            )
-            fixture.session.oversight.retirePeriodicScheduling()
-        }
-    }
-}
-
-private actor QuietWakeSendOrder {
-    private var count = 0
-    func advance() -> Int {
-        count += 1
-        return count
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    func testW1CutoffNineAcceptanceDuringW2FailureAtTenPaysOnlyNineAndCannotRearmPhysicalWake() async throws {
-        let fixture = try makeFixture()
-        fixture.session.selectedAgent = .claudeCode
-        let projection = try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: true)
-        let routeToken = try XCTUnwrap(projection.routeToken)
-        fixture.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
-        fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in routeToken }
-        fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, tabID in
-            candidate == routeToken && tabID == fixture.tabID
-        }
-        try publishInventory(fixture, revision: 1)
-        fixture.session.oversight.autoWakeOnUpdates = true
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-        typealias Notices = AgentSessionLinkPassiveStatusNotices
-        var reducer = Notices(observerEndpoint: endpoint, queueEpoch: Self.laneQueueEpoch)
-        func sample(_ status: Notices.Status, _ settled: UInt64, _ ordinary: UInt64) -> Notices.Sample {
-            .init(
-                reference: Self.laneReference(0),
-                targetEndpoint: Self.laneTargetEndpoint(0),
-                targetSessionID: Self.targetID(0),
-                displayName: "Build API",
-                status: status,
-                idleForSend: status == .idle,
-                runFacts: .init(settledThrough: settled, ordinaryThrough: ordinary)
-            )
-        }
-        func publish() {
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: endpoint)
-        }
-        reducer.enable(samples: [sample(.idle, 8, 8)], linkSetRevision: 1)
-        reducer.setAutoWakeLanes([.init(
-            reference: Self.laneReference(0),
-            targetEndpoint: Self.laneTargetEndpoint(0),
-            targetSessionID: Self.targetID(0),
-            isEffectivelySelected: true
-        )])
-        reducer.reconcile(samples: [sample(.idle, 9, 9)], linkSetRevision: 1, deliverable: true)
-        publish()
-        let first = try reserveQuietWake(fixture)
-        let firstOwner = try beginAndAcquireQuietWake(fixture, claim: first)
-        let firstGate = AutoWakeCatalogAuthorityGate()
-        let secondGate = AutoWakeCatalogAuthorityGate()
-        let order = QuietWakeSendOrder()
-        await fixture.nativeController.setSendSuspension {
-            switch await order.advance() {
-            case 1: _ = await firstGate.requirement()
-            case 2: _ = await secondGate.requirement()
-            default: break
-            }
-        }
-        addTeardownBlock { await firstGate.open()
-            await secondGate.open()
-        }
-        let firstIntent = try ClaudeNativeSessionIntent.runAttempt(ownership: firstOwner, runID: XCTUnwrap(fixture.session.runID))
-        let w1 = Task { @MainActor in
-            await fixture.viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(
-                session: fixture.session, text: "", attachments: [], intent: firstIntent, allowsCatalogRouteControllerRecovery: false
-            )
-        }
-        await firstGate.waitUntilEntered()
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: first.dispatchID)
-        XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: firstOwner, source: "test.w1.local-finished"))
-        fixture.session.runState = .completed
-        reducer.reconcile(samples: [sample(.idle, 10, 10)], linkSetRevision: 1, deliverable: true)
-        publish()
-        let second = try reserveQuietWake(fixture)
-        XCTAssertNotEqual(first.dispatchID, second.dispatchID)
-        let secondOwner = try beginAndAcquireQuietWake(fixture, claim: second)
-        let secondIntent = try ClaudeNativeSessionIntent.runAttempt(ownership: secondOwner, runID: XCTUnwrap(fixture.session.runID))
-        let w2 = Task { @MainActor in
-            await fixture.viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(
-                session: fixture.session, text: "", attachments: [], intent: secondIntent, allowsCatalogRouteControllerRecovery: false
-            )
-        }
-        await secondGate.waitUntilEntered()
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkRetractAutoWakeForUserStop(fixture.session)
-        fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: second.dispatchID)
-        let failedTen = try XCTUnwrap(fixture.session.oversight.suppressedWakeFingerprint)
-        XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: secondOwner, source: "test.w2.stopped"))
-        fixture.session.runState = .completed
-        await firstGate.open()
-        _ = await w1.value
-        XCTAssertTrue(try fixture.session.liveItemIDs.contains(XCTUnwrap(first.dispatchID.autoWakeID)))
-        // The fixture routes this production-created frozen receipt to its own reducer, exactly as
-        // the shared bridge does in the app; never synthesize a newer payment from current facts.
-        let firstReceipt = try XCTUnwrap(first.passive?.receipt)
-        XCTAssertEqual(firstReceipt.deliveredStatuses.first?.settledThrough, 9)
-        reducer.apply(firstReceipt)
-        XCTAssertEqual(reducer.deliveredRunThrough(for: Self.laneReference(0)), 9)
-        XCTAssertEqual(reducer.snapshot.entries.first?.ordinaryThrough, 10)
-        XCTAssertEqual(fixture.session.oversight.suppressedWakeFingerprint, failedTen)
-        let calls = await fixture.nativeController.sentCount
-        XCTAssertEqual(calls, 2)
-        for index in 0 ..< 5 {
-            reducer.reconcile(samples: [sample(.running, UInt64(10 + index), 10)], linkSetRevision: 1, deliverable: true)
-            reducer.reconcile(samples: [sample(.idle, UInt64(11 + index), 10)], linkSetRevision: 1, deliverable: true)
-            publish()
-            XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-        }
-        XCTAssertEqual(fixture.session.oversight.suppressedWakeFingerprint, failedTen)
-        let after = await fixture.nativeController.sentCount
-        XCTAssertEqual(after, calls, "quiet round trips/metadata cannot produce another physical call")
-        await secondGate.open()
-        _ = await w2.value
-        try reducer.apply(XCTUnwrap(second.passive?.receipt))
-        XCTAssertEqual(reducer.deliveredRunThrough(for: Self.laneReference(0)), 10)
-        XCTAssertTrue(reducer.snapshot.entries.isEmpty)
-        reducer.reconcile(samples: [sample(.idle, 16, 16)], linkSetRevision: 1, deliverable: true)
-        publish()
-        XCTAssertNotNil(fixture.session.oversight.pendingAutoWake, "new ordinary work may admit under unchanged controls")
-        fixture.session.oversight.pendingAutoWake?.task?.cancel()
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    func testLateUnknownW1AcceptanceRebasesDebtWithoutClearingW2AndFreshProofRedisclosesOnlyWithoutFailure() throws {
-        for storedFailure in [false, true] {
-            let fixture = try makeFixture(fenceProviderLaunch: true)
-            try publishInventory(fixture, revision: 1)
-            fixture.session.oversight.autoWakeOnUpdates = true
-            let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-            typealias Notices = AgentSessionLinkPassiveStatusNotices
-            var reducer = Notices(observerEndpoint: endpoint, queueEpoch: Self.laneQueueEpoch)
-            func sample(_ status: Notices.Status, _ proof: AgentRunQuietFacts?) -> Notices.Sample {
-                .init(
-                    reference: Self.laneReference(0),
-                    targetEndpoint: Self.laneTargetEndpoint(0),
-                    targetSessionID: Self.targetID(0),
-                    displayName: "Build API",
-                    status: status,
-                    runFacts: proof
-                )
-            }
-            func publish() {
-                fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: endpoint)
-            }
-            reducer.enable(samples: [sample(.running, .init(settledThrough: 8, ordinaryThrough: 8))], linkSetRevision: 1)
-            reducer.setAutoWakeLanes([.init(reference: Self.laneReference(0), targetEndpoint: Self.laneTargetEndpoint(0), targetSessionID: Self.targetID(0), isEffectivelySelected: true)])
-            reducer.reconcile(samples: [sample(.running, .init(settledThrough: 10, ordinaryThrough: 10))], linkSetRevision: 1, deliverable: true)
-            reducer.reconcile(samples: [sample(.idle, nil)], linkSetRevision: 1, deliverable: true)
-            publish()
-            let first = try reserveQuietWake(fixture)
-            XCTAssertNil(first.passive?.receipt.deliveredStatuses.first?.settledThrough)
-            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: first.dispatchID))
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: first.dispatchID)
-            XCTAssertTrue(fixture.viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(false, for: endpoint))
-            XCTAssertTrue(fixture.viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(true, for: endpoint))
-            publish()
-            let second = try reserveQuietWake(fixture)
-            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: second.dispatchID))
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: second.dispatchID)
-            let failure = try XCTUnwrap(fixture.session.oversight.suppressedWakeFingerprint)
-            fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(first)
-            try reducer.apply(XCTUnwrap(first.passive?.receipt))
-            XCTAssertEqual(reducer.deliveredRunThrough(for: Self.laneReference(0)), 8)
-            XCTAssertEqual(reducer.snapshot.entries.first?.fromStatus, .idle)
-            XCTAssertFalse(try XCTUnwrap(reducer.snapshot.entries.first).isRoutineWakeEligible)
-            XCTAssertEqual(reducer.snapshot.wakeEligibilityFingerprint, failure)
-            XCTAssertEqual(fixture.session.oversight.suppressedWakeFingerprint, failure)
-            if !storedFailure { fixture.session.oversight.clearWakeSuppression() }
-            for _ in 0 ..< 5 {
-                reducer.reconcile(samples: [sample(.idle, nil)], linkSetRevision: 1, deliverable: true)
-                publish()
-                XCTAssertNil(fixture.session.oversight.pendingAutoWake, "unpaired debt cannot independently repeat at each interval")
-            }
-            if storedFailure {
-                // Manual retry is still permitted on an unpaired inert hitchhiker. It changes no
-                // routine failure identity and its physical failure pays nothing.
-                XCTAssertEqual(fixture.viewModel.linkExecutionRuntime.agentSessionLinkRequestManualWakeNow(for: endpoint), .scheduled)
-                let manual = try reserveQuietWake(fixture)
-                XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: manual.dispatchID))
-                fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: manual.dispatchID)
-                XCTAssertEqual(fixture.session.oversight.suppressedWakeFingerprint, failure)
-                XCTAssertEqual(reducer.deliveredRunThrough(for: Self.laneReference(0)), 8)
-            }
-            reducer.reconcile(samples: [sample(.idle, .init(settledThrough: 10, ordinaryThrough: 10))], linkSetRevision: 1, deliverable: true)
-            publish()
-            if storedFailure {
-                XCTAssertNil(fixture.session.oversight.pendingAutoWake, "fresh proof does not invent a new failed occurrence")
-                XCTAssertEqual(fixture.session.oversight.suppressedWakeFingerprint, failure)
-                XCTAssertEqual(fixture.viewModel.linkExecutionRuntime.agentSessionLinkRequestManualWakeNow(for: endpoint), .scheduled)
-            } else {
-                XCTAssertNotNil(fixture.session.oversight.pendingAutoWake, "one fresh-proof redisclosure is owed without failure")
-            }
-            let retry = try reserveQuietWake(fixture)
-            XCTAssertEqual(retry.passive?.receipt.deliveredStatuses.first?.settledThrough, 10)
-            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: retry.dispatchID))
-            fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(retry)
-            try reducer.apply(XCTUnwrap(retry.passive?.receipt))
-            publish()
-            XCTAssertEqual(reducer.deliveredRunThrough(for: Self.laneReference(0)), 10)
-            XCTAssertTrue(reducer.snapshot.entries.isEmpty)
-            XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-        }
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    func testUndeclaredCloseThenControllerRunReplacementAndAcceptedLocalSuccessorReachActualObserverPhysicalWake() async throws {
-        let observer = try makeFixture()
-        let target = try makeFixture(windowID: 2)
-        observer.session.selectedAgent = .claudeCode
-        target.session.selectedAgent = .claudeCode
-        observer.session.runState = .running // park wake admission until this test supplies its physical producer
-        let catalog = try publishCatalogProjection(observer, revision: 2, hasAgentSessionLink: true)
-        let token = try XCTUnwrap(catalog.routeToken)
-        observer.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
-        observer.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in token }
-        observer.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, tabID in
-            candidate == token && tabID == observer.tabID
-        }
-        let host = LiveWindowEndpointHost()
-        host.register(observer.viewModel, windowID: 1)
-        host.register(target.viewModel, windowID: 2)
-        let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
-            runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
-        ))
-        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
-        var managedProofCalls = 0
-        observer.viewModel.test_agentSessionLinkManagedMetadataProof = { endpoint, requirements in
-            managedProofCalls += 1
-            XCTAssertFalse(requirements.isEmpty)
-            let proof = await bridge.proveManagedMetadata(observer: endpoint, requirements: requirements)
-            XCTAssertNotNil(proof, "the isolated bridge owns the exact live grant")
-            return proof
-        }
-        defer { observer.viewModel.test_agentSessionLinkManagedMetadataProof = nil }
-        guard case .added = await bridge.addMonitorLink(observerSessionID: observer.sessionID, rawTargetSessionID: target.sessionID.uuidString) else {
-            return XCTFail("grant failed")
-        }
-        let observerEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(observer.viewModel, tabID: observer.tabID)
-        XCTAssertTrue(observer.viewModel.agentSessionLinkSetAutoWakeTargetSessionIDs([target.sessionID], for: observerEndpoint))
-        let terminal = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, replayTranscript: true)
-        func finish(_ owner: AgentRunOwnership) async throws {
-            let candidate = try XCTUnwrap(target.viewModel.agentSessionLinkCandidates(isWindowClosing: false).first)
-            let opening = target.session.quietLedger.facts
-            var preparingFacts: AgentRunQuietFacts?
-            var inlineIdleFacts: AgentRunQuietFacts?
-            var idleStillOwned = false
-            let previous = target.session.onRunStateChanged
-            target.session.onRunStateChanged = { session in
-                previous?(session)
-                guard session.runState == .completed else { return }
-                let captured = host.agentSessionLinkObservationSnapshot(for: candidate)
-                inlineIdleFacts = host.agentSessionLinkRunFacts(for: candidate, capturedStatus: captured.status)
-                idleStillOwned = session.activeRunOwnership == owner
-            }
-            defer { target.session.onRunStateChanged = previous }
-            let revision = await AgentRunTerminalCommitBarrier().commit(.init(
-                binding: terminal.hooks.bindTerminalSession(target.session), ownership: owner,
-                expectedRunID: target.session.runID, terminalState: .completed, source: "test.F1",
-                attachmentDisposition: .deleteFiles, finalizeNonCodexUsage: false, supportsFollowUp: false,
-                notifyTurnComplete: false, classifiesQuietCheckIn: true,
-                prepareProviderState: {
-                    let captured = host.agentSessionLinkObservationSnapshot(for: candidate)
-                    preparingFacts = host.agentSessionLinkRunFacts(for: candidate, capturedStatus: captured.status)
-                    return nil
-                }
-            ))
-            XCTAssertNotNil(revision)
-            XCTAssertEqual(preparingFacts, opening.flatMap { .init(settledThrough: $0.settledThrough, ordinaryThrough: $0.ordinaryThrough, supplementalNeedsUser: false) }, "real host accessor preserves the captured active counters after seal")
-            XCTAssertEqual(inlineIdleFacts, target.session.quietLedger.facts.flatMap { .init(settledThrough: $0.settledThrough, ordinaryThrough: $0.ordinaryThrough, supplementalNeedsUser: false) })
-            XCTAssertTrue(idleStillOwned, "first captured idle facts do not wait for ownership release")
-            // Source publishers coalesce on the main queue. Wait for their existing signal, then
-            // drain the owning serial publication and ordinary authoritative observer projection.
-            await bridge.test_settleProjections()
-            await bridge.test_settleTargetPublications()
-            await bridge.test_settleProjections()
-        }
-        await bridge.test_settleTargetPublications()
-        let old = target.session.beginRunAttempt(source: "test.F1.quiet")
-        target.session.runState = .running
-        let targetEndpoint = try AgentSessionLinkEndpointTestSupport.endpoint(target.viewModel, tabID: target.tabID)
-        try await AsyncTestWait.waitUntil("F1 running frame accepted", timeout: 4) {
-            await bridge.test_pairedRunStatus(for: targetEndpoint) == .running
-        }
-        await bridge.test_settleTargetPublications()
-        // A physical-origin marker without a declaration remains ordinary. Registered W3 rings
-        // own quiet certification; this fixture preserves downstream replacement/input/transport controls.
-        target.session.quietLedger.markRoutineWake(owner: old, wakeID: UUID())
-        try await finish(old)
-        let oldVerdict = target.session.quietLedger.hiddenSourceIDs
-        XCTAssertEqual(target.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1))
-        XCTAssertTrue(oldVerdict.isEmpty)
-        let parked = try XCTUnwrap(observer.session.oversight.pendingAutoWake)
-        XCTAssertEqual(parked.phase, .awaitingSettlement, "The already-running observer reserves debt but parks physical dispatch")
-        let sendsWhileParked = await observer.nativeController.sentMessages.count
-        XCTAssertEqual(sendsWhileParked, 0, "Busy settlement cannot dispatch the reserved debt")
-        let firstNotices = try XCTUnwrap(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID])
-        XCTAssertEqual(firstNotices.entries.first?.ordinaryThrough, 1, "Undeclared source completion remains owed while admission is parked")
-        target.session.installRunID(UUID())
-        target.session.claudeController = MonitorFakeNativeController()
-        let successor = target.session.beginRunAttempt(source: "test.F1.local-successor")
-        target.session.runState = .running
-        // Use the real accepted pre-row composer boundary on an open owner. waitingForUser by
-        // itself is neutral (no interaction); without a continuation it uses the existing follow-up
-        // queue, so this fixture does not invent a second provider callback during terminal replay.
-        target.session.runState = .waitingForUser
-        let result = target.viewModel.submitUserTurn(text: "local successor work", tabID: target.tabID)
-        XCTAssertEqual(result, .submitted)
-        XCTAssertTrue(target.session.items.contains { $0.kind == .user && $0.text == "local successor work" })
-        target.session.runState = .running
-        target.session.appendItem(.assistant("ordinary successor finished"))
-        try await finish(successor)
-        XCTAssertEqual(target.session.quietLedger.facts, .init(settledThrough: 2, ordinaryThrough: 2))
-        XCTAssertEqual(target.session.quietLedger.hiddenSourceIDs, oldVerdict)
-        let notices = try XCTUnwrap(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID])
-        XCTAssertEqual(notices.entries.first?.ordinaryThrough, 2)
-        XCTAssertEqual(notices.entries.first?.latestVisibleAssistantPreview, "ordinary successor finished")
-        observer.session.runState = .completed
-        let claim = try reserveQuietWake(observer)
-        let owner = try beginAndAcquireQuietWake(observer, claim: claim)
-        let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(observer.session.runID))
-        _ = await observer.viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(
-            session: observer.session, text: "", attachments: [], intent: intent, allowsCatalogRouteControllerRecovery: false
-        )
-        let physical = await observer.nativeController.sentMessages
-        XCTAssertEqual(physical.count, 1)
-        XCTAssertTrue(try XCTUnwrap(physical.first).contains("ordinary successor finished"))
-        XCTAssertTrue(try XCTUnwrap(physical.first).contains("run_outcome=\"completed\""))
-        XCTAssertEqual(managedProofCalls, 1, "physical delivery uses the isolated authority, not an approval bypass")
-        XCTAssertEqual(claim.passive?.receipt.deliveredStatuses.first?.settledThrough, 2)
-        try bridge.applyPassiveMonitorNoticeReceipt(XCTUnwrap(claim.passive?.receipt), observerEndpoint: observerEndpoint)
-        XCTAssertTrue(try XCTUnwrap(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID]).entries.isEmpty)
-        target.session.pendingInstructions.removeAll()
-        observer.session.oversight.pendingAutoWake?.task?.cancel()
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    func testQuietBatchReorderingKeepsFailureSuppressedWithoutBlockingFreshAdmissionBases() throws {
-        typealias Notices = AgentSessionLinkPassiveStatusNotices
-        for freshBasis in ["ordinary", "status", "attention", "overflow", "manual"] {
-            let fixture = try makeFixture(fenceProviderLaunch: true)
-            try publishInventory(fixture, revision: 1)
-            fixture.session.oversight.autoWakeOnUpdates = true
-            let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-            var reducer = Notices(observerEndpoint: endpoint, queueEpoch: Self.laneQueueEpoch)
-            func sample(_ index: Int, _ settled: UInt64, _ ordinary: UInt64, status: Notices.Status = .idle) -> Notices.Sample {
-                .init(
-                    reference: Self.laneReference(index), targetEndpoint: Self.laneTargetEndpoint(index),
-                    targetSessionID: Self.targetID(index), displayName: "Lane \(index)", status: status,
-                    idleForSend: status == .idle, runFacts: .init(settledThrough: settled, ordinaryThrough: ordinary)
-                )
-            }
-            func publish(_ snapshot: Notices.Snapshot) {
-                fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
-            }
-            reducer.enable(samples: [sample(0, 8, 8), sample(1, 8, 8)], linkSetRevision: 1)
-            reducer.setAutoWakeLanes((0 ..< 2).map { .init(
-                reference: Self.laneReference($0), targetEndpoint: Self.laneTargetEndpoint($0),
-                targetSessionID: Self.targetID($0), isEffectivelySelected: true
-            ) })
-            reducer.reconcile(samples: [sample(0, 9, 9), sample(1, 9, 9)], linkSetRevision: 1, deliverable: true)
-            let original = reducer.snapshot
-            XCTAssertEqual(original.entries.map(\.reference), [Self.laneReference(0), Self.laneReference(1)])
-            publish(original)
-            let first = try reserveQuietWake(fixture)
-            let frozen = try XCTUnwrap(first.passive?.receipt)
-            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: first.dispatchID))
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: first.dispatchID)
-            let failed = try XCTUnwrap(fixture.session.oversight.suppressedWakeFingerprint)
-            XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-
-            // Only A's quiet cutoff/metadata advances: display order becomes B,A, not a new failure.
-            reducer.reconcile(samples: [sample(0, 10, 9), sample(1, 9, 9)], linkSetRevision: 1, deliverable: true)
-            let quiet = reducer.snapshot
-            XCTAssertEqual(quiet.entries.map(\.reference), [Self.laneReference(1), Self.laneReference(0)])
-            XCTAssertEqual(quiet.entries.last?.edgeSequence, original.entries.first?.edgeSequence)
-            XCTAssertEqual(quiet.entries.last?.ordinaryThrough, 9)
-            XCTAssertEqual(quiet.entries.last?.receiptSettledThrough, 10)
-            XCTAssertGreaterThan(try XCTUnwrap(quiet.entries.last?.changeSequence), try XCTUnwrap(original.entries.first?.changeSequence))
-            XCTAssertEqual(frozen.deliveredStatuses.map(\.reference), [Self.laneReference(0), Self.laneReference(1)])
-            XCTAssertEqual(frozen.deliveredStatuses.map(\.settledThrough), [9, 9])
-            for _ in 0 ..< 3 {
-                publish(quiet)
-            }
-            XCTAssertNil(fixture.session.oversight.pendingAutoWake, "\(freshBasis): quiet-only reordering must not rearm the failed batch")
-            guard fixture.session.oversight.pendingAutoWake == nil else {
-                fixture.session.oversight.pendingAutoWake?.task?.cancel()
-                continue
-            }
-            XCTAssertEqual(fixture.session.oversight.suppressedWakeFingerprint, failed)
-
-            switch freshBasis {
-            case "ordinary":
-                reducer.reconcile(samples: [sample(0, 11, 11), sample(1, 9, 9)], linkSetRevision: 1, deliverable: true)
-            case "status":
-                reducer.reconcile(samples: [sample(0, 10, 9, status: .waiting), sample(1, 9, 9)], linkSetRevision: 1, deliverable: true)
-            case "attention":
-                XCTAssertEqual(reducer.requestAttention(
-                    reference: Self.laneReference(1), targetEndpoint: Self.laneTargetEndpoint(1),
-                    targetSessionID: Self.targetID(1), linkSetRevision: 1
-                ), .accepted)
-            case "overflow", "manual": break
-            default: return XCTFail("Unknown admission control")
-            }
-            var successor = reducer.snapshot
-            if freshBasis == "overflow" {
-                // Existing anonymous overflow producer shape; retain the reducer's exact row order.
-                successor = .init(
-                    observerEndpoint: successor.observerEndpoint, queueEpoch: successor.queueEpoch,
-                    queueRevision: successor.queueRevision + 1, linkSetRevision: successor.linkSetRevision,
-                    isEnabled: successor.isEnabled, isDeliverable: successor.isDeliverable,
-                    entries: successor.entries, attentionRequests: successor.attentionRequests,
-                    unacknowledgedOverflowCount: 1, overflowProduced: successor.overflowProduced + 1,
-                    autoWakeLanes: successor.autoWakeLanes
-                )
-            }
-            publish(successor)
-            if freshBasis == "manual" {
-                XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-                XCTAssertEqual(fixture.viewModel.linkExecutionRuntime.agentSessionLinkRequestManualWakeNow(for: endpoint), .scheduled)
-            }
-            let next = try reserveQuietWake(fixture)
-            XCTAssertEqual(next.passive?.receipt.deliveredStatuses.map(\.reference), successor.entries.map(\.reference))
-            XCTAssertEqual(next.passive?.receipt.deliveredStatuses.map(\.settledThrough), successor.entries.map(\.receiptSettledThrough))
-            XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.isManual, freshBasis == "manual")
-            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: next.dispatchID), freshBasis)
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: next.dispatchID)
-            XCTAssertEqual(fixture.session.oversight.suppressedWakeFingerprint, freshBasis == "manual" ? failed : successor.wakeEligibilityFingerprint)
-            for _ in 0 ..< 3 {
-                publish(successor)
-            }
-            XCTAssertNil(fixture.session.oversight.pendingAutoWake, "\(freshBasis): one attempt, not a retry loop")
-        }
-    }
-
-    func testF3QuietLaneNewOrdinaryCoverageRearmsFailureBeforeClaimAndWhenBudgetOmitted() throws {
-        for omitted in [false, true] {
-            let fixture = try makeFixture(fenceProviderLaunch: true)
-            try publishInventory(fixture, revision: 1)
-            fixture.session.oversight.autoWakeOnUpdates = true
-            let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-            if omitted {
-                let live = Self.inventory(observerSessionID: fixture.sessionID, revision: 1)
-                fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(.init(
-                    observerSessionID: fixture.sessionID, linkSetRevision: 1,
-                    items: live.items + (2 ..< 200).map { index in
-                        .init(
-                            targetSessionID: UUID(uuidString: String(format: "F3000000-0000-0000-0000-%012d", index))!,
-                            displayName: String(repeating: "inventory & lane", count: 8),
-                            capabilityNames: ["poll", "read", "wait"]
-                        )
-                    }
-                ), to: endpoint)
-            }
-            typealias Notices = AgentSessionLinkPassiveStatusNotices
-            var reducer = Notices(observerEndpoint: endpoint, queueEpoch: Self.laneQueueEpoch)
-            func sample(_ index: Int, _ settled: UInt64, _ ordinary: UInt64) -> Notices.Sample {
-                .init(
-                    reference: Self.laneReference(index),
-                    targetEndpoint: Self.laneTargetEndpoint(index),
-                    targetSessionID: Self.targetID(index),
-                    displayName: index == 0 && omitted ? String(repeating: "&", count: 120) : "Lane \(index)",
-                    status: .idle,
-                    latestVisibleAssistantPreview: index == 0 && omitted ? String(repeating: "&", count: 280) : "finished",
-                    runFacts: .init(settledThrough: settled, ordinaryThrough: ordinary)
-                )
-            }
-            reducer.enable(samples: [sample(0, 8, 8), sample(1, 8, 8)], linkSetRevision: 1)
-            reducer.setAutoWakeLanes((0 ..< 2).map { .init(reference: Self.laneReference($0), targetEndpoint: Self.laneTargetEndpoint($0), targetSessionID: Self.targetID($0), isEffectivelySelected: true) })
-            // C precedes B in the real detail order, so the existing budget reserves small C and
-            // can omit large B. B's quiet close preserves its earlier unpaid ordinary contribution.
-            reducer.reconcile(samples: [sample(0, 8, 8), sample(1, 9, 9)], linkSetRevision: 1, deliverable: true)
-            reducer.reconcile(samples: [sample(0, 9, 9), sample(1, 9, 9)], linkSetRevision: 1, deliverable: true)
-            reducer.reconcile(samples: [sample(0, 10, 9), sample(1, 9, 9)], linkSetRevision: 1, deliverable: true)
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: endpoint)
-            if omitted {
-                let claim = try reserveQuietWake(fixture)
-                let rendered = try XCTUnwrap(claim.passive?.receipt.deliveredStatuses)
-                XCTAssertTrue(rendered.contains { $0.reference == Self.laneReference(1) })
-                XCTAssertFalse(rendered.contains { $0.reference == Self.laneReference(0) }, "B truly did not fit, not a fabricated receipt")
-                XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
-                fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: claim.dispatchID)
-            } else {
-                let wake = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
-                XCTAssertNil(fixture.viewModel.agentSessionLinkPromptClaimStore.pendingClaim(dispatchID: .autoWake(wakeID: wake.wakeID), observerSessionID: fixture.sessionID))
-                fixture.viewModel.linkExecutionRuntime.agentSessionLinkRetractAutoWakeForUserStop(fixture.session)
-            }
-            let failed = try XCTUnwrap(fixture.session.oversight.suppressedWakeFingerprint)
-            for _ in 0 ..< 3 {
-                fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: endpoint)
-            }
-            XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-            reducer.reconcile(samples: [sample(0, 11, 11), sample(1, 9, 9)], linkSetRevision: 1, deliverable: true)
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: endpoint)
-            XCTAssertNotEqual(reducer.snapshot.wakeEligibilityFingerprint, failed)
-            let next = try reserveQuietWake(fixture)
-            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: next.dispatchID))
-            fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: next.dispatchID)
-            for _ in 0 ..< 3 {
-                fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: endpoint)
-            }
-            XCTAssertNil(fixture.session.oversight.pendingAutoWake, "one rearm for new ordinary coverage, never a metadata retry loop")
-        }
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    func testClaudeMissingReturnedNoopEvidencePreservesOrdinaryPhysicalEnvelopesFullReminderAndNearCap() async throws {
-        for reminder in [false, true] {
-            for nearCap in [false, true] {
-                for basis in ["routine", "overflow"] {
-                    var texts: [String] = []
-                    var fragmentBytes: [Int] = []
-                    var renderedRows: [[String]] = []
-                    for routine in [false, true] {
-                        let fixture = try makeFixture()
-                        fixture.session.selectedAgent = .claudeCode
-                        let catalog = try publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: true)
-                        let token = try XCTUnwrap(catalog.routeToken)
-                        fixture.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
-                        fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in token }
-                        fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, tabID in candidate == token && tabID == fixture.tabID }
-                        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-                        func publish(_ revision: UInt64) {
-                            let small = Self.inventory(observerSessionID: fixture.sessionID, revision: revision)
-                            let extra: [AgentSessionLinkPromptInventoryItem] = nearCap ? (2 ..< 200).map { index in
-                                .init(
-                                    targetSessionID: UUID(uuidString: String(format: "C4000000-0000-0000-0000-%012d", index))!,
-                                    displayName: String(repeating: "inventory & lane", count: 8),
-                                    capabilityNames: ["poll", "read", "wait"]
-                                )
-                            } : []
-                            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(.init(
-                                observerSessionID: fixture.sessionID,
-                                linkSetRevision: revision,
-                                items: small.items + extra
-                            ), to: endpoint)
-                            let offered = Self.laneSnapshot(observerEndpoint: endpoint, linkSetRevision: revision, queueRevision: revision)
-                            let snapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
-                                observerEndpoint: endpoint, queueEpoch: offered.queueEpoch, queueRevision: revision,
-                                linkSetRevision: revision, isEnabled: true, isDeliverable: true,
-                                entries: (basis == "overflow" ? [] : offered.entries).map { row in
-                                    .init(
-                                        reference: row.reference,
-                                        targetEndpoint: row.targetEndpoint,
-                                        targetSessionID: row.targetSessionID,
-                                        displayName: nearCap ? String(repeating: "&", count: 120) : row.displayName,
-                                        fromStatus: row.fromStatus,
-                                        toStatus: row.toStatus,
-                                        observedAt: row.observedAt,
-                                        latestVisibleAssistantPreview: nearCap ? String(repeating: "&", count: 280) : "finished",
-                                        changeSequence: row.changeSequence,
-                                        edgeSequence: row.edgeSequence
-                                    )
-                                }, unacknowledgedOverflowCount: basis == "overflow" ? 1 : 0,
-                                overflowProduced: basis == "overflow" ? 1 : 0, autoWakeLanes: offered.autoWakeLanes
-                            )
-                            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
-                        }
-                        publish(1)
-                        if reminder {
-                            let owner = fixture.session.beginRunAttempt(source: "test.copy.primer")
-                            fixture.session.runState = .running
-                            let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(fixture.session.runID))
-                            _ = await fixture.viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(
-                                session: fixture.session, text: "primer", attachments: [], intent: intent, allowsCatalogRouteControllerRecovery: false
-                            )
-                            XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.copy.primer.finished"))
-                            fixture.session.runState = .completed
-                        }
-                        fixture.session.oversight.autoWakeOnUpdates = true
-                        publish(reminder ? 2 : 1)
-                        if !routine {
-                            var attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
-                            attempt.admissionBasis = .manual
-                            fixture.session.oversight.pendingAutoWake = attempt
-                        }
-                        let claim = try reserveQuietWake(fixture)
-                        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.selfNoopHintIsCurrent(for: fixture.session))
-                        XCTAssertFalse(claim.routineQuietCheckIn, "Routine opportunity alone cannot substitute for current returned-definition evidence")
-                        let owner = try beginAndAcquireQuietWake(fixture, claim: claim)
-                        let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(fixture.session.runID))
-                        _ = await fixture.viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(
-                            session: fixture.session, text: "", attachments: [], intent: intent, allowsCatalogRouteControllerRecovery: false
-                        )
-                        let sent = await fixture.nativeController.sentMessages
-                        let physical = try XCTUnwrap(sent.last)
-                        XCTAssertFalse(physical.contains("Nothing needed? Call self_noop"), "Missing proof preserves ordinary transport even for the routine basis")
-                        XCTAssertTrue(physical.contains(claim.fragment), "measure the physical provider bytes, not only a render handed to the test")
-                        texts.append(physical)
-                        fragmentBytes.append(claim.fragment.utf8.count)
-                        try renderedRows.append(XCTUnwrap(claim.passive?.receipt.deliveredStatuses).map(\.targetEndpoint.sessionID.uuidString))
-                    }
-                    let data = try JSONSerialization.data(withJSONObject: [
-                        "provider": "claudeCode", "adapter": "physical-native", "basis": basis, "guidance": reminder ? "reminder" : "full",
-                        "budget": nearCap ? "near-cap" : "generous", "before": texts[0], "after": texts[1],
-                        "beforeFragmentBytes": fragmentBytes[0], "afterFragmentBytes": fragmentBytes[1],
-                        "beforeRows": renderedRows[0], "renderedRows": renderedRows[1]
-                    ], options: [.sortedKeys])
-                    print("QUIET_C4_ENVELOPE " + data.base64EncodedString())
-                }
-            }
-        }
-    }
-}
-
-extension AgentSessionLinkAutoWakeTests {
-    private func installQuietNativeRoute(_ fixture: Fixture) throws {
+    private func installNativeWakeRoute(_ fixture: Fixture) throws {
         let token = try XCTUnwrap(publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: true).routeToken)
         fixture.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
         fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in token }
-        fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { value, tabID in value == token && tabID == fixture.tabID }
+        fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { [expected = fixture.tabID] value, tabID in value == token && tabID == expected }
     }
 
-    /// Quiet ring/reprompt success belongs to the registered W3 tests, which enter the actual
-    /// self_noop body and canonical native-host path. A declaration-free fake cannot prove it.
-    func testEPersistentFailingTwoWayNativeRingAdvancesOrdinaryWatermarksAtExistingInterval() async throws {
-        let codex = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
-        let a = try makeFixture(windowID: 1)
-        let b = try makeFixture(windowID: 2, codexController: codex)
-        a.session.selectedAgent = .claudeCode
-        b.session.selectedAgent = .codexExec
-        try installQuietNativeRoute(a)
-        let codexCatalog = MonitorInventoryPublisher(viewModel: b.viewModel, observerSessionID: b.sessionID, tabID: b.tabID)
-        await codexCatalog.publishCodex(revision: 1, targetCount: 1)
-        codex.setStartOrResumeHook { await codexCatalog.republishCurrentCodexCatalog() }
-        addTeardownBlock { await codexCatalog.cleanupCodexCatalogPublications() }
-        let host = LiveWindowEndpointHost()
-        host.register(a.viewModel, windowID: 1)
-        host.register(b.viewModel, windowID: 2)
-        let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast))
-        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
-        let terminal = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, replayTranscript: true)
-        defer {
-            a.viewModel.test_agentSessionLinkManagedMetadataProof = nil
-            b.viewModel.test_agentSessionLinkManagedMetadataProof = nil
-        }
-        for (observer, target) in [(a, b), (b, a)] {
-            observer.viewModel.test_agentSessionLinkManagedMetadataProof = { endpoint, requirements in
-                let proof = await bridge.proveManagedMetadata(observer: endpoint, requirements: requirements)
-                XCTAssertNotNil(proof, "the ring's isolated authority must authorize its physical handoff")
-                return proof
-            }
-            guard case .added = await bridge.addMonitorLink(observerSessionID: observer.sessionID, rawTargetSessionID: target.sessionID.uuidString) else { return XCTFail("ring grant failed") }
-            observer.session.isPreparingInitialWorktree = true
-            observer.session.oversight.autoWakeOnUpdates = false
-        }
-        func finish(_ fixture: Fixture, _ owner: AgentRunOwnership) async throws {
-            _ = await AgentRunTerminalCommitBarrier().commit(.init(
-                binding: terminal.hooks.bindTerminalSession(fixture.session), ownership: owner, expectedRunID: fixture.session.runID,
-                terminalState: .completed, source: "test.E.ring", attachmentDisposition: .deleteFiles,
-                finalizeNonCodexUsage: false, supportsFollowUp: false, notifyTurnComplete: false, classifiesQuietCheckIn: true
-            ))
-            let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-            try await AsyncTestWait.waitUntil("ring source idle frame accepted") { await bridge.test_pairedRunStatus(for: endpoint) == .idle }
-            await bridge.test_settleTargetPublications()
-            await bridge.test_refreshStatus(sessionIDs: [a.sessionID, b.sessionID])
-        }
-        for fixture in [a, b] {
-            fixture.session.runState = .running
-            let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-            try await AsyncTestWait.waitUntil("ring ordinary running frame accepted") { await bridge.test_pairedRunStatus(for: endpoint) == .running }
-            let owner = fixture.session.beginRunAttempt(source: "test.E.ordinary")
-            fixture.session.noteAcceptedTaskInput()
-            try await finish(fixture, owner)
-        }
-        do {
-            b.viewModel.test_codexCoordinator.installTerminalCommitBarrier(AgentRunTerminalCommitBarrier(), terminalSessionBinder: terminal.hooks.bindTerminalSession)
-            // One shared deterministic instant; timestamps are recorded INSIDE the actual fake
-            // send/start boundary, not at reservation or by inferring that an adapter was called.
-            let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
-            let start = clock.wallNow
-            var calls: [(provider: String, seconds: TimeInterval)] = []
-            await a.nativeController.setFailSendAfterRecord(true)
-            await a.nativeController.setSendSuspension {
-                await MainActor.run { calls.append(("Claude", clock.wallNow.timeIntervalSince(start))) }
-            }
-            codex.setStartFailure(true) {
-                await MainActor.run { calls.append(("Codex", clock.wallNow.timeIntervalSince(start))) }
-            }
-            for fixture in [a, b] {
-                fixture.session.oversight.snoozeClock = clock.clock
-                fixture.session.oversight.routineWakeIntervalEnabled = true
-                fixture.session.oversight.routineWakeIntervalSeconds = 300
-                fixture.session.isPreparingInitialWorktree = true
-            }
-            func freshNotices(for observer: Fixture) async throws -> AgentSessionLinkPassiveStatusNotices.Snapshot {
-                let target = observer.session === a.session ? b : a
-                try await AsyncTestWait.waitUntil("failing ring observer has the peer's exact fresh ordinary facts") {
-                    await bridge.test_settleTargetPublications()
-                    await bridge.test_refreshStatus(sessionIDs: [observer.sessionID])
-                    return observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID]?.entries.first?.runFacts == target.session.quietLedger.facts
-                }
-                return try XCTUnwrap(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID])
-            }
-            var maxQueueRows = 0
-            // A real failure pays no receipt. Each failed ordinary closure advances a NEW source
-            // watermark, so the peer can keep waking. The contract bounds cadence/queue, NOT an
-            // invented universal cycle dampener or a new retry/backoff rule.
-            for round in 0 ..< 8 {
-                if round > 0 {
-                    clock.advanceWithoutFiring(seconds: 299)
-                    for fixture in [a, b] {
-                        fixture.session.oversight.autoWakeOnUpdates = true
-                        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-                        let notices = try await freshNotices(for: fixture)
-                        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(notices, to: endpoint)
-                        XCTAssertNil(fixture.session.oversight.pendingAutoWake, "Fresh ordinary debt must still respect the existing interval")
-                    }
-                    XCTAssertEqual(calls.count, round * 2)
-                    clock.advanceWithoutFiring(seconds: 1)
-                }
-                for fixture in [a, b] {
-                    fixture.session.oversight.autoWakeOnUpdates = true
-                    let notices = try await freshNotices(for: fixture)
-                    let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-                    // Owner publication is an admission hint even when its bounded display value
-                    // is unchanged. Existing timer expiry/readiness tests separately exercise the
-                    // automatic re-drive; this fixture cancels its task to control physical sends.
-                    fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(notices, to: endpoint)
-                    // The peer may already have an interval-expiry readiness waiter. Hold both
-                    // providers at the existing worktree hard gate, then cancel this exact task
-                    // before releasing only this side for its controlled native transport call.
-                    fixture.session.oversight.pendingAutoWake?.task?.cancel()
-                    fixture.session.isPreparingInitialWorktree = false
-                    guard fixture.session.oversight.pendingAutoWake != nil else {
-                        return XCTFail("Failing ring has no reserved attempt at round=\(round) provider=\(fixture.session.selectedAgent) freshOrdinary=\(String(describing: notices.entries.first?.ordinaryThrough))")
-                    }
-                    let claim = try reserveQuietWake(fixture)
-                    let before = try XCTUnwrap(fixture.session.quietLedger.facts)
-                    let callCount = calls.count
-                    let owner = fixture.session.selectedAgent == .codexExec
-                        ? fixture.session.beginRunAttempt(source: "test.E.failing.codex")
-                        : try beginAndAcquireQuietWake(fixture, claim: claim)
-                    fixture.session.runState = .running
-                    try await AsyncTestWait.waitUntil("failing ring running frame accepted") { await bridge.test_pairedRunStatus(for: endpoint) == .running }
-                    if fixture.session.selectedAgent == .claudeCode {
-                        let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(fixture.session.runID))
-                        let outcome = await fixture.viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(session: fixture.session, text: "", attachments: [], intent: intent, allowsCatalogRouteControllerRecovery: false)
-                        guard case .failed = outcome else { return XCTFail("Expected physical Claude failure, got \(outcome)") }
-                        _ = await AgentRunTerminalCommitBarrier().commit(.init(
-                            binding: terminal.hooks.bindTerminalSession(fixture.session), ownership: owner, expectedRunID: fixture.session.runID,
-                            terminalState: .failed, source: "test.E.claude.sendFailure", attachmentDisposition: .restoreToPending,
-                            finalizeNonCodexUsage: false, supportsFollowUp: false, notifyTurnComplete: false
-                        ))
-                    } else {
-                        // The real Codex error path owns failed terminalization; do not insert a
-                        // final row or mint a second completion on behalf of the fake provider.
-                        fixture.session.runState = .completed
-                        let outcome = await fixture.viewModel.test_codexCoordinator.test_sendCodexNativeMessage(session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "", attachments: [])
-                        guard case .failed = outcome else { return XCTFail("Expected physical Codex failure, got \(outcome)") }
-                    }
-                    XCTAssertEqual(calls.count, callCount + 1, "Exactly one physical fake call per failed producer in this no-retry scenario")
-                    let after = try XCTUnwrap(fixture.session.quietLedger.facts)
-                    XCTAssertEqual(after.settledThrough, before.settledThrough + 1)
-                    XCTAssertEqual(after.ordinaryThrough, after.settledThrough)
-                    XCTAssertNil(fixture.session.activeRunOwnership)
-                    try await AsyncTestWait.waitUntil("failing ring exact new paired ordinary closure accepted") {
-                        let status = await bridge.test_pairedRunStatus(for: endpoint)
-                        let facts = await bridge.test_pairedRunFacts(for: endpoint)
-                        return status == .idle && facts == AgentRunQuietFacts(settledThrough: after.settledThrough, ordinaryThrough: after.ordinaryThrough, supplementalNeedsUser: false)
-                    }
-                    await bridge.test_settleTargetPublications()
-                    await bridge.test_refreshStatus(sessionIDs: [a.sessionID, b.sessionID])
-                    // Disable this side's automatic reservation while its peer's NEW ordinary
-                    // closure arrives. It is re-enabled at the next controlled interval boundary.
-                    fixture.session.oversight.autoWakeOnUpdates = false
-                    fixture.session.isPreparingInitialWorktree = true
-                    for observer in [a, b] {
-                        let queue = try XCTUnwrap(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID])
-                        maxQueueRows = max(maxQueueRows, queue.entries.count)
-                        XCTAssertLessThanOrEqual(queue.entries.count, 1, "One linked target keeps one coalesced row, not one row per failure")
-                        XCTAssertEqual(queue.unacknowledgedOverflowCount, 0)
-                        XCTAssertFalse(queue.entries.isEmpty, "No acceptance means no invented delivery/payment")
-                    }
-                }
-            }
-            for provider in ["Claude", "Codex"] {
-                let times = calls.filter { $0.provider == provider }.map(\.seconds)
-                XCTAssertEqual(times, (0 ..< 8).map { TimeInterval($0 * 300) })
-                for (prior, next) in zip(times, times.dropFirst()) {
-                    XCTAssertGreaterThanOrEqual(next - prior, 300)
-                }
-            }
-            for fixture in [a, b] {
-                XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: 9, ordinaryThrough: 9))
-                XCTAssertNil(fixture.session.oversight.pendingAutoWake)
-            }
-            print("QUIET_C5_FAILING_RING rounds=8 physicalFailures=\(calls.count) providerCallSeconds=\(calls.map { "\($0.provider):\(Int($0.seconds))" }.joined(separator: ",")) minSameProviderIntervalSeconds=300 maxQueueRows=\(maxQueueRows) overflow=0 finalOrdinaryThrough=9,9 policy=existing-no-universal-damping")
-        }
-    }
-
-    func testEPersistentNativeFailureKeepsQueueAndIntervalAndHardGatesWithoutNewBackoff() async throws {
+    func testPersistentNativeFailureKeepsQueueAndIntervalAndHardGatesWithoutNewBackoff() async throws {
         let fixture = try makeFixture()
         fixture.session.selectedAgent = .claudeCode
-        try installQuietNativeRoute(fixture)
+        try installNativeWakeRoute(fixture)
         let clock = installSnoozeClock(fixture)
         fixture.session.oversight.routineWakeIntervalEnabled = true
         fixture.session.oversight.routineWakeIntervalSeconds = 300
         fixture.session.oversight.autoWakeOnUpdates = true
         try publishInventory(fixture, revision: 1)
         try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-        let claim = try reserveQuietWake(fixture)
-        let owner = try beginAndAcquireQuietWake(fixture, claim: claim)
+        let claim = try reservePendingWake(fixture)
+        let owner = fixture.session.beginRunAttempt(source: "test.failedWake")
+        fixture.session.runState = .running
+        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
         await fixture.nativeController.setFailSendAfterRecord(true)
         let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(fixture.session.runID))
         _ = await fixture.viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(session: fixture.session, text: "", attachments: [], intent: intent, allowsCatalogRouteControllerRecovery: false)
@@ -14972,19 +13673,16 @@ extension AgentSessionLinkAutoWakeTests {
         XCTAssertEqual(sendsWhileHardBlocked, sendsAfterFailure)
         fixture.session.oversight.pendingAutoWake?.task?.cancel()
         fixture.session.isPreparingInitialWorktree = false
-        let successor = try reserveQuietWake(fixture)
+        let successor = try reservePendingWake(fixture)
         XCTAssertNotEqual(successor.dispatchID, claim.dispatchID)
         XCTAssertEqual(fixture.session.oversight.routineWakeIntervalSeconds, 300)
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: successor.dispatchID)
-        print("QUIET_C5_FAILURE_CADENCE ticks=100 advancedSeconds=600 extraPhysicalRetries=0 queuePreserved=true existingIntervalSeconds=300 hardGatePreserved=true")
     }
-}
 
-extension AgentSessionLinkAutoWakeTests {
     func testSameValuedAuthoritativeQueueStillRedrivesObserverReadinessAfterHardGate() async throws {
         let observer = try makeFixture()
         observer.session.selectedAgent = .claudeCode
-        try installQuietNativeRoute(observer)
+        try installNativeWakeRoute(observer)
         let target = try makeFixture(fenceProviderLaunch: true, windowID: 2)
         let host = LiveWindowEndpointHost()
         host.register(observer.viewModel, windowID: 1)
@@ -14992,9 +13690,6 @@ extension AgentSessionLinkAutoWakeTests {
         let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast))
         let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
         guard case .added = await bridge.addMonitorLink(observerSessionID: observer.sessionID, rawTargetSessionID: target.sessionID.uuidString) else { return XCTFail("readiness grant failed") }
-        // The link-time seed carries no paired proof, and first paired facts baseline a new lane.
-        // Settle the lane's paired resting baseline before the target runs; otherwise whether the
-        // owed run is visible depends on whether a refresh happened to sample it mid-run.
         var targetSamples: [AgentSessionLinkPassiveStatusNotices.Sample] = []
         bridge.test_onPassiveSample = { sample in
             if sample.targetSessionID == target.sessionID { targetSamples.append(sample) }
@@ -15002,13 +13697,19 @@ extension AgentSessionLinkAutoWakeTests {
         await bridge.test_settleTargetPublications()
         await bridge.test_refreshStatus(sessionIDs: [observer.sessionID])
         XCTAssertEqual(targetSamples.last?.status, .idle)
-        XCTAssertEqual(targetSamples.last?.runFacts, .zero, "the observer must hold the lane's paired resting baseline")
         observer.session.oversight.autoWakeOnUpdates = true
         observer.session.isPreparingInitialWorktree = true
-        let replay = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, replayTranscript: true)
-        _ = await AgentQuietCheckInReplay.settle(target.session, harness: replay, form: 3, wakeID: UUID())
+        // Publish both edges explicitly. A run completed between idle samples creates no debt.
+        target.session.runState = .running
+        bridge.publishTargetSnapshot(forTargetSession: target.sessionID)
         await bridge.test_settleTargetPublications()
         await bridge.test_refreshStatus(sessionIDs: [observer.sessionID])
+        XCTAssertEqual(targetSamples.last?.status, .running)
+        target.session.runState = .completed
+        bridge.publishTargetSnapshot(forTargetSession: target.sessionID)
+        await bridge.test_settleTargetPublications()
+        await bridge.test_refreshStatus(sessionIDs: [observer.sessionID])
+        XCTAssertEqual(targetSamples.last?.status, .idle)
         let owed = try XCTUnwrap(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID])
         XCTAssertTrue(owed.entries.contains(where: \.isRoutineWakeEligible))
         try await AsyncTestWait.waitUntil("owned readiness waiter is subscribed") {
@@ -15017,19 +13718,21 @@ extension AgentSessionLinkAutoWakeTests {
         let reserved = try XCTUnwrap(observer.session.oversight.pendingAutoWake)
         let beforeReady = await observer.nativeController.sentMessages.count
         XCTAssertEqual(beforeReady, 0)
-        observer.session.isPreparingInitialWorktree = false
-        // No passive publication from the test. The ordinary indexed authoritative refresh used to
-        // provide the admission hint even when the target's queue/display value remained identical.
+        var starts = [UUID]()
+        observer.viewModel.test_beforeRoutineIdleFollowUpStart = { session, id in
+            XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .preparingDispatch)
+            starts.append(id)
+            return false
+        }
+        // Reconcile while the gate is still closed, then let the readiness change wake the owner.
         await bridge.test_refreshStatus(sessionIDs: [observer.sessionID])
         XCTAssertEqual(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID], owed)
-        try await AsyncTestWait.waitUntil("same-valued queue's owned readiness waiter admits provider preparation") {
-            observer.session.oversight.pendingAutoWake?.phase == .preparingDispatch
-        }
         XCTAssertEqual(observer.session.oversight.pendingAutoWake?.wakeID, reserved.wakeID)
+        XCTAssertTrue(starts.isEmpty)
+        observer.session.isPreparingInitialWorktree = false
+        try await AsyncTestWait.waitUntil("the unchanged queue admits provider preparation") { !starts.isEmpty }
+        await reserved.task?.value
+        XCTAssertEqual(starts, [reserved.wakeID])
         XCTAssertEqual(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID], owed)
-        // Preparation admission is the assertion, not fabricated transport acceptance/payment.
-        // The registered W3 Claude/Codex-first rings separately prove accepted physical handoffs.
-        observer.session.oversight.pendingAutoWake?.task?.cancel()
-        observer.viewModel.linkExecutionRuntime.cancelAgentSessionLinkAutoWake(for: reserved.observerEndpoint, reason: .settingDisabled)
     }
 }

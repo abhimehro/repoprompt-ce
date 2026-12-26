@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
@@ -187,7 +188,7 @@ package struct AgentContextWindowCapacity: Codable, Equatable {
 }
 
 /// Persisted agent mode session containing the chat transcript and configuration
-package struct AgentSession: Codable, Identifiable {
+package struct AgentSession: Codable, Identifiable, Equatable {
     // 9 adds the granular observer-session Auto-wake target UUID set.
     //
     // Organizational placement (`organizationalParentID`, `delegationScopeID`) is additive and
@@ -287,6 +288,8 @@ package struct AgentSession: Codable, Identifiable {
     /// Codex native session metadata
     package var codexModel: String?
     package var codexReasoningEffort: String?
+    package var codexContextWindowSelection: String?
+    package var codexWindowResumeThreadID: String?
     package var codexContextWindow: Int?
     package var codexLastTotalTokens: Int?
     package var codexTotalTotalTokens: Int?
@@ -386,6 +389,8 @@ package struct AgentSession: Codable, Identifiable {
         codexInstructionMode: CodexThreadInstructionMode? = nil,
         codexModel: String? = nil,
         codexReasoningEffort: String? = nil,
+        codexContextWindowSelection: String? = nil,
+        codexWindowResumeThreadID: String? = nil,
         codexContextWindow: Int? = nil,
         codexLastTotalTokens: Int? = nil,
         codexTotalTotalTokens: Int? = nil,
@@ -447,6 +452,8 @@ package struct AgentSession: Codable, Identifiable {
         self.codexInstructionMode = codexInstructionMode
         self.codexModel = codexModel
         self.codexReasoningEffort = codexReasoningEffort
+        self.codexContextWindowSelection = codexContextWindowSelection
+        self.codexWindowResumeThreadID = codexWindowResumeThreadID
         self.codexContextWindow = codexContextWindow
         self.codexLastTotalTokens = codexLastTotalTokens
         self.codexTotalTotalTokens = codexTotalTotalTokens
@@ -511,6 +518,8 @@ package struct AgentSession: Codable, Identifiable {
         case codexInstructionMode
         case codexModel
         case codexReasoningEffort
+        case codexContextWindowSelection
+        case codexWindowResumeThreadID
         case codexContextWindow
         case codexLastTotalTokens
         case codexTotalTotalTokens
@@ -559,7 +568,7 @@ package struct AgentSession: Codable, Identifiable {
         )
         lastRunState = try container.decodeIfPresent(String.self, forKey: .lastRunState)
         originWorkflowID = try container.decodeIfPresent(String.self, forKey: .originWorkflowID)
-        pendingComposerQueueRecovery = try? container.decode([AgentQueuedDraft].self, forKey: .pendingComposerQueueRecovery)
+        pendingComposerQueueRecovery = try container.decodeIfPresent([AgentQueuedDraft].self, forKey: .pendingComposerQueueRecovery)
         originWorkflowDisplayName = try container.decodeIfPresent(String.self, forKey: .originWorkflowDisplayName)
         lastRunStartedAt = try container.decodeIfPresent(Date.self, forKey: .lastRunStartedAt)
         providerSessionID = try container.decodeIfPresent(String.self, forKey: .providerSessionID)
@@ -587,6 +596,8 @@ package struct AgentSession: Codable, Identifiable {
         codexInstructionMode = rawInstructionMode.flatMap(CodexThreadInstructionMode.init(rawValue:))
         codexModel = try container.decodeIfPresent(String.self, forKey: .codexModel)
         codexReasoningEffort = try container.decodeIfPresent(String.self, forKey: .codexReasoningEffort)
+        codexWindowResumeThreadID = try? container.decodeIfPresent(String.self, forKey: .codexWindowResumeThreadID)
+        codexContextWindowSelection = try? container.decodeIfPresent(String.self, forKey: .codexContextWindowSelection)
         codexContextWindow = try container.decodeIfPresent(Int.self, forKey: .codexContextWindow)
         codexLastTotalTokens = try container.decodeIfPresent(Int.self, forKey: .codexLastTotalTokens)
         codexTotalTotalTokens = try container.decodeIfPresent(Int.self, forKey: .codexTotalTotalTokens)
@@ -636,12 +647,8 @@ package struct AgentSession: Codable, Identifiable {
         worktreeMergeOperations = try container.decodeIfPresent([AgentSessionWorktreeMergeOperation].self, forKey: .worktreeMergeOperations) ?? []
     }
 
-    /// Coalesces whitespace and falls back to "Agent Session" when empty.
     package static func validatedName(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let collapsed = trimmed
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        return collapsed.isEmpty ? "Agent Session" : collapsed
+        AgentSessionName.validated(raw)
     }
 }
 

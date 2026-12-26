@@ -45,6 +45,11 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
         get async { await controller.hasTurnInFlight }
     }
 
+    func claimIdleRetirement() async -> (claim: AgentIdleRetirement.Claim, sessionID: String?)? {
+        guard shutdownTask == nil else { return nil }
+        return await controller.claimIdleRetirement()
+    }
+
     var supportsCooperativeSteering: Bool {
         get async { await controller.supportsCooperativeSteering }
     }
@@ -207,7 +212,7 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
 
     func autoApproveAdmittedPermissionRequest(
         id: String,
-        admission: @MainActor @Sendable (String) -> NativeAgentRuntimePermissionAdmission
+        admission: @Sendable (String) async -> NativeAgentRuntimePermissionAdmission
     ) async -> Bool {
         guard shutdownTask == nil else { return true }
         return await controller.autoApproveAdmittedPermissionRequest(id: id, admission: admission)

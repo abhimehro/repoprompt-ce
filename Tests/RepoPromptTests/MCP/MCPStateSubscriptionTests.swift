@@ -1,6 +1,8 @@
+import Combine
 import Darwin
 import Foundation
 import MCP
+import Observation
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -248,6 +250,42 @@ final class MCPStateSubscriptionTests: XCTestCase {
         await owner.requestTerminalDisposal()
         let closed = await runtime.routingCoordinator.snapshot()
         XCTAssertFalse(closed.windows.contains { $0.windowID == descriptor.windowID })
+    }
+
+    @MainActor
+    func testWithdrawnWindowCallCannotReleaseATabBindingDuringRoutePreparation() async throws {
+        let server = makeServerViewModel(service: makeService(), validation: { _, _, _ in true })
+        let route = server.routeResources
+        let connectionID = UUID()
+        let tabID = UUID()
+        let windowID = route.identity.routeID
+        let bindings = route.runRouteBindings
+        bindings.tabContextByConnectionID[connectionID] = MCPTabContextSnapshot(
+            tabID: tabID, windowID: windowID, workspaceID: UUID(), promptText: "",
+            selection: .init(), selectedMetaPromptIDs: [], tabName: "Pending", runID: nil, explicitlyBound: false
+        )
+        let metadata = MCPRequestMetadata(connectionID: connectionID, clientName: nil, windowID: windowID)
+        let name = MCPWindowToolName.setStatus
+        let invocation = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+        let admission = MCPToolEffectAdmission(ledger: .init(), connectionID: connectionID)
+        defer { admission.operationDidSettle() }
+        try admission.enterHost()
+        admission.deferToClaim()
+        XCTAssertTrue(admission.expireIfUnclaimed())
+        do {
+            try await MCPToolEffectAdmission.$current.withValue(admission) {
+                try await server.runTool(route: route, name, freshnessPolicy: .none, invocationContext: invocation) {
+                    XCTFail("A withdrawn call must not reach the provider")
+                }
+            }
+            XCTFail("A withdrawn call must be rejected")
+        } catch {
+            XCTAssertTrue(MCPToolExecutionCancelledError.matches(error), "\(error)")
+        }
+        XCTAssertEqual(bindings.tabContextByConnectionID[connectionID]?.tabID, tabID)
+        // Exercise the same binding outside the withdrawn call to prove normal resolution releases it.
+        _ = try? server.resolveTabContextSnapshot(route: route, from: metadata, toolName: name)
+        XCTAssertNil(bindings.tabContextByConnectionID[connectionID])
     }
 
     @MainActor
@@ -1555,6 +1593,91 @@ final class MCPExternalEventsCleanupTests: XCTestCase {
         // Missing directories remain a best-effort no-op.
         MCPExternalEventsMonitor.cleanupOldEvents(in: directory.appendingPathComponent("missing"), now: now)
     }
+
+    @MainActor
+    func testExternalEventObservationPublishesLoadedAndClearedEventsAndReplaysToLateSubscribers() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let monitor = MCPExternalEventsMonitor(eventsDirectory: directory) { _ in }
+        var received: [UUID?] = []
+        let changes = monitor.latestEventChanges.sink { received.append($0?.id) }
+        defer { changes.cancel() }
+        let latestEventHits = ExecutionCounter()
+        withObservationTracking {
+            _ = monitor.latestEvent
+        } onChange: {
+            latestEventHits.increment()
+        }
+        monitor.clearEventForClient("cursor")
+        XCTAssertEqual(monitor.lastConnectedClientProtocolName, "cursor")
+        XCTAssertEqual(latestEventHits.value, 0)
+        XCTAssertEqual(received, [nil])
+
+        let event = MCPExternalClientEvent(
+            source: .repopromptCLI, kind: .discoveryError, code: .timeoutNoServices,
+            humanMessage: "No service found", clientName: "cursor"
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(event).write(to: directory.appendingPathComponent("cli-test.json"))
+        monitor.loadLatestRecent()
+        XCTAssertEqual(latestEventHits.value, 1)
+        XCTAssertEqual(received, [nil, event.id])
+
+        var replay: [UUID?] = []
+        let late = monitor.latestEventChanges.sink { replay.append($0?.id) }
+        defer { late.cancel() }
+        XCTAssertEqual(replay, [event.id])
+        monitor.clearEventForClient("cursor")
+        XCTAssertNil(monitor.latestEvent)
+        XCTAssertEqual(replay, [event.id, nil])
+        XCTAssertEqual(received, [nil, event.id, nil])
+    }
+
+    @MainActor
+    func testAuthenticationOnlyInvalidatesTheFenceUntilAnotherLogoutBegins() {
+        let fence = CodexManagedSessionFence()
+        let logoutToken = fence.beginLogout()
+        fence.finishLogout(token: logoutToken, succeeded: true)
+        let logoutInProgressHits = ExecutionCounter()
+        withObservationTracking {
+            _ = fence.isLogoutInProgress
+        } onChange: {
+            logoutInProgressHits.increment()
+        }
+        let fencedHits = ExecutionCounter()
+        withObservationTracking {
+            _ = fence.isFenced
+        } onChange: {
+            fencedHits.increment()
+        }
+        let authToken = fence.capturePublicationToken()
+        XCTAssertTrue(fence.finishAuthentication(token: authToken))
+        XCTAssertEqual(logoutInProgressHits.value, 0)
+        XCTAssertEqual(fencedHits.value, 1)
+        let next = fence.beginLogout()
+        XCTAssertEqual(logoutInProgressHits.value, 1)
+        fence.finishLogout(token: next, succeeded: false)
+    }
+
+    #if DEBUG
+        @MainActor
+        func testWindowOpenerSeparatesDockAndURLRequests() {
+            let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener())
+            let urlRequestHits = ExecutionCounter()
+            withObservationTracking {
+                _ = opener.pendingURLWindowRequest
+            } onChange: {
+                urlRequestHits.increment()
+            }
+            opener.requestEmptyMainWindow()
+            XCTAssertEqual(opener.pendingDockWindowRequestCount, 1)
+            XCTAssertEqual(urlRequestHits.value, 0)
+            opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+            XCTAssertTrue(opener.pendingURLWindowRequest)
+            XCTAssertEqual(urlRequestHits.value, 1)
+        }
+    #endif
 }
 
 private final class ExecutionCounter: @unchecked Sendable {
@@ -3034,5 +3157,82 @@ final class MCPIndependentRouteToolExecutionTests: XCTestCase {
         return try await MCPInvocationContextBridge.withInvocation(invocation) {
             try await tool.binding(arguments)
         }
+    }
+}
+
+@MainActor
+final class MCPToolEffectBoundaryTests: XCTestCase {
+    func testExpiredWindowCallCannotRunItsImplementationLate() async throws {
+        let ran = BoundaryFlag()
+        let admission = MCPToolEffectAdmission(ledger: .init(), connectionID: UUID())
+        let tool = makeTool(beforeImplementation: {
+            XCTAssertTrue(admission.expireIfUnclaimed(), "Preparation must stay withdrawable")
+        }, implementation: { ran.set() })
+        try admission.enterHost()
+        do {
+            _ = try await MCPToolEffectAdmission.$current.withValue(admission) { try await tool([:]) }
+            XCTFail("An expired call must not return a result")
+        } catch {
+            XCTAssertTrue(MCPToolExecutionCancelledError.matches(error), "\(error)")
+        }
+        XCTAssertFalse(ran.isSet)
+    }
+
+    func testDefaultImplementationIsClaimedBeforeItRuns() async throws {
+        let admission = MCPToolEffectAdmission(ledger: .init(), connectionID: UUID())
+        let tool = makeTool(implementation: {
+            XCTAssertFalse(admission.expireIfUnclaimed(), "A running body may already have taken effect")
+        })
+        try admission.enterHost()
+        _ = try await MCPToolEffectAdmission.$current.withValue(admission) { try await tool([:]) }
+    }
+
+    func testSelfClaimingImplementationStaysWithdrawableUntilItClaims() async throws {
+        let admission = MCPToolEffectAdmission(ledger: .init(), connectionID: UUID())
+        let ran = BoundaryFlag()
+        let tool = makeTool(boundary: .claimedByImplementation, implementation: {
+            XCTAssertTrue(admission.expireIfUnclaimed())
+            try MCPToolEffectAdmission.claimCurrent()
+            ran.set()
+        })
+        try admission.enterHost()
+        do {
+            _ = try await MCPToolEffectAdmission.$current.withValue(admission) { try await tool([:]) }
+            XCTFail("The late claim must be refused")
+        } catch {
+            XCTAssertTrue(MCPToolExecutionCancelledError.matches(error), "\(error)")
+        }
+        XCTAssertFalse(ran.isSet)
+    }
+
+    private func makeTool(
+        boundary: MCPToolEffectBoundary = .implementation,
+        beforeImplementation: @escaping @Sendable () -> Void = {},
+        implementation: @escaping @Sendable () throws -> Void
+    ) -> RepoPromptApp.Tool {
+        let binder = MCPAppToolBinder(windowID: 7) { name, _, arguments, body in
+            beforeImplementation()
+            let context = ToolInvocationContext.trustedLocal(
+                toolName: name,
+                metadata: MCPRequestMetadata(connectionID: UUID(), clientName: nil, windowID: 7)
+            )
+            return try await body(MCPAppToolInvocation(toolName: name, windowID: 7, context: context), arguments)
+        }
+        return binder.canonicalTool(name: "set_status", freshnessPolicy: .none, effectBoundary: boundary) { _, _ in
+            try implementation()
+            return .bool(true)
+        }
+    }
+}
+
+private final class BoundaryFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool {
+        lock.withLock { value }
+    }
+
+    func set() {
+        lock.withLock { value = true }
     }
 }

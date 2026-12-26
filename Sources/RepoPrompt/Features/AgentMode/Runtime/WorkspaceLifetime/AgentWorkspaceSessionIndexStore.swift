@@ -1,8 +1,10 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 
 enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
+    case pinned
     case today
     case yesterday
     case previous
@@ -13,6 +15,8 @@ enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
 
     var title: String {
         switch self {
+        case .pinned:
+            "Pinned"
         case .today:
             "Today"
         case .yesterday:
@@ -44,10 +48,11 @@ enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
     /// Model identity for one contiguous run of this bucket.
     ///
     /// The sidebar list does not use this as a `ForEach` key. Each row is keyed
-    /// by its own id. `ordinal` keeps a second run of the same day (a pinned
-    /// group separated from later unpinned rows) distinct from the first.
+    /// by its own id. `ordinal` keeps repeated runs of a day distinct during restoration.
     func sectionID(ordinal: Int) -> UUID {
         let bucketByte: UInt8 = switch self {
+        case .pinned:
+            0
         case .today:
             1
         case .yesterday:
@@ -86,8 +91,8 @@ enum AgentSelectedRestorationSettlement: Equatable {
 }
 
 /// Store-owned sidebar restoration baseline (§5.2): captured once per index owner from persisted
-/// metadata only, then extended by admission. While it exists it alone decides row placement and date
-/// headings; it is never persisted and holds no session or live/index dates.
+/// metadata only, then extended by admission. It stabilizes unpinned placement and date headings
+/// and is never persisted. Pins retain their explicit order or sort by display title.
 struct AgentSidebarRestoreBaseline: Equatable {
     struct Entry: Equatable {
         let ordinal: Int
@@ -260,7 +265,7 @@ protocol AgentWorkspaceSessionIndexStoreDelegate: AnyObject {
 /// (~500 lines, 107 references). The store owns the DATA and OWNER VALIDATION;
 /// the view model owns the REFRESH FLOW that populates the data.
 @MainActor
-final class AgentWorkspaceSessionIndexStore: ObservableObject {
+final class AgentWorkspaceSessionIndexStore {
     private let perfRecorder: any AgentModePerfRecording
 
     private let restorationDeadlineWait: @Sendable () async throws -> Void
@@ -293,9 +298,14 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         var test_metadataRowsVisited = 0
     #endif
 
-    // MARK: - Published data (formerly @Published on AgentModeViewModel)
+    // MARK: - Indexed session data (formerly @Published on AgentModeViewModel)
 
-    @Published private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
+    private let censusIndexChangesSubject = PassthroughSubject<Void, Never>()
+    var censusIndexChanges: AnyPublisher<Void, Never> {
+        censusIndexChangesSubject.eraseToAnyPublisher()
+    }
+
+    private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
         didSet {
             if !isApplyingSessionIndexDelta {
                 sessionIDsByTabID.removeAll(keepingCapacity: true)
@@ -303,21 +313,23 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
                     sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
                 }
             }
+            censusIndexChangesSubject.send()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
         }
     }
 
-    @Published private(set) var sessionListSortDates: [UUID: Date] = [:] {
+    private(set) var sessionListSortDates: [UUID: Date] = [:] {
         didSet {
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sortDates)
         }
     }
 
-    @Published private(set) var sessionListCacheReady: Bool = false {
+    private(set) var sessionListCacheReady: Bool = false {
         didSet {
             guard sessionListCacheReady != oldValue else { return }
+            censusIndexChangesSubject.send()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionList)
         }
@@ -328,6 +340,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     private(set) var sessionIndexActivationEpoch: UInt64 = 0
     private(set) var latestSessionIndexOwner: SessionIndexOwner?
     private(set) var sessionIndexOwner: SessionIndexOwner?
+    private var indexWorkspace: AgentSessionWorkspaceDescriptor?
     private(set) var sessionListSortDatesOwner: SessionIndexOwner?
     private(set) var sessionListCacheReadyOwner: SessionIndexOwner?
 
@@ -419,6 +432,13 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     // MARK: - Owner-validated projections
 
+    /// A storage move can keep the same UUID and activation epoch. The old location
+    /// cannot supply either children or proof that the new history has been loaded.
+    func censusIndex(for workspace: AgentSessionWorkspaceDescriptor) -> (entries: [UUID: AgentSessionIndexEntry], ready: Bool) {
+        guard indexWorkspace == workspace else { return ([:], false) }
+        return (ownerValidatedSessionIndex, ownerValidatedSessionListCacheReady)
+    }
+
     var ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] {
         guard let owner = sessionIndexOwner,
               isOwnerCurrent(owner)
@@ -501,6 +521,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
         }
         sessionIndexOwner = owner
+        indexWorkspace = workspace.map { AgentSessionWorkspaceDescriptor($0) }
         sessionListSortDatesOwner = owner
         sessionListCacheReadyOwner = owner
         sessionIndexLocalUpserts.removeAll()

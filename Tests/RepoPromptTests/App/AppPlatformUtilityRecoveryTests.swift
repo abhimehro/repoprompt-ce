@@ -1,9 +1,9 @@
 import AppKit
-import Combine
 import Compression
 import CryptoKit
 import Darwin
 import Foundation
+import Observation
 import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
@@ -1747,7 +1747,7 @@ final class TipHistoryStoreTests: XCTestCase {
         }
         defer { withExtendedLifetime(controller) {} }
 
-        /// The controller delivers state on the main queue after @Published's willSet.
+        /// The controller delivers state on the main queue after the observed value changes.
         func deliverChanges() async {
             await withCheckedContinuation { continuation in
                 DispatchQueue.main.async { continuation.resume() }
@@ -1797,6 +1797,51 @@ final class TipHistoryStoreTests: XCTestCase {
         await waitUntil { await fetcher.count() == 4 }
         await fetcher.fail(3, TipHistoryLoadError.timeout)
         await store.shutdown()
+    }
+
+    func testUpdaterAvailabilityRefreshCoalescesAndCannotCrossChannelOrShutdown() async throws {
+        let fetcher = TipHistoryControlledFetcher(), store = makeStore(fetcher)
+        try await load(store, fetcher: fetcher, data: envelope([6, 5, 2]))
+        let rowsChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = store.rows
+        } onChange: {
+            rowsChanged.withLock { $0 = true }
+        }
+        let first = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        notice = AvailableUpdateNotice(channel: .tip, version: "1", buildNumber: "7", shortCommitSHA: nil, date: nil, releaseNotes: nil)
+        let second = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        XCTAssertEqual(first, second)
+        XCTAssertFalse(rowsChanged.withLock { $0 })
+        await first.value
+        await second.value
+        XCTAssertTrue(rowsChanged.withLock { $0 })
+        XCTAssertEqual(store.rows.last?.availability, .unavailable(.historyBehindInstalled))
+
+        let behindChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(store.historyBehindLatestNotice)
+        } onChange: {
+            behindChanged.withLock { $0 = true }
+        }
+        let stale = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        channel = .stable
+        store.channelDidChange(channel)
+        XCTAssertTrue(stale.isCancelled)
+        XCTAssertNil(store.scheduleAvailabilityRefresh())
+        XCTAssertTrue(store.rows.isEmpty)
+        channel = .tip
+        XCTAssertTrue(behindChanged.withLock { $0 })
+        XCTAssertFalse(store.historyBehindLatestNotice)
+        store.channelDidChange(channel)
+        await stale.value
+        XCTAssertTrue(store.rows.isEmpty)
+
+        let pending = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        await store.shutdown()
+        await pending.value
+        XCTAssertTrue(pending.isCancelled)
+        XCTAssertNil(store.scheduleAvailabilityRefresh())
     }
 
     func testOutOfOrderHeadAndChannelCancellationCannotPublish() async throws {
@@ -2031,23 +2076,27 @@ final class TipHistoryStoreTests: XCTestCase {
     func testSynchronousSubscriberCancellationOnCommittingPreventsRename() async throws {
         let fetcher = TipHistoryControlledFetcher(), worker = TipHistoryControlledDownloader()
         var commits = 0
-        var cancelledOnCommit = false
+        let cancelledOnCommit = OSAllocatedUnfairLock(initialState: false)
         let store = makeStore(fetcher, downloader: worker) { _, destination, _ in
             commits += 1
             return destination
         }
         try await load(store, fetcher: fetcher, data: envelope([6, 5, 2]))
-        let subscription = store.$downloadState.sink { state in
-            guard case .committing = state else { return }
-            cancelledOnCommit = true
-            store.cancelDownload()
-        }
-        defer { subscription.cancel() }
         store.beginDownload(tag: tag(6))
         await waitUntil { await worker.count() == 1 }
+        // The controlled worker sends no progress. Its next transition is committing.
+        withObservationTracking {
+            _ = store.downloadState
+        } onChange: {
+            let first = cancelledOnCommit.withLock { cancelled in
+                defer { cancelled = true }
+                return !cancelled
+            }
+            if first { MainActor.assumeIsolated { store.cancelDownload() } }
+        }
         await worker.finish(0)
         await waitUntil { (store.debugPublishedSnapshot()["owned_task_count"] as? Int) == 0 }
-        XCTAssertTrue(cancelledOnCommit)
+        XCTAssertTrue(cancelledOnCommit.withLock { $0 })
         XCTAssertEqual(commits, 0)
         XCTAssertEqual(store.downloadState, .idle)
         await store.shutdown()

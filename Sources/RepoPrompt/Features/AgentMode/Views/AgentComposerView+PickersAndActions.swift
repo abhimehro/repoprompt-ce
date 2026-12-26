@@ -15,7 +15,6 @@ import RepoPromptWorkspaceContext
 //
 
 import AppKit
-import Combine
 import RepoPromptInstrumentation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -881,10 +880,10 @@ extension AgentComposerView {
     func sendMessage() {
         guard let tabID = currentTabID,
               let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID)), !native.hasMarkedText else { return }
-        submitMessage(rawDraftSnapshot: native.text, restoreFocus: true)
+        submitMessage(rawDraftSnapshot: native.text, restoreFocus: true, manual: true)
     }
 
-    func submitMessage(rawDraftSnapshot: String, restoreFocus: Bool) {
+    func submitMessage(rawDraftSnapshot: String, restoreFocus: Bool, manual: Bool = false) {
         retireUnownedSubmissionLatch()
         guard !isSubmissionPending else {
             logViewSubmitRejection(reason: "local_attempt_latched", target: renderedSubmitTarget)
@@ -933,6 +932,8 @@ extension AgentComposerView {
         if actions.prepareReprompt(submitTarget, rawDraftSnapshot) {
             return
         }
+        if manual, submitTarget.route == .existingAgentSession, hasPendingAttachments || !props.queuedMessages.isEmpty,
+           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, onlyForFollowUp: true) { return }
         guard let attempt = submissionLatch.begin(
             target: submitTarget,
             rawDraftSnapshot: rawDraftSnapshot
@@ -1047,6 +1048,7 @@ extension AgentComposerView {
     }
 
     func handleFileTagCommitted(_ suggestion: MentionSuggestion) {
+        guard suggestion.kind != .model else { return }
         guard let tabID = currentTabID, canMutateAttachments(tabID: tabID) else { return }
         let attachmentDisplayName = AgentFileMentionText.attachmentDisplayName(for: suggestion)
         actions.commitTaggedFile(tabID, suggestion, attachmentDisplayName)
@@ -1067,7 +1069,10 @@ extension AgentComposerView {
                 AgentFileMentionText.removingTaggedMention(
                     displayName: attachment.displayName,
                     relativePath: attachment.relativePath,
-                    from: localInputText
+                    from: localInputText,
+                    isEligibleModel: { id in
+                        actions.modelMentionCandidates(props.selectedAgent).contains { $0.compoundID == id }
+                    }
                 ),
                 isExternalUpdate: true
             )
@@ -1128,9 +1133,7 @@ extension AgentComposerView {
     func loadDraftFromSession(for tabID: UUID) {
         isSyncingDraftFromSession = true
         let snapshot = actions.loadDraft(tabID)
-        if let update = repromptStore.draftUpdate, update.tabID == tabID {
-            acknowledgedRepromptPublicationsByTab[tabID] = update.identity
-        }
+        acknowledgedRepromptPublicationsByTab[tabID] = repromptStore.draftPublications[tabID]
         acknowledgedDraftRestorationSequenceByTab[tabID] = snapshot.restorationSequence
         setLocalInputText(
             snapshot.text,

@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
@@ -47,23 +46,25 @@ extension AgentModeChatDetailView {
     }
 
     private func transcriptBottomRevealContent(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
-        let _ = (scrollEngine.viewportSize = geometry.size)
-        return versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
+        versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
+            .onChange(of: geometry.size, initial: true) { _, size in
+                scrollEngine.viewportSize = size
+            }
             .onChange(of: bottomRevealScope) { _, scope in
-                if let pendingBottomReveal, pendingBottomReveal.scope != scope {
+                if let pendingBottomReveal, pendingBottomReveal.request.scope != scope {
                     cancelBottomRevealIfNeeded()
                 }
             }
             .onChange(of: transcriptSnapshot.renderEntries?.entries.last?.id) { _, _ in
                 retargetBottomRevealIfNeeded()
             }
-            .task(id: pendingBottomReveal?.witnessID) { [witnessID = pendingBottomReveal?.witnessID] in
+            .task(id: pendingBottomReveal?.request.witnessID) { [witnessID = pendingBottomReveal?.request.witnessID] in
                 guard let witnessID else { return }
                 // Give an already mounted row a layout pass without moving the viewport.
                 do { try await Task.sleep(for: BottomReveal.revealDelay) } catch { return }
                 applyBottomReveal(.reveal(witnessID))
             }
-            .task(id: pendingBottomReveal?.id) { [id = pendingBottomReveal?.id] in
+            .task(id: pendingBottomReveal?.request.id) { [id = pendingBottomReveal?.request.id] in
                 guard let id else { return }
                 do { try await Task.sleep(for: BottomReveal.deadline) } catch { return }
                 applyBottomReveal(.deadline(id))
@@ -73,7 +74,6 @@ extension AgentModeChatDetailView {
     private struct TranscriptPresentationChangeKey: Equatable {
         let tabID: UUID?
         let revision: Int
-        let displayMaskRevision: UInt64
         let isCompressedHistoryRevealed: Bool
         let isTranscriptWindowExpanded: Bool
         let visibleBlockCount: Int
@@ -88,7 +88,6 @@ extension AgentModeChatDetailView {
         return TranscriptPresentationChangeKey(
             tabID: presentation.tabID,
             revision: presentation.revision,
-            displayMaskRevision: transcriptSnapshot.displayMaskRevision,
             isCompressedHistoryRevealed: presentation.isCompressedHistoryRevealed,
             isTranscriptWindowExpanded: presentation.isTranscriptWindowExpanded,
             visibleBlockCount: presentation.visibleBlocks.count,
@@ -484,29 +483,34 @@ extension AgentModeChatDetailView {
         let target: AgentTranscriptPaneTarget
     }
 
+    struct PendingSendReveal: Equatable {
+        let scope: BottomRevealScope
+        let submissionID: UUID
+
+        /// A stale scroll request or a change in routing must not consume the send for a future mount.
+        func claim(
+            currentScope: BottomRevealScope,
+            activeTabID: UUID?,
+            destinationTabID: UUID?,
+            lastPresented: inout [UUID: UUID]
+        ) -> Bool {
+            guard let tabID = scope.mount.tabID, tabID == activeTabID, tabID == destinationTabID,
+                  scope == currentScope, scope.target.tabID == tabID,
+                  lastPresented[tabID] != submissionID else { return false }
+            lastPresented[tabID] = submissionID
+            return true
+        }
+    }
+
     typealias BottomReveal = TranscriptBottomReveal<BottomRevealScope, AgentTranscriptRenderEntries.Entry.ID>
 
     struct PendingBottomReveal {
         var request: BottomReveal
-        var id: UUID {
-            request.id
-        }
-
-        var witnessID: UUID {
-            request.witnessID
-        }
-
-        var scope: BottomRevealScope {
-            request.scope
-        }
-
-        var entryID: AgentTranscriptRenderEntries.Entry.ID {
-            request.entryID
-        }
-
         let restoreToken: UInt64?
+        let outcomeGeneration: UInt64?
         let move: (AnyHashable) -> Void
         let place: () -> Void
+        let correct: () -> Void
         let finish: () -> Void
     }
 
@@ -525,16 +529,6 @@ extension AgentModeChatDetailView {
         entry.isFirstInBlock ? AnyHashable(entry.block.id) : AnyHashable(entry.id)
     }
 
-    enum BottomRevealTailStartKey: PreferenceKey {
-        static var defaultValue: TranscriptBottomRevealFrame? {
-            nil
-        }
-
-        static func reduce(value: inout TranscriptBottomRevealFrame?, nextValue: () -> TranscriptBottomRevealFrame?) {
-            value = nextValue() ?? value
-        }
-    }
-
     func applyBottomReveal(_ event: BottomReveal.Event) {
         guard let reveal = pendingBottomReveal else { return }
         let entry = transcriptSnapshot.renderEntries?.entries.last
@@ -547,33 +541,37 @@ extension AgentModeChatDetailView {
                 cancelBottomRevealIfNeeded()
                 return
             }
-            action = scrollEngine.restoreLayout.resolve(action, for: event, revision: currentTranscriptPresentationRevision)
+            action = scrollEngine.revealLayout.resolve(action, for: event, revision: currentTranscriptPresentationRevision)
         }
         switch action {
         case .ignore: break
         case .cancel: cancelBottomRevealIfNeeded()
         case .reveal:
-            if let entry { reveal.move(bottomRevealScrollID(for: entry)) }
-        case .finish:
-            let landing: BottomReveal.RestoreLayout.Landing
-            if reveal.restoreToken != nil {
-                let measuredAtBottom = isNearBottom && currentRehydrateLayoutSampleKey != nil
-                    && currentRehydrateLayoutSampleKey == currentRehydrateLayoutKey()
-                landing = scrollEngine.restoreLayout.landing(
-                    for: event, witnessID: reveal.witnessID, measuredAtBottom: measuredAtBottom
-                )
-            } else {
-                landing = .finish
+            if let entry {
+                scrollEngine.revealLayout.willMoveToRow(witnessID: reveal.request.witnessID)
+                reveal.move(bottomRevealScrollID(for: entry))
             }
+        case .finish:
+            let restoring = reveal.restoreToken != nil
+            let measuredAtBottom = if restoring {
+                isNearBottom && currentRehydrateLayoutSampleKey != nil
+                    && currentRehydrateLayoutSampleKey == currentRehydrateLayoutKey()
+            } else {
+                scrollMetrics.viewportHeight > 0 && scrollMetrics.distanceToBottom <= Self.scrollToBottomSuccessDistanceThreshold
+            }
+            let landing = scrollEngine.revealLayout.landing(
+                for: event, witnessID: reveal.request.witnessID, measuredAtBottom: measuredAtBottom, restoring: restoring
+            )
             switch landing {
             case .wait: break
             case .place:
                 // Only a sample taken after this move can confirm it at the deadline.
-                currentRehydrateLayoutSampleKey = nil
+                if restoring { currentRehydrateLayoutSampleKey = nil }
                 reveal.place()
-            case .finish, .finishInPlace:
+            case .finish, .finishInPlace, .correct:
                 pendingBottomReveal = nil
                 if landing == .finish { reveal.place() }
+                if landing == .correct { reveal.correct() }
                 reveal.finish()
             }
         }
@@ -581,19 +579,18 @@ extension AgentModeChatDetailView {
 
     func retargetBottomRevealIfNeeded() {
         guard var reveal = pendingBottomReveal else { return }
-        let previousWitness = reveal.witnessID
+        let previousWitness = reveal.request.witnessID
         guard reveal.request.retarget(scope: bottomRevealScope, entryID: transcriptSnapshot.renderEntries?.entries.last?.id) else {
             cancelBottomRevealIfNeeded()
             return
         }
-        if reveal.witnessID != previousWitness { pendingBottomReveal = reveal }
+        if reveal.request.witnessID != previousWitness { pendingBottomReveal = reveal }
     }
 
     func cancelBottomRevealIfNeeded() {
         guard let reveal = pendingBottomReveal else { return }
-        cancelPendingScrollWork()
-        cancelPendingBottomScrollOutcomeIfUnexecuted(reason: "bottomRevealCancelled")
-        cancelBottomRevealRestore(token: reveal.restoreToken, tabID: reveal.scope.target.tabID)
+        cancelPendingScrollWork(invalidatingReveal: true)
+        cancelBottomRevealRestore(token: reveal.restoreToken, tabID: reveal.request.scope.target.tabID)
     }
 
     func cancelBottomRevealRestore(token: UInt64?, tabID: UUID?) {
@@ -604,7 +601,7 @@ extension AgentModeChatDetailView {
 
     @available(macOS 15.0, *)
     func modernScrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
-        let holdBottom = pendingBottomReveal?.scope == bottomRevealScope
+        let holdBottom = pendingBottomReveal?.request.scope == bottomRevealScope
             && AgentTranscriptRehydrateRestoreLayoutPolicy.holdsBottomDuringResize(
                 phase: rehydrateRestorePhase, requestToken: pendingBottomReveal?.restoreToken,
                 layoutPassToken: rehydrateLayoutPassToken, isUserScrolling: isUserInteractingWithScroll
@@ -728,15 +725,17 @@ extension AgentModeChatDetailView {
         proxy: ScrollViewProxy
     ) -> some View {
         let content = messagesStack()
-            .onReceive(agentModeVM.ui.composer.$pendingSubmissions) { pendingSubmissions in
-                guard let tabID = currentTabID,
-                      let pending = pendingSubmissions.values.first(where: { $0.destinationTabID == tabID }),
-                      lastPresentedPendingSendByTab[tabID] != pending.id else { return }
-                lastPresentedPendingSendByTab[tabID] = pending.id
-                Task { @MainActor in
-                    await Task.yield()
-                    guard currentTabID == tabID,
-                          agentModeVM.ui.composer.pendingSubmissions[pending.id]?.destinationTabID == tabID else { return }
+            .background {
+                AgentTranscriptPendingSubmissionObserver(
+                    composerUI: agentModeVM.ui.composer,
+                    scope: bottomRevealScope
+                ) { reveal in
+                    guard reveal.claim(
+                        currentScope: bottomRevealScope,
+                        activeTabID: agentModeVM.currentTabID,
+                        destinationTabID: agentModeVM.ui.composer.pendingSubmissions[reveal.submissionID]?.destinationTabID,
+                        lastPresented: &lastPresentedPendingSendByTab
+                    ) else { return }
                     pinToLiveBottom()
                     requestScroll(proxy, intent: .bottom(animated: false, reason: .userSendWhileDetached), immediate: true)
                 }
@@ -808,7 +807,7 @@ extension AgentModeChatDetailView {
     @ViewBuilder
     var liveTranscriptTail: some View {
         runningIndicatorSlot.background {
-            if let witnessID = pendingBottomReveal?.witnessID {
+            if let witnessID = pendingBottomReveal?.request.witnessID {
                 GeometryReader { geometry in
                     let witness = TranscriptBottomRevealFrame(
                         requestID: witnessID,
@@ -1069,7 +1068,7 @@ extension AgentModeChatDetailView {
                             footerCopyText: isLast ? item.text : "",
                             footerTimestamp: isLast ? item.timestamp : nil,
                             footerRuntimeFooter: isLast ? transcript.runtimeFooterByItemID[item.id] : nil,
-                            footerRunInteraction: isLast ? runInteractionSnapshot : nil
+                            footerHandoffDefaults: isLast ? AgentRowHandoffDefaults(from: runInteractionSnapshot) : nil
                         ),
                         agentModeVM: agentModeVM,
                         promptManager: promptManager
@@ -1093,8 +1092,8 @@ extension AgentModeChatDetailView {
             }
             .padding(.top, entry.assistantChunk.map { $0.isFirstChunk ? (entry.isFirstInBlock ? 0 : -4) : -12 } ?? (entry.isFirstInBlock ? 0 : -4))
             .modifier(TranscriptBottomRevealWitness(
-                requestID: pendingBottomReveal.flatMap { $0.entryID == entry.id ? $0.witnessID : nil },
-                presentationRevision: pendingBottomReveal?.entryID == entry.id ? currentTranscriptPresentationRevision : 0,
+                requestID: pendingBottomReveal.flatMap { $0.request.entryID == entry.id ? $0.request.witnessID : nil },
+                presentationRevision: pendingBottomReveal?.request.entryID == entry.id ? currentTranscriptPresentationRevision : 0,
                 onWitness: { witness in
                     applyBottomReveal(.row(witness, viewport: scrollEngine.viewportSize))
                 }
@@ -1201,6 +1200,8 @@ extension AgentModeChatDetailView {
         let showCancel = showRunScopedToolCancel(for: item, in: block, runInteraction: runInteraction)
         let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
         let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
+        let isToolRow = item.kind == .toolCall || item.kind == .toolResult
+        let handoffDefaults = isToolRow ? nil : AgentRowHandoffDefaults(from: runInteraction)
         return AgentTranscriptRow(
             inputs: .init(
                 item: item,
@@ -1212,7 +1213,7 @@ extension AgentModeChatDetailView {
                 rawToolResultPayload: agentModeVM.rawToolResultPayloadForRendering(tabID: ownerTabID, itemID: item.id),
                 rawToolResultPayloadRenderRevision: transcript.presentation.rawToolResultPayloadRenderRevisionByItemID[item.id] ?? 0,
                 cancelRunID: showCancel ? runInteraction.activeRunID : nil,
-                runInteraction: runInteraction,
+                handoffDefaults: handoffDefaults,
                 runtimeFooter: transcript.runtimeFooterByItemID[item.id],
                 autoExpandEnabled: autoExpandEnabled,
                 liveBashExecution: transcript.activeBashLiveExecutionByItemID[item.id],
@@ -1752,7 +1753,7 @@ extension AgentModeChatDetailView {
 /// or `LazyVStack`.
 @MainActor
 private struct AgentTranscriptScrollOverlayButtons: View {
-    @ObservedObject var store: AgentTranscriptScrollOverlayButtonStore
+    let store: AgentTranscriptScrollOverlayButtonStore
     let composerBottomInset: CGFloat
     let onForceDetach: () -> Void
     let onScrollToBottom: () -> Void
@@ -1787,5 +1788,30 @@ private struct AgentTranscriptScrollOverlayButtons: View {
         }
         .padding(.trailing, 28)
         .padding(.bottom, 32 + composerBottomInset)
+    }
+}
+
+private struct AgentTranscriptPendingSubmissionObserver: View {
+    let composerUI: AgentComposerUIStore
+    let scope: AgentModeChatDetailView.BottomRevealScope
+    let present: (AgentModeChatDetailView.PendingSendReveal) -> Void
+
+    private var pendingReveal: AgentModeChatDetailView.PendingSendReveal? {
+        guard let tabID = scope.mount.tabID,
+              let pending = composerUI.pendingSubmissions.values.first(where: { $0.destinationTabID == tabID }) else { return nil }
+        return .init(scope: scope, submissionID: pending.id)
+    }
+
+    var body: some View {
+        let reveal = pendingReveal
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .task(id: reveal) { @MainActor in
+                guard let reveal else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                present(reveal)
+            }
     }
 }

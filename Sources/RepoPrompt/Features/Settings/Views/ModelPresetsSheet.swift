@@ -5,8 +5,8 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct ModelPresetsSheet: View {
-    @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject var presetsManager = ModelPresetsManager.shared
+    let promptViewModel: PromptViewModel
+    var presetsManager = ModelPresetsManager.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var showingAddPreset = false
@@ -319,7 +319,7 @@ struct ModelPresetRow: View {
 // MARK: - ModelPresetEditView
 
 struct ModelPresetEditView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     let preset: ModelPreset?
     let onSave: (ModelPreset) -> Void
 
@@ -339,7 +339,7 @@ struct ModelPresetEditView: View {
     @State private var planPresetID: UUID? = nil
     @State private var editPresetID: UUID? = nil
     @State private var reviewPresetID: UUID? = nil
-    @StateObject private var chatPresetManager = ChatPresetManager.shared
+    private let chatPresetManager = ChatPresetManager.shared
 
     @Environment(\.dismiss) private var dismiss
 
@@ -647,13 +647,10 @@ struct ModelPresetEditView: View {
 struct ChatPresetSelectorButton: View {
     @Binding var selection: UUID?
     let mode: ChatPresetMode
-    @ObservedObject var chatPresetManager: ChatPresetManager
-    @ObservedObject var promptViewModel: PromptViewModel
+    let chatPresetManager: ChatPresetManager
+    let promptViewModel: PromptViewModel
     @State private var showPresetPicker = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var currentPreset: ChatPreset? {
         if let id = selection {
@@ -689,7 +686,7 @@ struct ChatPresetSelectorButton: View {
                         .font(.system(size: 11))
                 }
                 Text(currentPresetName)
-                    .font(FontScalePreset.current.captionFont)
+                    .font(fontPreset.captionFont)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(minWidth: 45)

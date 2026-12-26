@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
@@ -206,6 +205,7 @@ extension AgentModeChatDetailView {
         let capturedTabID = currentTabID
         let capturedPresentationRevision = currentTranscriptPresentationRevision
         let capturedScope = bottomRevealScope
+        let outcomeGeneration = bottomScrollOutcome.generation(for: capturedTabID, source: bottomScrollOutcomeSource(for: intent.reason))
         let restoreToken = intent.reason == .sessionSwitchRestore ? rehydrateLayoutPassToken : nil
         let delay = immediate ? 0 : intent.scheduleDelay
         clearPendingDetachedSettleCaptureState()
@@ -227,6 +227,9 @@ extension AgentModeChatDetailView {
         debugLog("requestScroll scheduled", details: "intent=\(debugDescription(for: intent)) immediate=\(immediate) delay=\(delay)")
         programmaticScrollGate.schedule(after: delay, settleAfter: settleDelay, onSettled: {
             guard capturedTabID == agentModeVM.currentTabID, capturedScope == bottomRevealScope else {
+                if bottomScrollOutcome.shouldCancelRevealOutcome(generation: outcomeGeneration, invalidated: true) {
+                    cancelPendingBottomScrollOutcome(reason: "bottomScopeChanged")
+                }
                 cancelBottomRevealRestore(token: restoreToken, tabID: capturedTabID)
                 return
             }
@@ -361,7 +364,9 @@ extension AgentModeChatDetailView {
                         revisionFence: .init(revision: capturedPresentationRevision, allowsRevisionMismatch: intent.allowsRevisionMismatch)
                     ),
                     restoreToken: restoreToken,
-                    move: { driver.revealBottomEntry(id: $0, animated: intent.isAnimated) }, place: place, finish: finish
+                    outcomeGeneration: outcomeGeneration,
+                    move: { driver.revealBottomEntry(id: $0, animated: intent.isAnimated) },
+                    place: place, correct: { driver.scrollToBottom(animated: false) }, finish: finish
                 )
             } else {
                 if isActiveStreamingSessionSwitchRestore,
@@ -385,8 +390,12 @@ extension AgentModeChatDetailView {
         }
     }
 
-    func cancelPendingScrollWork() {
+    func cancelPendingScrollWork(invalidatingReveal: Bool = false) {
+        let generation = pendingBottomReveal?.outcomeGeneration
         pendingBottomReveal = nil
+        if bottomScrollOutcome.shouldCancelRevealOutcome(generation: generation, invalidated: invalidatingReveal) {
+            cancelPendingBottomScrollOutcome(reason: "bottomRevealCancelled")
+        }
         debugLog("cancelPendingScrollWork")
         programmaticScrollGate.cancel()
     }
@@ -1696,10 +1705,7 @@ private struct AgentRunningElapsedText: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let startedAt: Date
     let isLive: Bool
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         if isLive {

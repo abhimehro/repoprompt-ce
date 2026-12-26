@@ -3,8 +3,8 @@ import RepoPromptWorkspaceCore
 import SwiftUI
 
 struct ManageWorkspacesView: View {
-    @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
-    @StateObject private var windowRegistry = WorkspaceWindowRegistryState()
+    @Environment(WorkspaceManagerViewModel.self) var workspaceManager
+    @State private var windowRegistry = WorkspaceWindowRegistryState()
 
     /// Whether this sheet/view is currently visible
     @Binding var isPresented: Bool
@@ -29,10 +29,7 @@ struct ManageWorkspacesView: View {
     @State private var showBulkDeleteConfirmation = false
     @State private var isRunningBulkDelete = false
     @State private var bulkDeleteResultMessage: String?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Computed property for workspace name placeholder
     private var workspaceNamePlaceholder: String {
@@ -174,7 +171,8 @@ struct ManageWorkspacesView: View {
     }
 
     private var autoRestoreToggle: some View {
-        HStack(spacing: 8) {
+        @Bindable var windowRegistry = windowRegistry
+        return HStack(spacing: 8) {
             Text("On launch:")
                 .foregroundColor(.secondary)
             Picker("On launch", selection: $windowRegistry.startupRestorePolicy) {
@@ -653,7 +651,8 @@ struct ManageWorkspacesView: View {
     // MARK: - Create New Workspace
 
     private var createNewWorkspaceSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        @Bindable var workspaceManager = workspaceManager
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Create a New Workspace")
                 .font(fontPreset.headlineFont)
 

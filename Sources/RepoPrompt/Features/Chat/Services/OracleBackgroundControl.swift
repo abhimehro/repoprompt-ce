@@ -96,7 +96,21 @@ struct OracleBackgroundControl {
             }
             // Install only after preparation/validation, without a suspension before registry reservation.
             // A different binding's outstanding drain must never lose its session Stop pointer.
-            let reference = try await registry.start(owner: caller.owner, runID: caller.runID, invocationID: invocationID, admissionIsCurrent: admits, settled: caller.settled, publicationHandoff: publicationHandoff, operation: prepared.execute)
+            let publication = publicationHandoff.map { handoff in
+                OracleBackgroundInvocationRegistry.Publication(handoff) { @MainActor commit in
+                    guard admits() else { throw CancellationError() }
+                    try commit()
+                }
+            }
+            let reference = try await registry.start(
+                owner: caller.owner,
+                runID: caller.runID,
+                invocationID: invocationID,
+                admissionIsCurrent: { admits() },
+                settled: { @MainActor in caller.settled() },
+                publication: publication,
+                operation: prepared.execute
+            )
             var receipt = OracleBackgroundControl.backgroundIdentity(reference, caller: caller)
             if case .single = reference.target {
                 receipt["status"] = .string("running")
@@ -295,11 +309,10 @@ struct OracleBackgroundControl {
             var lane = Self.backgroundLane(member, status: status)
             lane["answer_ready"] = .bool(status == "completed" && response != nil)
             lane["partial"] = .bool(partial)
-            lane["truncated"] = .bool((response?.count ?? 0) > 8000)
+            lane["truncated"] = .bool(false)
             if let response {
-                let text = String(response.prefix(8000))
-                if partial { lane["error"] = .object(["partial_response": .string(text)]) }
-                else { lane["response"] = .string(text) }
+                if partial { lane["error"] = .object(["partial_response": .string(response)]) }
+                else { lane["response"] = .string(response) }
             }
             lanes.append(.object(lane))
         }

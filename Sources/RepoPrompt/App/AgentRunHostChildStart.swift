@@ -8,7 +8,7 @@ extension AgentHostSessionCreation {
     /// Drive the shared external-start sequence from the exact provisional writer. The
     /// requesting connection stays on the parent route; the child installs its own MCP policy.
     func start(
-        from source: AgentRunHostAdmission, message: String, selection: AgentRunMCPToolService.StartSelection,
+        from source: AgentRunHostAdmission, message: String, selection: AgentRunStartSelection,
         parameters: [ACPModelParameterSelection], workflow: AgentWorkflowDefinition?,
         reviewSource: AgentRunOracleReviewSource, expiry: AgentRunStartExpiry,
         didActivate: @escaping @MainActor (AgentMCPControlContext) -> Void
@@ -34,7 +34,7 @@ enum AgentRunHostStartTransaction {
     static func start(
         host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command,
         stopFence: AgentRunStartStopFence, expectedParent: @escaping @MainActor () -> UUID?,
-        from source: AgentRunHostAdmission, message: String, selection: AgentRunMCPToolService.StartSelection,
+        from source: AgentRunHostAdmission, message: String, selection: AgentRunStartSelection,
         parameters: [ACPModelParameterSelection], workflow: AgentWorkflowDefinition?,
         reviewSource: AgentRunOracleReviewSource, expiry: AgentRunStartExpiry,
         validateCarrier: @escaping @MainActor (DomainWorkspaceSnapshot) -> Bool = { _ in true },
@@ -104,7 +104,7 @@ enum AgentRunHostStartTransaction {
                         try await requireCarrier()
                         let committed = try await commitConfiguration()
                         configured = committed
-                        WindowStatesManager.shared.retainChildControl(committed, host: host)
+                        WindowStatesManager.shared.sessionLinkHost.retainChildControl(committed, host: host)
                     }, dispatch: { requirePendingStart in
                         try await requireCarrier()
                         try requirePendingStart()
@@ -156,8 +156,8 @@ enum AgentRunHostStartTransaction {
                         switch outcome {
                         case let .blocked(failure): throw MCPError.invalidParams(failure.message)
                         case let .delivered(delivery):
-                            guard delivery.deliveryState == .runStarted || session.runState == .failed else {
-                                throw MCPError.invalidParams("The initial instruction was saved, but the originating run did not start.")
+                            guard delivery.confirmsRunAttempt(sessionState: session.runState) else {
+                                throw MCPError.invalidParams(delivery.notStartedMessage(subject: "The initial instruction"))
                             }
                             return .startedRun
                         }

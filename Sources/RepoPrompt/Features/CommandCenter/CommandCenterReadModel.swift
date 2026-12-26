@@ -1,38 +1,41 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 /// App-catalog projection whose subscriptions and disk work exist only while Lookout is visible.
 /// Events invalidate snapshots, including sequence gaps; no event is replayed into local truth.
 @MainActor
-final class CommandCenterReadModel: ObservableObject {
-    @Published private(set) var snapshot = CommandCenterSnapshot()
-    private let subscribe: () async -> DomainWorkspaceSnapshotSubscription
-    private let readCatalog: () async -> DomainWorkspaceCatalogSnapshot
-    private let census: AgentSessionStatusCensus
-    private let isEnabled: @MainActor () -> Bool
-    private var featureObservation: AnyCancellable?
+@Observable
+final class CommandCenterReadModel {
+    private(set) var snapshot = CommandCenterSnapshot()
+    @ObservationIgnored private let subscribe: () async -> DomainWorkspaceSnapshotSubscription
+    @ObservationIgnored private let readCatalog: () async -> DomainWorkspaceCatalogSnapshot
+    @ObservationIgnored private let census: AgentSessionStatusCensus
+    @ObservationIgnored private let isEnabled: @MainActor () -> Bool
+    @ObservationIgnored private var featureObservation: SettingsSubscription?
     private var mayObserve: Bool {
         isActive && isEnabled()
     }
 
-    private let loadInventory: @Sendable (UUID, URL, Int) async -> CommandCenterProjection.SavedInventory
-    private var catalog: DomainWorkspaceCatalogSnapshot?
-    private var live: [AgentSessionStatusCensus.Row] = []
-    private var unwitnessed: [CommandCenterSessionRow.ID: AgentSessionStatusCensus.Row] = [:]
-    private var saved: [UUID: CommandCenterProjection.SavedInventory] = [:]
-    private var limits: [UUID: Int] = [:]
-    private var inventoryReloads: Set<UUID> = []
-    private var retiredRetry: Task<Void, Never>?
-    private var inventoryTasks: [UUID: Task<Void, Never>] = [:]
-    private var catalogTask: Task<Void, Never>?
-    private var publishTask: Task<Void, Never>?
-    private var catalogRefreshTask: Task<Void, Never>?
-    private var subscriptionEnded = false
-    private var catalogNeedsRefetch = false
-    private var generation = UUID()
-    private(set) var isActive = false
+    @ObservationIgnored private let loadInventory: @Sendable (UUID, URL, Int) async -> CommandCenterProjection.SavedInventory
+    @ObservationIgnored private var catalog: DomainWorkspaceCatalogSnapshot?
+    @ObservationIgnored private var live: [AgentSessionStatusCensus.Row] = []
+    @ObservationIgnored private var unwitnessed: [CommandCenterSessionRow.ID: AgentSessionStatusCensus.Row] = [:]
+    @ObservationIgnored private var saved: [UUID: CommandCenterProjection.SavedInventory] = [:]
+    @ObservationIgnored private var limits: [UUID: Int] = [:]
+    @ObservationIgnored private var inventoryReloads: Set<UUID> = []
+    @ObservationIgnored private var retiredRetry: Task<Void, Never>?
+    @ObservationIgnored private var inventoryTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var catalogTask: Task<Void, Never>?
+    @ObservationIgnored private var publishTask: Task<Void, Never>?
+    @ObservationIgnored private var catalogRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var subscriptionEnded = false
+    @ObservationIgnored private var catalogNeedsRefetch = false
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var isMounted = false
+    @ObservationIgnored private var activationChanged: ((Bool) -> Void)?
+    @ObservationIgnored private(set) var isActive = false
 
     init(
         subscribe: @escaping () async -> DomainWorkspaceSnapshotSubscription,
@@ -40,7 +43,7 @@ final class CommandCenterReadModel: ObservableObject {
         census: AgentSessionStatusCensus,
         loadInventory: (@Sendable (UUID, URL, Int) async -> CommandCenterProjection.SavedInventory)? = nil,
         isEnabled: @escaping @MainActor () -> Bool = { GlobalSettingsStore.shared.experimentalCommandCenter() },
-        enabledChanges: AnyPublisher<Void, Never>? = nil
+        observeEnabledChanges: ((@escaping SettingsObserver<Void>) -> SettingsSubscription)? = nil
     ) {
         self.subscribe = subscribe
         self.readCatalog = readCatalog
@@ -50,13 +53,10 @@ final class CommandCenterReadModel: ObservableObject {
         self.loadInventory = loadInventory ?? { id, directory, limit in
             await inventoryReader.load(workspaceID: id, directory: directory, limit: limit)
         }
-        // Typed scalar writes notify after storage. This preference observation owns no catalog or
-        // session subscription; read admission also guards against off-state/in-flight callbacks.
-        featureObservation = enabledChanges?.sink { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.isActive, !self.isEnabled() else { return }
-                self.stop()
-            }
+        // SwiftUI may coalesce a disable and re-enable into a single render.
+        // Reconcile both transitions while mounted, even when the final flag is unchanged.
+        featureObservation = observeEnabledChanges? { [weak self] _ in
+            self?.reconcileActivation()
         }
     }
 
@@ -65,12 +65,30 @@ final class CommandCenterReadModel: ObservableObject {
         let settings = GlobalSettingsStore.shared
         return CommandCenterReadModel(
             subscribe: { await store.subscribe() }, readCatalog: { await store.snapshot() }, census: .appCensus(),
-            isEnabled: { settings.experimentalCommandCenter() }, enabledChanges: settings.objectWillChange.eraseToAnyPublisher()
+            isEnabled: { settings.experimentalCommandCenter() }, observeEnabledChanges: { settings.observeChanges($0) }
         )
     }
 
-    func start() {
-        guard isEnabled(), !isActive else { return }
+    func start(onActivationChanged: ((Bool) -> Void)? = nil) {
+        activationChanged = onActivationChanged
+        isMounted = true
+        reconcileActivation()
+    }
+
+    func stop() {
+        isMounted = false
+        reconcileActivation()
+        activationChanged = nil
+    }
+
+    private func reconcileActivation() {
+        let shouldObserve = isMounted && isEnabled()
+        guard shouldObserve != isActive else { return }
+        guard shouldObserve else {
+            stopObserving()
+            activationChanged?(false)
+            return
+        }
         isActive = true
         generation = UUID()
         let expected = generation
@@ -78,6 +96,7 @@ final class CommandCenterReadModel: ObservableObject {
             self?.installLive(rows)
         }
         beginCatalogSubscription(expected: expected)
+        activationChanged?(true)
     }
 
     private func installLive(_ rows: [AgentSessionStatusCensus.Row]) {
@@ -139,7 +158,7 @@ final class CommandCenterReadModel: ObservableObject {
         }
     }
 
-    func stop() {
+    private func stopObserving() {
         isActive = false
         generation = UUID()
         catalogTask?.cancel()

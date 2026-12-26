@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
@@ -916,9 +917,6 @@ struct AgentMonitorPillProps: Equatable {
         let targetSessionID: UUID
         /// Exact target incarnation recorded by the authority for this generation-qualified row.
         let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
-        /// Grant creation time — drives "first overseer by link creation" ordering for the
-        /// sidebar marks and the palette slot allocator. Never reaches agent-facing payloads.
-        let linkCreatedAt: Date?
         let displayName: String
         let providerDisplayName: String?
         let locationLabel: String?
@@ -947,7 +945,6 @@ struct AgentMonitorPillProps: Equatable {
             generation: UInt64,
             targetSessionID: UUID,
             targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
-            linkCreatedAt: Date? = nil,
             displayName: String,
             providerDisplayName: String?,
             locationLabel: String?,
@@ -962,7 +959,6 @@ struct AgentMonitorPillProps: Equatable {
             self.generation = generation
             self.targetSessionID = targetSessionID
             self.targetEndpoint = targetEndpoint
-            self.linkCreatedAt = linkCreatedAt
             self.displayName = displayName
             self.providerDisplayName = providerDisplayName
             self.locationLabel = locationLabel
@@ -993,7 +989,6 @@ struct AgentMonitorPillProps: Equatable {
                 generation: generation,
                 targetSessionID: targetSessionID,
                 targetEndpoint: targetEndpoint,
-                linkCreatedAt: linkCreatedAt,
                 displayName: displayName,
                 providerDisplayName: providerDisplayName,
                 locationLabel: locationLabel,
@@ -1166,8 +1161,7 @@ struct AgentMonitorPillProps: Equatable {
         let observerSessionID: UUID
         /// Exact observer incarnation recorded by the authority for this generation-qualified row.
         let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-        /// Grant creation time — orders a row's overseers by link creation so the mark always
-        /// wears the first overseer's group colour. Never reaches agent-facing payloads.
+        /// Orders the row’s overseers by link creation for the sidebar.
         let linkCreatedAt: Date?
         let displayName: String
         let providerDisplayName: String?
@@ -1434,6 +1428,22 @@ struct AgentMonitorPillProps: Equatable {
         !outbound.isEmpty
     }
 
+    /// Ignore duplicate incarnations of one observer. The earliest link supplies its name.
+    var sidebarOversightRole: AgentSessionOversightRole {
+        var seen = Set<UUID>()
+        let ordered = inbound.sorted { lhs, rhs in
+            let lhsDate = lhs.linkCreatedAt ?? .distantFuture
+            let rhsDate = rhs.linkCreatedAt ?? .distantFuture
+            if lhsDate != rhsDate { return lhsDate < rhsDate }
+            return lhs.linkID.uuidString < rhs.linkID.uuidString
+        }
+        let overseers = ordered.compactMap { row -> AgentSessionOversightRole.Overseer? in
+            guard seen.insert(row.observerSessionID).inserted else { return nil }
+            return .init(sessionID: row.observerSessionID, displayName: row.displayName)
+        }
+        return AgentSessionOversightRole(overseers: overseers, overseeingNames: outbound.map(\.displayName))
+    }
+
     var hasInbound: Bool {
         !inbound.isEmpty
     }
@@ -1574,26 +1584,34 @@ struct AgentMonitorOverseerEnableState: Equatable {
 
 /// Presentation only: readiness and explicit retry re-resolve unchanged input; Add still authorizes.
 @MainActor
-final class AgentMonitorSessionIDEditor: ObservableObject {
-    @Published var identifierText = ""
-    @Published var preview: AgentMonitorResolvedPreview?
-    @Published var validationMessage: String?
-    private var resolve: ((String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>)?
-    private var readinessSubscription: AnyCancellable?
+@Observable
+final class AgentMonitorSessionIDEditor {
+    var identifierText = ""
+    var preview: AgentMonitorResolvedPreview?
+    var validationMessage: String?
+    @ObservationIgnored private var resolve: ((String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>)?
+    @ObservationIgnored private var readinessSubscription: AnyCancellable?
 
-    init(readinessChanges: AnyPublisher<Void, Never>) {
-        readinessSubscription = readinessChanges.receive(on: DispatchQueue.main).sink { [weak self] in
-            MainActor.assumeIsolated { self?.refresh() }
+    /// SwiftUI may create temporary editors. Only a bound popover should listen for readiness.
+    func bind(_ resolve: @escaping (String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>) {
+        self.resolve = resolve
+        if readinessSubscription == nil {
+            readinessSubscription = NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refresh() }
+                }
         }
+        refresh()
+    }
+
+    func unbind() {
+        readinessSubscription = nil
+        resolve = nil
     }
 
     func updateIdentifier(_ text: String) {
         identifierText = text
-        refresh()
-    }
-
-    func refresh(using resolve: @escaping (String) -> Result<AgentMonitorResolvedPreview, AgentSessionLinkResolveFailure>) {
-        self.resolve = resolve
         refresh()
     }
 

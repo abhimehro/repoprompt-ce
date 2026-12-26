@@ -253,16 +253,14 @@ extension WindowState {
         .sink { [weak self, weak window] notification in
             guard let self, let window, nsWindow === window, !isClosing else { return }
             scheduleFocusUpdate(from: window)
-            if notification.name == NSWindow.didBecomeKeyNotification || notification.name == NSApplication.didBecomeActiveNotification,
-               NSApplication.shared.isActive, window.isKeyWindow
-            {
-                workspaceManager.refreshWorkspaceOpeningAvailability()
-            }
+            let coordinator = (windowStatesManager ?? WindowStatesManager.shared).activationCoordinator
+            coordinator.handleWorkspaceFocusChange(notification.name, for: self, window: window)
         }
         .store(in: &focusCancellables)
     }
 
     func removeFocusObservers() {
+        (windowStatesManager ?? WindowStatesManager.shared).activationCoordinator.cancelWorkspaceOpeningAvailabilityRefresh(for: windowID)
         focusCancellables.removeAll()
         focusObservedWindow = nil
     }
@@ -312,7 +310,7 @@ extension WindowState {
                 visible = true
             }
             guard isPresentationVisible != visible else { return }
-            setIsPresentationVisible(visible)
+            chromePresentation.isPresentationVisible = visible
         }
     }
 
@@ -320,13 +318,16 @@ extension WindowState {
         guard !shouldSuppressObservationSideEffects else { return }
         guard isCurrentlyFocused != focused else { return }
         isCurrentlyFocused = focused
-        if focused {
-            let forceDevinRefresh = hasHadInitialFocus
-            hasHadInitialFocus = true
-            Task { [weak apiSettingsViewModel] in
+        directCLIFocusRefresh.handleFocusChange(
+            focused,
+            isStillEligible: { [weak self] in
+                guard let self else { return false }
+                return !shouldSuppressObservationSideEffects && isCurrentlyFocused
+            },
+            refresh: { [weak apiSettingsViewModel] forceDevinRefresh in
                 await apiSettingsViewModel?.refreshDirectCLIProviderConnectionState(forceDevinRefresh: forceDevinRefresh)
             }
-        }
+        )
         NotificationService.shared.agentNotifications.visibilityMayHaveChanged()
         workspaceFilesViewModel.setWindowFocused(focused)
         scheduleFocusSideEffects(focused)
@@ -372,7 +373,7 @@ extension WindowState {
         coherentTitlePresentation = resolveCoherentTitlePresentation()
         let title = coherentTitlePresentation.renderedTitle
         if displayedWindowTitle != title {
-            setDisplayedWindowTitle(title)
+            chromePresentation.displayedWindowTitle = title
         }
         refreshAgentChatTitleCluster()
         guard let window = nsWindow else { return }
@@ -401,7 +402,7 @@ extension WindowState {
             isLastAppWindow: allWindows.count == 1 && allWindows.first === self,
             isLastMCPEnabledWindow: mcpEnabledWindowIDs.count == 1 && mcpEnabledWindowIDs.contains(windowID),
             activeItems: activityItems,
-            mcp: mcpServer.closeSafetyState
+            mcp: mcpServer.currentCloseSafetyState
         )
     }
 
@@ -621,15 +622,9 @@ extension WindowState {
         }
     ) -> AgentChatOptionsMenuActions {
         AgentChatOptionsMenuActions(
-            togglePin: { [weak self] target in
-                self?.toggleAgentChatPinFromTitlebar(target: target)
-            },
-            rename: { [weak self] target in
-                self?.renameAgentChatFromTitlebar(target: target)
-            },
-            stash: { [weak self] target in
-                self?.stashAgentChatFromTitlebar(target: target)
-            },
+            togglePin: { [weak self] target in self?.toggleAgentChatPinFromTitlebar(target: target) },
+            rename: { [weak self] target in self?.renameAgentChatFromTitlebar(target: target) },
+            stash: { [weak self] target in self?.stashAgentChatFromTitlebar(target: target) },
             copyHandoffPrompt: { [weak self] target in
                 self?.copyAgentChatHandoffPromptFromTitlebar(
                     target: target,
@@ -638,17 +633,19 @@ extension WindowState {
                     copyToClipboard: copyToClipboard
                 )
             },
-            copySessionID: { [weak self] target in
-                self?.copyAgentSessionIDFromTitlebar(target: target, copyToClipboard: copyToClipboard)
-            },
-            delete: { [weak self] target in
-                self?.confirmDeleteAgentChatFromTitlebar(target: target)
-            },
+            copySessionID: { [weak self] target in self?.copyAgentSessionIDFromTitlebar(target: target, copyToClipboard: copyToClipboard) },
+            delete: { [weak self] target in self?.confirmDeleteAgentChatFromTitlebar(target: target) },
             windowColorMenu: { [weak self] workspaceID in
                 guard let self, workspaceAccent.state.workspaceID == workspaceID,
                       let select = workspaceAccent.menuAction
                 else { return nil }
                 return .init(current: workspaceAccent.state.color, select: select)
+            },
+            reconnect: { [weak self] target in
+                guard let self, let sessionID = target.agentSessionID else { return nil }
+                return AgentReconnectAction.resolve(in: agentModeViewModel, tabID: target.tabID, sessionID: sessionID, workspaceID: target.workspaceID) { [weak self] in
+                    self?.agentChatTitleClusterMenuTargetIsValid(target) == true
+                }
             }
         )
     }

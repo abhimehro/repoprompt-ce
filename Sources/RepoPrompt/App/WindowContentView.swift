@@ -5,61 +5,139 @@
 //  Created by Eric Provencher on 2025-03-24.
 //
 
+import Combine
+import Observation
 import RepoPromptDesignSystem
 import RepoPromptSettingsUI
 import SwiftUI
 
+/// Narrow `@Observable` presentation state owned by `WindowState`. Leaf modifiers observe only
+/// the exact property they read, so focus, occlusion, and title updates never rebuild the
+/// `WindowContentView` root.
+@MainActor
+@Observable
+final class WindowChromePresentation {
+    var displayedWindowTitle: String = WindowTitleFormatter.defaultTitle {
+        didSet {
+            #if DEBUG
+                titleChanges.send(displayedWindowTitle)
+            #endif
+        }
+    }
+
+    var isPresentationVisible: Bool = true
+    var isCurrentlyFocused: Bool = false
+
+    #if DEBUG
+        private let titleChanges = PassthroughSubject<String, Never>()
+
+        func observeDisplayedWindowTitle(_ action: @escaping (String) -> Void) -> AnyCancellable {
+            titleChanges.prepend(displayedWindowTitle).sink(receiveValue: action)
+        }
+    #endif
+}
+
+/// Non-publishing lifetime container so `WindowContentView` owns its `WindowState` lazily across
+/// scene updates without subscribing `WindowContentView.body` to `WindowState` updates.
+@MainActor
+private final class WindowStateLifetimeOwner: ObservableObject {
+    let windowState: WindowState
+
+    init(windowState: WindowState) {
+        self.windowState = windowState
+    }
+}
+
+private struct WindowChromePresentationModifier: ViewModifier {
+    let chrome: WindowChromePresentation
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.windowIsPresentationVisible, chrome.isPresentationVisible)
+            // Let SwiftUI own the window title. Without this, the scene re-applies the
+            // default app-name title over the workspace name whenever it refreshes the
+            // window chrome (visible in both window titles and native tab names).
+            .navigationTitle(chrome.displayedWindowTitle)
+    }
+}
+
+private struct VersionManagerSheetsModifier: ViewModifier {
+    @Bindable var versionManager: VersionManager
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $versionManager.shouldShowWelcomeView) {
+                WelcomeView(isPresented: $versionManager.shouldShowWelcomeView, versionManager: versionManager)
+            }
+            .sheet(isPresented: $versionManager.shouldShowVersionPopup) {
+                VersionPopupView(isPresented: $versionManager.shouldShowVersionPopup)
+            }
+    }
+}
+
 struct MainWindowRoot: View {
+    @Environment(\.openWindow) private var openWindow
     let content: WindowContentView
     let versionManager: VersionManager
     let sparkleManager: SparkleUpdaterManager
-    @ObservedObject var fontScale: FontScaleManager
+    let fontScale: FontScaleManager
 
     var body: some View {
         content
             .environment(\.navigateToLoadedAgentSession) { sessionID in
                 await AppDeepLinkRouter.shared.routeLoadedAgentSession(sessionID: sessionID)
             }
-            .environmentObject(versionManager)
-            .environmentObject(sparkleManager)
-            .environmentObject(WindowStatesManager.shared)
-            .environmentObject(fontScale)
+            .environment(versionManager)
             .toolbarRole(.automatic)
             .frame(minWidth: 948, idealWidth: 1080, minHeight: 600)
             .environment(\.font, fontScale.preset.font)
             .environment(\.repoPromptFontScalePreset, fontScale.preset)
+            .onAppear {
+                GlobalKeyboardShortcutsCoordinator.shared.installUpdateAction { [sparkleManager] in
+                    if sparkleManager.availableUpdate != nil {
+                        sparkleManager.performAvailableUpdateAction()
+                    } else if sparkleManager.canInitiateUpdateCheck {
+                        sparkleManager.checkForUpdates()
+                    }
+                }
+
+                // An AppKit host uses the global actions above but has no scene opener of its own.
+                guard !content.hostedByAppKit else { return }
+                AppWindowOpener.shared.mainWindowRegistered()
+                AppWindowOpener.shared.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
+            }
     }
 }
 
-/// This view holds exactly one @StateObject WindowState, meaning
-/// each new Window/Scene gets its own WindowState.
+/// Each scene owns one window state without observing every change it publishes.
 struct WindowContentView: View {
-    @Environment(\.openWindow) private var openWindow
-    @EnvironmentObject var versionManager: VersionManager
+    @Environment(VersionManager.self) private var versionManager
     /// Not observed: only the lifecycle callbacks below use it, and observing it re-evaluated every
     /// window root whenever any window opened or closed.
     private var windowStatesManager: WindowStatesManager {
         WindowStatesManager.shared
     }
 
-    @EnvironmentObject var sparkleManager: SparkleUpdaterManager
+    /// Non-publishing lifetime owner for the window's `WindowState`.
+    @StateObject private var owner: WindowStateLifetimeOwner
 
-    /// The WindowState itself (your big manager of fileManager, promptManager, etc.)
-    @StateObject private var windowState: WindowState
+    private var windowState: WindowState {
+        owner.windowState
+    }
 
-    private let hostedByAppKit: Bool
+    fileprivate let hostedByAppKit: Bool
 
     init(restoredState: WindowState) {
         hostedByAppKit = true
-        _windowState = StateObject(wrappedValue: restoredState)
+        _owner = StateObject(wrappedValue: WindowStateLifetimeOwner(windowState: restoredState))
     }
 
     init(openRequestID: UUID? = nil) {
         hostedByAppKit = false
-        _windowState = StateObject(wrappedValue: WindowState(
+        _owner = StateObject(wrappedValue: WindowStateLifetimeOwner(windowState: WindowState(
             domainRuntime: AppDomainRuntimeComposition.shared.runtime,
             openRequestID: openRequestID
-        ))
+        )))
     }
 
     var body: some View {
@@ -67,15 +145,9 @@ struct WindowContentView: View {
             .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
             .safeAreaInset(edge: .top) { WorkspaceRecoveryBackupBlockBanner(workspaceManager: windowState.workspaceManager) }
             .debugBuildWindowEdge()
-            .environmentObject(windowState) // If your subviews need it
-            .environment(\.windowIsPresentationVisible, windowState.isPresentationVisible)
+            .environment(windowState) // If your subviews need it
+            .modifier(WindowChromePresentationModifier(chrome: windowState.chromePresentation))
             .environment(\.agentModePerfRecorder, windowState.agentModeViewModel.perfRecorder)
-            .environmentObject(sparkleManager)
-            .environmentObject(versionManager) // Pass versionManager to ContentView
-            // Let SwiftUI own the window title. Without this, the scene re-applies the
-            // default app-name title over the workspace name whenever it refreshes the
-            // window chrome (visible in both window titles and native tab names).
-            .navigationTitle(windowState.displayedWindowTitle)
             .removingSystemToolbarTitle()
             .background {
                 if !hostedByAppKit {
@@ -90,31 +162,13 @@ struct WindowContentView: View {
                 }
                 MCPExternalEventsMonitor.shared.scheduleCleanupOnce()
                 GlobalKeyboardShortcutsCoordinator.shared.closeMenuShortcut.reconcile()
-
-                GlobalKeyboardShortcutsCoordinator.shared.installUpdateAction { [sparkleManager] in
-                    if sparkleManager.availableUpdate != nil {
-                        sparkleManager.performAvailableUpdateAction()
-                    } else if sparkleManager.canInitiateUpdateCheck {
-                        sparkleManager.checkForUpdates()
-                    }
-                }
-
-                // An AppKit host uses the global actions above but has no scene opener of its own.
-                guard !hostedByAppKit else { return }
-                AppWindowOpener.shared.mainWindowRegistered()
-                AppWindowOpener.shared.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
             }
             // Cleanup if the window goes away
             .onDisappear {
                 guard !hostedByAppKit else { return }
                 Self.close(windowState)
             }
-            .sheet(isPresented: $versionManager.shouldShowWelcomeView) {
-                WelcomeView(isPresented: $versionManager.shouldShowWelcomeView, versionManager: versionManager)
-            }
-            .sheet(isPresented: $versionManager.shouldShowVersionPopup) {
-                VersionPopupView(isPresented: $versionManager.shouldShowVersionPopup)
-            }
+            .modifier(VersionManagerSheetsModifier(versionManager: versionManager))
     }
 
     static func close(_ windowState: WindowState) {

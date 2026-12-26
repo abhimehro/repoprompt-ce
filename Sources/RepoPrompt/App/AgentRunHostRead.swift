@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 
 extension AgentRunHostAdmission {
     /// One read's exact target. Epochs can advance within the captured registration, but a
@@ -249,22 +250,39 @@ extension AgentRunHostAdmission {
         }
         let tools = makeHostToolService()
         let interactionID = try tools.requireUUID(args["interaction_id"], name: "interaction_id")
-        let workflow = try tools.resolveWorkflow(args: args)
-        let payload = try AgentRunMCPToolService.parseResponsePayload(args: args)
+        let workflow = try AgentWorkflowReference.resolve(args: args)
+        let (payload, waitOptions) = try AgentRunMCPToolService.parseRunResponse(args)
         try await requireReadTargets(targets, operation: .runRespond)
         let delivery = try await interactions.resolveMCPResponse(command: target.command, interactionID: interactionID, payload: payload) { text in
             try await submitExactActiveControlInput(target, text: text, workflow: workflow, operation: .runRespond, expectedInstructionID: interactionID)
         }
-        await Task.yield()
-        let candidate = await readAccess(for: targets, operation: .runRespond).snapshot(sessionID)
-        let snapshot: AgentRunMCPSnapshot = if await (try? requireReadTargets(targets, operation: .runRespond)) != nil {
-            candidate
-        } else {
+        let access = readAccess(for: targets, operation: .runRespond)
+        let candidate = await access.snapshot(sessionID)
+        guard await (try? requireReadTargets(targets, operation: .runRespond)) != nil else {
             // The response already settled on the exact interaction. Do not project a successor,
             // and do not misreport the accepted effect as a refusal to answer.
-            AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID)
+            return tools.decoratedRunValue(
+                snapshot: AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID),
+                workflow: workflow,
+                delivery: delivery
+            )
         }
-        return tools.decoratedRunValue(snapshot: snapshot, workflow: workflow, delivery: delivery)
+        let value = try await makeHostToolService(waitTargets: targets, waitOperation: .runRespond).completeRespond(
+            waitOptions,
+            metadata: invocation.metadata,
+            snapshot: candidate,
+            workflow: workflow,
+            delivery: delivery,
+            read: access
+        )
+        guard await (try? requireReadTargets(targets, operation: .runRespond)) != nil else {
+            return tools.decoratedRunValue(
+                snapshot: AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID),
+                workflow: workflow,
+                delivery: delivery
+            )
+        }
+        return value
     }
 
     func submitExactActiveControlInput(
@@ -272,74 +290,29 @@ extension AgentRunHostAdmission {
         operation: DomainAgentSessionTargetOperation, expectedInstructionID: UUID? = nil
     ) async throws -> AgentMCPInstructionDispatch {
         try await requireReadTargets([target], operation: operation)
-        let scope = target.command.writer.scope
-        let session = target.command.writer.session
-        guard let targetHost = scope.executableHost, let executor = scope.linkExecution,
-              let endpoint = executor.agentSessionLinkObserverEndpoint(tabID: session.tabID), endpoint.sessionID == target.sessionID
-        else { throw MCPError.invalidParams("The requested agent run cannot receive active input.") }
-        try AgentRunHostStartTransaction.requireWorkflow(workflow, on: targetHost.effectiveWorkflowRouteToolSupport, sessionPolicy: session.workflowSessionPolicy)
-        let currentInteraction = target.runtime.mcpPendingInteraction(for: session)
-        if let currentInteraction, currentInteraction.kind != .instruction {
-            throw MCPError.invalidParams("The run is waiting on \(currentInteraction.kind.rawValue). Use agent_run.respond instead.")
-        }
-        guard session.pendingApplyEditsReview == nil, session.pendingWorktreeMergeReview == nil else {
-            throw MCPError.invalidParams("Resolve the protected review before submitting task input.")
-        }
-        guard let route = executor.agentSessionLinkManagedSteerRoute(for: session) else {
+        guard let targetHost = target.command.writer.scope.executableHost else {
             throw MCPError.invalidParams("The requested agent run cannot receive active input.")
         }
-        if let expectedInstructionID {
-            guard currentInteraction?.id == expectedInstructionID, route == .waitingInstruction else {
-                throw MCPError.invalidParams("The pending instruction prompt no longer matches interaction_id.")
-            }
-        }
-        let origin = targetHost.canonicalInputEnvironment(for: session)
-        func inputIsCurrent() -> Bool {
-            guard origin.resourcesAreCurrent(), readTargetIsCurrent(target, operation: operation),
-                  session.pendingApplyEditsReview == nil, session.pendingWorktreeMergeReview == nil else { return false }
-            let pending = target.runtime.mcpPendingInteraction(for: session)
-            if let expectedInstructionID {
-                return pending?.kind == .instruction && pending?.id == expectedInstructionID
-                    && executor.agentSessionLinkManagedSteerRoute(for: session) == .waitingInstruction
-            }
-            return pending == nil || pending?.kind == .instruction
-        }
-        let environment = AgentSessionLinkExecutionRuntime.ManagedInputEnvironment(
-            workspaceID: origin.workspaceID, resourcesAreCurrent: inputIsCurrent,
-            settings: origin.settings, tools: origin.tools, validateResources: { command in
-                guard await origin.validateResources(command),
-                      await (try? requireReadTargets([target], operation: operation)) != nil else { return false }
-                return inputIsCurrent()
-            }, captureProviderLaunchInput: origin.captureProviderLaunchInput
+        let session = target.command.writer.session
+        try AgentRunHostStartTransaction.requireWorkflow(
+            workflow, on: targetHost.effectiveWorkflowRouteToolSupport, sessionPolicy: session.workflowSessionPolicy
         )
-        let sink = AgentSessionLinkManagedSteerSink()
-        let turn = AgentNoncomposerTurn(endpoint: endpoint, providerText: text, sink: sink)
-        guard executor.submitNoncomposerSteer(
-            tabID: session.tabID, session: session, displayText: text, turn: turn,
-            route: route, workflow: workflow, environment: environment, originatingCommand: target.command
-        ) else { throw MCPError.invalidParams("The requested agent run changed before input could be submitted.") }
-        let result = await sink.awaitOutcome(timeoutSeconds: AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds)
-        switch result {
-        case let .delivered(state):
-            switch state {
-            case .deliveredToWaitingInstruction: return .deliveredIntoWaitingContinuation
-            case .queuedFollowUp: return .queuedFollowUp
-            case .queuedInterrupt: return route == .claudeInterrupt ? .queuedClaudeInterrupt : .queuedACPInterrupt
-            default: return .dispatchedCodexTurn
-            }
-        case let .notAccepted(message), let .unconfirmed(message):
-            throw MCPError.invalidParams(message)
-        }
+        return try await AgentMCPActiveInput.submit(
+            command: target.command, text: text, workflow: workflow, expectedInstructionID: expectedInstructionID,
+            origin: targetHost.canonicalInputEnvironment(for: session),
+            isTargetCurrent: { readTargetIsCurrent(target, operation: operation) },
+            revalidateTarget: { try await requireReadTargets([target], operation: operation) }
+        )
     }
 
     func executeControlSteer(_ args: [String: Value]) async throws -> Value {
         let sessionID = try Self.controlSessionID(Self.requireControlSessionReference(args))
         let tools = makeHostToolService()
         let text = try tools.resolveMessage(args["message"], name: "message")
-        let workflow = try tools.resolveWorkflow(args: args)
+        let workflow = try AgentWorkflowReference.resolve(args: args)
         let manager = WindowStatesManager.shared
         var holdingPreparation = false
-        defer { if holdingPreparation { manager.endPreparedOversightPreparation(sessionID) } }
+        defer { if holdingPreparation { manager.sessionLinkHost.endPreparedOversightPreparation(sessionID) } }
         let initial: ReadTarget
         switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) {
         case let .unique(writer):
@@ -366,10 +339,10 @@ extension AgentRunHostAdmission {
                 try await requireCurrent()
                 return try await host.forwardHostAgentRunSteer(args, invocation: invocation)
             }
-            manager.beginPreparedOversightPreparation(sessionID)
+            manager.sessionLinkHost.beginPreparedOversightPreparation(sessionID)
             holdingPreparation = true
             let environment = try captureContinuationProviderEnvironment()
-            let prepared = await manager.prepareSavedOversightTarget(
+            let prepared = await manager.sessionLinkHost.prepareSavedOversightTarget(
                 sessionID, providerEnvironment: environment, workspaceID: workspaceID, isStillAuthorized: { sourceIsCurrent }
             )
             let restored: AgentSessionRuntimeStore.Writer
@@ -441,7 +414,7 @@ extension AgentRunHostAdmission {
         }
         guard let qualified else { return tools.decoratedRunValue(snapshot: AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID), workflow: workflow, delivery: delivery) }
         if let targetHost = qualified.command.writer.scope.executableHost {
-            manager.retainChildControl(qualified.command, host: targetHost)
+            manager.sessionLinkHost.retainChildControl(qualified.command, host: targetHost)
         }
         let access = readAccess(for: [qualified], operation: .runSteer)
         let snapshot = await access.snapshot(sessionID)
@@ -487,7 +460,7 @@ extension AgentRunHostAdmission {
             let restored = try await requireSingleSteerTarget(original.sessionID)
             guard restored.command.identity == original.command.identity, restored.registration == context.registration,
                   restored.controlActivationID == context.activationID else { throw MCPFileToolAuthorityFailure.superseded }
-            WindowStatesManager.shared.retainChildControl(restored.command, host: targetHost)
+            WindowStatesManager.shared.sessionLinkHost.retainChildControl(restored.command, host: targetHost)
             return (restored, context)
         } catch {
             if session.mcpControlContext == context {
@@ -594,8 +567,8 @@ extension AgentRunHostAdmission {
             switch outcome {
             case let .blocked(failure): throw MCPError.invalidParams(failure.message)
             case let .delivered(delivery):
-                guard delivery.deliveryState == .runStarted || session.runState == .failed else {
-                    throw MCPError.invalidParams("The instruction was saved, but the originating run did not start.")
+                guard delivery.confirmsRunAttempt(sessionState: session.runState) else {
+                    throw MCPError.invalidParams(delivery.notStartedMessage(subject: "The instruction"))
                 }
                 if delivery.deliveryState == .runStarted, let selection = effort?.selection {
                     policy.recordSubmittedAutoEffort(selection, for: session)

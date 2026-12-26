@@ -673,7 +673,7 @@ extension CodexAgentModeCoordinator {
         var item = session.items[index]
         let baseJSON = liveState.renderedResultJSON
         let finalJSON: String = if let resultJSON, !resultJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            CodexNativeSessionController.mergeCommandExecutionCompletionPayload(
+            CodexRolloutSignals.mergeCommandExecutionCompletionPayload(
                 existing: baseJSON,
                 incoming: resultJSON,
                 argsJSON: argsJSON ?? item.toolArgsJSON
@@ -899,11 +899,6 @@ extension CodexAgentModeCoordinator {
             session: AgentTabSession
         ) -> Bool {
             codexReattachReconciliationsByTabID[session.tabID] != nil
-        }
-
-        @_spi(TestSupport)
-        public func test_settleQuietIdleRecovery(session: AgentTabSession, snapshot: CodexNativeSessionController.ThreadSnapshot) async {
-            _ = await settleCodexIdleRecovery(session: session, snapshot: snapshot)
         }
 
         @_spi(TestSupport)

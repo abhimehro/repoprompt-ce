@@ -1,6 +1,6 @@
-import Combine
 import Foundation
 import MCP
+import Observation
 import OSLog
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
@@ -22,6 +22,7 @@ import SwiftUI
 @MainActor
 extension AgentModeViewModel {
     @MainActor
+    @Observable
     final class WorkspaceHostBinding {
         fileprivate(set) var host: AgentSessionRuntimeHost
 
@@ -176,9 +177,8 @@ extension AgentModeViewModel {
     /// The workspace document names the carrier, but only the store can resolve its writer.
     /// Conflict or incomplete ownership never authorizes a second writer.
     private func workspaceExecutionDestination(_ workspace: WorkspaceModel) -> WorkspaceExecutionDestination {
-        // Check the active tab first (preserving exact active-tab writer precedence and
-        // pinned saved/child adoption semantics), then scan remaining tabs for any
-        // unpinned visible workspace host retained from an earlier visit to this workspace.
+        // Prefer the active tab's workspace host, then look for a reusable host
+        // retained by another tab from an earlier visit to this workspace.
         var orderedTabs: [(tabID: UUID, sessionID: UUID, isActiveTab: Bool)] = []
         if let activeTabID = workspace.activeComposeTabID,
            let activeSessionID = workspace.composeTabs.first(where: { $0.id == activeTabID })?.activeAgentSessionID
@@ -212,11 +212,8 @@ extension AgentModeViewModel {
                     if candidate.isActiveTab { return .blocked }
                     continue
                 }
-                // Pinned saved/child hosts serve only their own session; an inactive tab's
-                // pinned host must not hijack or block visible adoption of a different active tab.
-                if !candidate.isActiveTab, activation.retainedCarrierSessionID != nil {
-                    continue
-                }
+                let pinnedSessionID = activation.retainedCarrierSessionID
+                if !candidate.isActiveTab, pinnedSessionID != nil { continue }
                 let session = writer.session
                 let readiness = session.qualifiedRestorationReadiness
                 // The exact retained writer can present its recovery UI. Command and save
@@ -225,6 +222,7 @@ extension AgentModeViewModel {
                     && !session.runState.isActive && session.activeRunOwnership == nil
                     && (readiness.isInterrupted || readiness.terminalFailure != nil)
                 guard writer.binding.tabID == candidate.tabID, writer.isCurrent,
+                      pinnedSessionID == nil || pinnedSessionID == candidate.sessionID,
                       !host.scope.isRetiring, activation.owns(scope: host.scope, route: host.route),
                       host.route.hasCurrentModelCatalogRoute
                 else { return .blocked }
@@ -235,6 +233,10 @@ extension AgentModeViewModel {
                 }
                 guard (session.hasLoadedPersistedState && session.permitsBoundOperationAndSave) || canPresentRecovery
                 else { return .blocked }
+                // A saved or child host owns one session, even when its tab is selected on entry.
+                // Let onTabChanged project it from the window's own host. Only recovery needs
+                // the original writer's local presentation.
+                if pinnedSessionID != nil, !canPresentRecovery { continue }
                 if candidate.isActiveTab { return .retained(writer, host) }
                 if let existing = uniqueRetained {
                     // Distinct inactive chats can have distinct detached hosts.
@@ -1280,7 +1282,7 @@ extension AgentModeViewModel {
         releasePermits.withLock { $0 = detachedOwners }
         // A restore publishes its compose binding before it can acquire worktree roots.
         // Revoke synchronously on publication, then claim at the store's mutation boundary.
-        let observation = detachedOwners.isEmpty ? nil : workspaceManager?.$workspaces.sink { workspaces in
+        let observation = detachedOwners.isEmpty ? nil : workspaceManager?.events.workspacesChanges.sink { workspaces in
             let workspace = workspaces.first { $0.id == workspaceID }
             releasePermits.withLock { permits in
                 if let workspace {
@@ -1564,22 +1566,7 @@ extension AgentModeViewModel {
     private func installPersistenceComposition(_ runtime: AgentSessionPersistenceRuntime) {
         runtime.perfRecorder = perfRecorder
         runtime.saver = agentSessionSaver
-        runtime.composition = .init(
-            workspace: { [weak self] in self?.workspaceManager?.activeWorkspace },
-            workspaceWithID: { [weak self] id in self?.workspaceManager?.workspace(withID: id) },
-            displayName: { [weak self] id in self?.resolvedSessionDisplayName(for: id) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil) },
-            isSuppressed: { [weak self] in self?.suppressesAgentSessionPersistence ?? false },
-            bypassesSuppression: { [weak self] in self?.bypassesAgentSessionPersistenceSuppressionForTesting ?? false },
-            isPreparedSavedHost: { false },
-            creationIsCurrent: { [weak self] handle in self?.freshSessionCreationIsCurrent(handle) == true },
-            admitBinding: { [weak self] session in
-                guard let self else { return nil }
-                var creation: AgentSessionCreationHandle?
-                guard let id = ensureSessionBoundToTab(session, onCreated: { creation = $0 }) else { return nil }
-                return .init(sessionID: id, creation: creation)
-            },
-            isRestoringConfiguration: { [weak self] in self?.isRestoringState ?? false }
-        )
+        runtime.composition = AgentModePersistenceComposition(viewModel: self)
         runtime.presentation = .init(
             currentTabID: { [weak self] in self?.currentTabID },
             isActivelyPresenting: { [weak self] in self?.canBuildOrPublishActiveTranscriptBindings(for: $0) == true },
@@ -1751,5 +1738,55 @@ extension AgentModeViewModel: WorkspaceSwitchSessionProviderDelegate {
             explicitRunID: explicitRunID,
             reason: reason
         )
+    }
+}
+
+@MainActor
+private final class AgentModePersistenceComposition: AgentSessionPersistenceComposition {
+    private weak var viewModel: AgentModeViewModel?
+    var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage?
+    var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)?
+
+    init(viewModel: AgentModeViewModel) {
+        self.viewModel = viewModel
+    }
+
+    func workspace() -> (any AgentSessionWorkspaceTarget)? {
+        viewModel?.workspaceManager?.activeWorkspace
+    }
+
+    func workspaceWithID(_ id: UUID) -> (any AgentSessionWorkspaceTarget)? {
+        viewModel?.workspaceManager?.workspace(withID: id)
+    }
+
+    func displayName(_ tabID: UUID) -> String {
+        viewModel?.resolvedSessionDisplayName(for: tabID) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
+    }
+
+    func isSuppressed() -> Bool {
+        viewModel?.suppressesAgentSessionPersistence ?? false
+    }
+
+    func bypassesSuppression() -> Bool {
+        viewModel?.bypassesAgentSessionPersistenceSuppressionForTesting ?? false
+    }
+
+    func isPreparedSavedHost() -> Bool {
+        false
+    }
+
+    func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
+        viewModel?.freshSessionCreationIsCurrent(handle) == true
+    }
+
+    func admitBinding(_ session: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
+        guard let viewModel else { return nil }
+        var creation: AgentSessionCreationHandle?
+        guard let id = viewModel.ensureSessionBoundToTab(session, onCreated: { creation = $0 }) else { return nil }
+        return .init(sessionID: id, creation: creation)
+    }
+
+    func isRestoringConfiguration() -> Bool {
+        viewModel?.isRestoringState ?? false
     }
 }

@@ -1,8 +1,6 @@
-import Combine
 import Foundation
 import RepoPromptDomainRuntime
 
-@MainActor
 package extension AgentTabSession {
     var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity? {
         bindingRestoration.persistentSessionBindingIdentity
@@ -18,6 +16,7 @@ package extension AgentTabSession {
             let oldValue = bindingTransitionInProgress
             bindingRestoration.bindingTransitionInProgress = newValue
             if oldValue != bindingTransitionInProgress {
+                invalidateWriterState()
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange()
                 if !bindingTransitionInProgress {
@@ -40,12 +39,10 @@ package extension AgentTabSession {
         get { bindingRestoration.restorationReadiness }
         set {
             let oldValue = restorationReadiness
-            if newValue != oldValue {
-                objectWillChange.send()
-            }
             bindingRestoration.restorationReadiness = newValue
             if oldValue != restorationReadiness {
-                noteMonitorObservationInputsChanged()
+                invalidateWriterState()
+                noteMonitorObservationInputsChanged(also: .presentation)
                 AgentSessionLinkCandidateReadinessSignal.didChange()
             }
         }
@@ -53,8 +50,6 @@ package extension AgentTabSession {
 
     @discardableResult
     func beginPersistentBindingTransition() -> UInt64 {
-        // The existing full endpoint is retired by this generation change. No saved verdicts.
-        resetQuietLedgerForBinding()
         oversight.clearWakeSuppression()
         invalidateLocalInputStructure()
         oversight.overseerActivation = nil
@@ -76,10 +71,10 @@ package extension AgentTabSession {
     func installPersistentSessionBinding(_ binding: AgentPersistentSessionBindingIdentity?) {
         precondition(binding == nil || binding?.tabID == tabID)
         if persistentSessionBindingIdentity != binding {
+            withdrawDirectSends()
             invalidateLocalInputStructure()
             oversight.overseerActivation = nil
             oversight.clearWakeSuppression()
-            resetQuietLedgerForBinding()
         }
         let replacesSession = persistentSessionBindingIdentity.map { $0.sessionID != binding?.sessionID } ?? false
         bindingRestoration.persistentSessionBindingIdentity = binding
@@ -88,11 +83,16 @@ package extension AgentTabSession {
             // Recovered queue entries belong to the outgoing saved session. A plain tab draft
             // without that recovery metadata remains owned by the tab.
             var editor = composerState
+            let outgoing = Set(editor.recoveredQueue.flatMap(\.attachments).map(\.id))
             editor.recoveredQueue.removeAll()
+            editor.pendingFileAttachments.removeAll { outgoing.contains($0.id) }
             editor.draftText = ""
             editor.pendingTaggedFileAttachments.removeAll()
             editor.selectedWorkflow = nil
+            let attachmentsChanged = composerState.pendingFileAttachments != editor.pendingFileAttachments
+                || composerState.pendingTaggedFileAttachments != editor.pendingTaggedFileAttachments
             composerState = editor
+            if attachmentsChanged { notifyAttachmentStateChanged() }
         }
         persistentSessionBindingDidChange?(discardedRecovery)
         bindingTransitionInProgress = false

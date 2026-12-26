@@ -41,11 +41,11 @@ struct AgentProviderSwitchPresentation<Content: View>: View {
     }
 }
 
-/// The sheet anchor is unconditional even when no session/banner exists. Broad VM
-/// publications may update this leaf, but must not resubmit its composer sibling.
+/// The sheet anchor is unconditional even when no session/banner exists. Fine-grained
+/// `@Observable` tracking updates this leaf without resubmitting its composer sibling.
 private struct AgentProviderSwitchChrome: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var viewModel: AgentModeViewModel
+    let viewModel: AgentModeViewModel
     let tabID: UUID?
 
     var body: some View {
@@ -53,7 +53,7 @@ private struct AgentProviderSwitchChrome: View {
             let _ = perfRecorder.increment("ui.body.providerSwitchChrome")
         #endif
         VStack(spacing: 0) {
-            if let tabID, let session = viewModel.sessions[tabID] {
+            if let tabID, let session = viewModel.observedSession(for: tabID) {
                 AgentProviderSwitchBanner(viewModel: viewModel, session: session)
                 ClaudeOverflowRecoveryBanner(viewModel: viewModel, session: session)
                     .id(session.currentRestorationBindingToken)
@@ -61,7 +61,7 @@ private struct AgentProviderSwitchChrome: View {
         }
         .sheet(isPresented: Binding(
             get: {
-                guard let tabID, let session = viewModel.sessions[tabID],
+                guard let tabID, let session = viewModel.observedSession(for: tabID),
                       let preview = viewModel.providerSwitchPreview else { return false }
                 return preview.matches(session)
             },
@@ -85,7 +85,7 @@ private extension View {
 
 private struct ClaudeOverflowRecoveryBanner: View {
     let viewModel: AgentModeViewModel
-    @ObservedObject var session: AgentTabSession
+    var session: AgentTabSession
     @State private var preparing = false
     @State private var refused = false
 
@@ -120,8 +120,8 @@ private struct ClaudeOverflowRecoveryBanner: View {
 }
 
 private struct AgentProviderSwitchBanner: View {
-    @ObservedObject var viewModel: AgentModeViewModel
-    @ObservedObject var session: AgentTabSession
+    let viewModel: AgentModeViewModel
+    var session: AgentTabSession
 
     var body: some View {
         if viewModel.providerSwitchIsCompletingInBackground(session) {
@@ -142,7 +142,7 @@ private struct AgentProviderSwitchBanner: View {
         }
         if session.pendingHandoff.providerSwitchDelivery != nil {
             VStack(alignment: .leading, spacing: 6) {
-                if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
+                if AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session) {
                     Text("Switch not confirmed").font(.headline)
                     Text("\(session.selectedAgent.displayName) may already have the handover.")
                     Text("Your last message may be included in the handover history, and the new provider may act on it.")
@@ -164,7 +164,7 @@ private struct AgentProviderSwitchBanner: View {
 }
 
 struct AgentProviderSwitchPreview: View {
-    @ObservedObject var viewModel: AgentModeViewModel
+    let viewModel: AgentModeViewModel
     @State private var showsPayload = false
     @State private var payload = ""
     /// Local arm state only — never persisted. Keyed on switch identity so a same-identity
@@ -179,6 +179,9 @@ struct AgentProviderSwitchPreview: View {
     static func blockerText(_ reason: String) -> String {
         if reason == AgentSessionLinkSendFailure.providerHandoverNeedsReview.message {
             return "The handover needs review. Cancel and review it again, or discard it when available."
+        }
+        if reason == AgentSessionLinkSendBlocker.pendingSelfCompact.rawValue {
+            return "RepoPrompt can't confirm that this chat's last compaction finished cleanly. Cancel, send a message and wait for the reply, then try again."
         }
         return "Switch is unavailable while this chat is busy or needs attention. You can cancel and try again later."
     }

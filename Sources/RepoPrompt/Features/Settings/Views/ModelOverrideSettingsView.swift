@@ -4,49 +4,24 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 struct ModelOverridesSettingsView: View {
-    @ObservedObject var overrides = ModelOverridesSettings.shared
-    @ObservedObject var apiSettingsViewModel: APISettingsViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    var overrides = GlobalSettingsStore.shared
+    let apiSettingsViewModel: APISettingsViewModel
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
+    struct ModelEntry {
+        let model: AIModel
+        let displayName: String
     }
 
-    // 1️⃣  Add right after existing @ObservedObject declarations
-    @State private var providerSections: [(provider: AIProviderType, models: [AIModel])] = []
+    @State private var providerSections: [(provider: AIProviderType, models: [ModelEntry])] = []
     @State private var recomputeTask: Task<Void, Never>?
 
     /// Track which rows are expanded
     @State private var expandedModels: Set<String> = []
 
-    // MARK: - Pre-computed caches to keep type-checker happy
-
-    private var groupedModels: [AIProviderType: [AIModel]] {
-        Dictionary(
-            grouping: apiSettingsViewModel.availableModels
-                .sorted { $0.displayName.lowercased() < $1.displayName.lowercased() },
-            by: \.providerType
-        )
-    }
-
-    private var sortedProviders: [AIProviderType] {
-        groupedModels.keys.sorted {
-            AIProviderType.displayName(for: $0) < AIProviderType.displayName(for: $1)
-        }
-    }
-
-    private func sortedModels(for provider: AIProviderType) -> [AIModel] {
-        (groupedModels[provider] ?? []).sorted {
-            $0.displayName.lowercased() < $1.displayName.lowercased()
-        }
-    }
-
-    /// 2️⃣  Helper to compute grouped & sorted data only once
-    private nonisolated static func computeSections(from models: [AIModel]) -> [(provider: AIProviderType, models: [AIModel])] {
-        let grouped = Dictionary(
-            grouping: models.sorted { $0.displayName.lowercased() < $1.displayName.lowercased() },
-            by: \.providerType
-        )
+    nonisolated static func computeSections(from models: [AIModel]) -> [(provider: AIProviderType, models: [ModelEntry])] {
+        let entries = models.map { ModelEntry(model: $0, displayName: $0.displayName) }
+        let grouped = Dictionary(grouping: entries, by: \.model.providerType)
         let providers = grouped.keys.sorted {
             AIProviderType.displayName(for: $0) < AIProviderType.displayName(for: $1)
         }
@@ -60,13 +35,14 @@ struct ModelOverridesSettingsView: View {
         let models = apiSettingsViewModel.availableModels
         recomputeTask = Task.detached(priority: .utility) { [models] in
             if !immediate {
-                try? await Task.sleep(nanoseconds: 150_000_000)
+                do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
             }
             let sections = Self.computeSections(from: models)
             if Task.isCancelled {
                 return
             }
             await MainActor.run {
+                guard !Task.isCancelled else { return }
                 providerSections = sections
                 guard updateExpanded else { return }
                 let withOverrides = models.filter { hasAnyOverride($0) }.map(\.rawValue)
@@ -87,9 +63,11 @@ struct ModelOverridesSettingsView: View {
                         header: sectionHeader(for: section.provider)
                     ) {
                         VStack(spacing: 0) {
-                            ForEach(section.models, id: \.rawValue) { model in
+                            ForEach(section.models, id: \.model.rawValue) { entry in
+                                let model = entry.model
                                 ModelOverrideDisclosureGroup(
                                     model: model,
+                                    displayName: entry.displayName,
                                     isExpanded: expandedModels.contains(model.rawValue),
                                     hasOverride: hasAnyOverride(model),
                                     fontPreset: fontPreset,
@@ -105,7 +83,7 @@ struct ModelOverridesSettingsView: View {
                                     }
                                 )
 
-                                if model != section.models.last {
+                                if model != section.models.last?.model {
                                     Divider()
                                 }
                             }
@@ -118,7 +96,8 @@ struct ModelOverridesSettingsView: View {
         .onAppear {
             scheduleRecomputeSections(updateExpanded: true, immediate: true)
         }
-        .onReceive(apiSettingsViewModel.$availableModels) { _ in
+        // A provider may rename a model without changing its identity.
+        .onReceive(apiSettingsViewModel.events.availableModelsChanges.dropFirst()) { _ in
             scheduleRecomputeSections(updateExpanded: false)
         }
     }
@@ -162,10 +141,11 @@ struct ModelOverridesSettingsView: View {
 
 private struct ModelOverrideDisclosureGroup: View {
     let model: AIModel
+    let displayName: String
     let isExpanded: Bool
     let hasOverride: Bool
     let fontPreset: FontScalePreset
-    @ObservedObject var overrides: ModelOverridesSettings
+    var overrides: GlobalSettingsStore
     let onToggle: () -> Void
 
     var body: some View {
@@ -178,7 +158,7 @@ private struct ModelOverrideDisclosureGroup: View {
                         .foregroundColor(.secondary)
                         .frame(width: 16)
 
-                    Text(model.displayName)
+                    Text(displayName)
                         .font(fontPreset.subheadlineFont)
                         .foregroundColor(.primary)
 
@@ -213,17 +193,12 @@ private struct ModelOverrideDisclosureGroup: View {
 
 private struct ModelOverrideRow: View {
     let model: AIModel
-    @ObservedObject var overrides: ModelOverridesSettings
+    var overrides: GlobalSettingsStore
     let fontPreset: FontScalePreset
-
-    /// Global default temperature now lives in the JSON-backed GlobalSettingsStore.
-    /// Observing the store keeps the slider fallback in sync when the global
-    /// temperature changes elsewhere in Settings.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
 
     /// Convenience value that already respects model-specific defaults.
     private var fallbackTemperature: Double {
-        model.defaultTemperature ?? globalSettings.modelTemperature()
+        model.defaultTemperature ?? overrides.modelTemperature()
     }
 
     var body: some View {

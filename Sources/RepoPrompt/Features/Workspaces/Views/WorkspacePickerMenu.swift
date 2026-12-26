@@ -12,7 +12,7 @@ import SwiftUI
 ///
 /// SEARCH-HELPER: Workspace Picker, workspace switcher, switch workspace menu
 struct WorkspacePickerMenu<Label: View>: View {
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let workspaceManager: WorkspaceManagerViewModel
     var query: WorkspaceMenuQuery = .init()
     var includeSaveActions: Bool = false
     var includeExitAction: Bool = false
@@ -20,10 +20,7 @@ struct WorkspacePickerMenu<Label: View>: View {
     @ViewBuilder var label: () -> Label
 
     @State private var isPresented = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Popover metrics. Keep this close to the native workflow popover: enough
     /// breathing room for scaled fonts, but still compact for a picker menu.

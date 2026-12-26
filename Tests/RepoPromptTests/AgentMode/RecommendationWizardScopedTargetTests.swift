@@ -1,4 +1,6 @@
 import Combine
+import Observation
+import os
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
@@ -52,7 +54,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         let wizards = managers.enumerated().map { index, manager in
             RecommendationWizardViewModel(engine: engine, settingsStore: store, workspaceManager: manager, windowID: index)
         }
-        var observations = Set<AnyCancellable>()
+        var observations: [RecommendationObservation] = []
         defer { withExtendedLifetime((managers, wizards, observations)) {} }
 
         let matching = expectation(description: "Workspace fallback refreshed its wizard")
@@ -60,11 +62,11 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         unexpected.isInverted = true
         var refreshed: [Int] = []
         for (index, wizard) in wizards.enumerated() {
-            wizard.$recommendations.dropFirst().sink { _ in
+            observations.append(RecommendationObservation(on: wizard) {
                 refreshed.append(index)
                 if index == 0 { matching.fulfill() }
                 if refreshed.count == 2 { unexpected.fulfill() }
-            }.store(in: &observations)
+            })
         }
 
         let prompt = managers[0].promptViewModel
@@ -82,9 +84,9 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         global.expectedFulfillmentCount = wizards.count
         var globalRecipients = Set<Int>()
         for (index, wizard) in wizards.enumerated() {
-            wizard.$recommendations.dropFirst().sink { _ in
+            observations.append(RecommendationObservation(on: wizard) {
                 if globalRecipients.insert(index).inserted { global.fulfill() }
-            }.store(in: &observations)
+            })
         }
         store.setGlobalAgentModelsProfile(
             AgentModelsSettingsProfile(planningModelRaw: AIModel.claude4Sonnet.rawValue),
@@ -92,6 +94,151 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         )
         await fulfillment(of: [global], timeout: 3)
         XCTAssertEqual(globalRecipients, Set(wizards.indices))
+    }
+
+    func testLateProfileCompanionOnlyRefreshesWhenStoreDeliveryWasMissing() async throws {
+        let (store, engine) = try autoreleasepool {
+            let fixture = try makeFixture()
+            return (fixture.store, fixture.engine)
+        }
+        XCTAssertNil(engine.apiSettingsViewModel)
+        let workspace = WorkspaceModel(name: "Source", repoPaths: [])
+        let api = makeOfflineAPISettings()
+        let manager = makeWorkspaceManager(workspaces: [workspace], store: store, api: api)
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: workspace.id, settingsStore: store)
+        func drainCompanion() async {
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        }
+        func expectRefreshes(
+            _ expectedCount: Int,
+            on wizard: RecommendationWizardViewModel,
+            description: String,
+            action: () -> Void
+        ) async {
+            let expected = expectation(description: description)
+            expected.expectedFulfillmentCount = expectedCount
+            let unexpected = expectation(description: "No extra refresh: \(description)")
+            unexpected.isInverted = true
+            var observed = 0
+            let observation = RecommendationObservation(on: wizard) {
+                observed += 1
+                if observed <= expectedCount {
+                    expected.fulfill()
+                } else if observed == expectedCount + 1 {
+                    unexpected.fulfill()
+                }
+            }
+            defer { observation.cancel() }
+            action()
+            await fulfillment(of: [expected], timeout: 3)
+            // Observe the rest of the 100 ms debounce wave in case a duplicate companion refresh fires.
+            await fulfillment(of: [unexpected], timeout: 0.25)
+            XCTAssertEqual(observed, expectedCount, description)
+        }
+        defer {
+            api.prepareForWindowClose()
+            withExtendedLifetime((editor, manager)) {}
+        }
+
+        // Verify both global and workspace-override edits refresh once when the store bridge delivers.
+        var activeWizard: RecommendationWizardViewModel?
+        for mode in [AgentModelsInheritanceMode.useGlobalSettings, .useWorkspaceOverrides] {
+            editor.setInheritanceMode(mode)
+            await drainCompanion()
+            let wizard = RecommendationWizardViewModel(
+                engine: engine,
+                settingsStore: store,
+                workspaceManager: manager,
+                windowID: 7
+            )
+            activeWizard = wizard
+            await expectRefreshes(
+                1,
+                on: wizard,
+                description: "Delivered \(mode) edit refreshes once"
+            ) {
+                editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
+            }
+            await expectRefreshes(
+                1,
+                on: wizard,
+                description: "Delivered \(mode) role edit refreshes once"
+            ) {
+                editor.setRoleDefaultSelection(.init(agent: .codexExec, modelRaw: "gpt-5.4-high"), for: .engineer)
+            }
+        }
+
+        let wizard = try XCTUnwrap(activeWizard)
+        defer { withExtendedLifetime(wizard) {} }
+
+        // Without the application bridge, the companion notification still triggers a fallback refresh.
+        store.eventHandler = { _, _ in }
+        await expectRefreshes(
+            1,
+            on: wizard,
+            description: "Missing store delivery falls back to companion refresh"
+        ) {
+            editor.setOracleModel(raw: AIModel.gpt61SolHigh.rawValue)
+        }
+
+        // Direct companion refreshes without a delivered store marker remain accepted.
+        await expectRefreshes(
+            1,
+            on: wizard,
+            description: "Direct companion refresh without delivered store marker"
+        ) {
+            NotificationCenter.default.post(
+                name: .recommendationsShouldRefresh,
+                object: nil,
+                userInfo: AgentModelsSettingsNotification.userInfo(scope: .global)
+            )
+        }
+
+        // An unrelated scope posted during the write cannot cover this workspace.
+        store.eventHandler = { _, source in
+            NotificationCenter.default.post(
+                name: .agentModelsSettingsDidChange,
+                object: source,
+                userInfo: AgentModelsSettingsNotification.userInfo(scope: .workspace(UUID()))
+            )
+        }
+        await expectRefreshes(
+            1,
+            on: wizard,
+            description: "Unrelated scope during write does not suppress companion refresh"
+        ) {
+            editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
+        }
+
+        // The same scope on another store is an independent notification and must not suppress ours.
+        let other = try autoreleasepool { try makeFixture().store }
+        store.eventHandler = { _, _ in
+            other.postAgentModelsSettingsDidChange(scope: .workspace(workspace.id))
+        }
+        await expectRefreshes(
+            2,
+            on: wizard,
+            description: "Different store notification does not suppress companion refresh"
+        ) {
+            editor.setOracleModel(raw: AIModel.gpt61SolHigh.rawValue)
+        }
+
+        // A companion refresh tagged with another store's identity must still be accepted by this wizard.
+        await expectRefreshes(
+            1,
+            on: wizard,
+            description: "Companion refresh tagged with another store identity is accepted"
+        ) {
+            var userInfo = AgentModelsSettingsNotification.userInfo(scope: .workspace(workspace.id))
+            userInfo[AgentModelsSettingsNotification.deliveredStoreKey] = ObjectIdentifier(other)
+            NotificationCenter.default.post(
+                name: .recommendationsShouldRefresh,
+                object: nil,
+                userInfo: userInfo
+            )
+        }
+
+        await store.settleDeferredProfileSavesForTermination()
     }
 
     func testCompanionEventsRespectWorkspaceAndGlobalDestinations() async throws {
@@ -121,7 +268,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
             unexpected?.isInverted = true
             var observed = Set<Int>()
             let subscriptions = wizards.enumerated().map { index, wizard in
-                wizard.$recommendations.dropFirst().sink { _ in
+                RecommendationObservation(on: wizard) {
                     guard observed.insert(index).inserted else { return }
                     if recipients.contains(index) {
                         matching.fulfill()
@@ -528,5 +675,91 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         manager.workspaces = workspaces
         manager.activeWorkspace = workspaces.first
         return manager
+    }
+
+    @MainActor
+    private final class RecommendationObservation {
+        private weak var wizard: RecommendationWizardViewModel?
+        private var onChange: (@MainActor () -> Void)?
+
+        init(on wizard: RecommendationWizardViewModel, onChange: @escaping @MainActor () -> Void) {
+            self.wizard = wizard
+            self.onChange = onChange
+            arm()
+        }
+
+        func cancel() {
+            wizard = nil
+            onChange = nil
+        }
+
+        private func arm() {
+            guard let wizard else { return }
+            withObservationTracking {
+                _ = wizard.recommendations
+            } onChange: { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.onChange?()
+                    self?.arm()
+                }
+            }
+        }
+    }
+
+    func testWizardObservationDoesNotKeepTheWindowModelAlive() throws {
+        let fixture = try makeFixture()
+        weak var observed: RecommendationWizardViewModel?
+        let observation: RecommendationObservation
+        do {
+            let wizard = RecommendationWizardViewModel(
+                engine: fixture.engine, settingsStore: fixture.store, workspaceManager: nil
+            )
+            observed = wizard
+            observation = RecommendationObservation(on: wizard) {
+                XCTFail("Unexpected recommendation edit")
+            }
+        }
+        defer { observation.cancel() }
+        XCTAssertNil(observed)
+    }
+
+    func testOnboardingForwardsConnectionAndErrorChangesWithoutInvalidatingTheStep() async throws {
+        let (_, engine, api) = try makeFixture()
+        defer { withExtendedLifetime(api) {} }
+        api.isCodexConnected = false
+        api.codexError = nil
+        let onboarding = AgentOnboardingWizardViewModel(engine: engine, apiSettingsViewModel: api)
+        let stepChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = onboarding.currentStepIndex
+        } onChange: {
+            stepChanged.withLock { $0 = true }
+        }
+
+        let connection = expectation(description: "The row observes a connection change from Settings")
+        withObservationTracking {
+            XCTAssertFalse(onboarding.codexConnected)
+        } onChange: {
+            connection.fulfill()
+        }
+        api.isCodexConnected = true
+        await fulfillment(of: [connection], timeout: 3)
+        XCTAssertTrue(onboarding.codexConnected)
+
+        let error = expectation(description: "A credential error changes without a connection transition")
+        withObservationTracking {
+            XCTAssertNil(onboarding.codexError)
+        } onChange: {
+            error.fulfill()
+        }
+        api.codexError = "Sign in again"
+        await fulfillment(of: [error], timeout: 3)
+        XCTAssertEqual(onboarding.codexError, "Sign in again")
+        XCTAssertTrue(onboarding.codexConnected)
+
+        onboarding.isLoadingClaudeCode = true
+        XCTAssertFalse(stepChanged.withLock { $0 })
+        onboarding.nextStep()
+        XCTAssertTrue(stepChanged.withLock { $0 })
     }
 }

@@ -10,8 +10,8 @@ private let automaticWakePauseMessage = "Automatic wakes are paused in Settings.
 
 struct AgentKeepAlivePill: View {
     let props: AgentKeepAlivePillProps?
-    @ObservedObject private var settings = GlobalSettingsStore.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    private let settings = GlobalSettingsStore.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var showPopover = false
     @State private var refused = false
 
@@ -22,7 +22,7 @@ struct AgentKeepAlivePill: View {
         let enabled = !paused && props?.enabled == true
         Button { showPopover.toggle() } label: {
             Image(systemName: enabled ? "clock.fill" : "clock")
-                .font(fontScale.preset.swiftUIFont(sizeAtNormal: 13))
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 13))
                 .foregroundStyle(enabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
                 .padding(.horizontal, AgentPillMetrics.horizontalPadding())
                 .frame(height: AgentPillMetrics.height())
@@ -91,7 +91,7 @@ struct AgentKeepAlivePill: View {
             .disabled(!props.enabled)
             .accessibilityLabel(Copy.intervalLabel)
         }
-        .font(fontScale.preset.swiftUIFont(sizeAtNormal: 10))
+        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
     }
 
     private func apply(_ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange, at endpoint: DomainAgentSessionLinkEndpointIdentity) {
@@ -106,13 +106,10 @@ struct AgentKeepAlivePill: View {
 /// that lists both directions and offers Unlink at either end.
 struct AgentMonitorPill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     @State private var showPopover = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var props: AgentMonitorPillProps {
         statusPillsUI.snapshot.monitor
@@ -195,21 +192,15 @@ struct AgentMonitorPill: View {
 // MARK: - Popover
 
 struct AgentMonitorPopoverView: View {
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
-    @ObservedObject private var settings = GlobalSettingsStore.shared
+    let statusPillsUI: AgentStatusPillsUIStore
+    private let settings = GlobalSettingsStore.shared
     private var props: AgentMonitorPillProps {
         statusPillsUI.snapshot.monitor
     }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
-    @StateObject private var sessionIDEditor = AgentMonitorSessionIDEditor(
-        readinessChanges: NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)
-            .map { _ in () }.eraseToAnyPublisher()
-    )
+    @State private var sessionIDEditor = AgentMonitorSessionIDEditor()
     @State private var isWorking = false
     @State private var overseerEnableState = AgentMonitorOverseerEnableState()
     /// One busy gate per generation-qualified row. Navigation, acknowledgement, durable Unlink, and
@@ -372,6 +363,7 @@ struct AgentMonitorPopoverView: View {
         }
         .onChange(of: existingOutboundTargetIDs) { _, _ in refreshPreview() }
         .onDisappear {
+            sessionIDEditor.unbind()
             // Presentation only. The revocation itself already committed and stays committed.
             undoExpiryTask?.cancel()
             undoExpiryTask = nil
@@ -1232,7 +1224,7 @@ struct AgentMonitorPopoverView: View {
     private func refreshPreview() {
         let observerID = props.sessionID
         let outboundIDs = existingOutboundTargetIDs
-        sessionIDEditor.refresh { raw in
+        sessionIDEditor.bind { raw in
             AgentSessionLinkRuntimeBridge.shared.resolvePreview(
                 observerSessionID: observerID,
                 rawTargetSessionID: raw,

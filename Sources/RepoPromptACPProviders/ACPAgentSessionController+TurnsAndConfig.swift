@@ -4,7 +4,6 @@ import os
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptMCPCore
 import RepoPromptProcess
 
 extension ACPAgentSessionController {
@@ -21,14 +20,10 @@ extension ACPAgentSessionController {
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
         replacementToken: SteeringReplacementToken? = nil,
-        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
+        acknowledgeBeforeTerminal: (@Sendable () async -> Void)? = nil
     ) async throws {
+        guard idleRetirement.admitWork() else { throw ControllerError.transportClosed }
         let promptTurnID = UUID()
-        if provider.providerID == .antigravity {
-            antigravityIdleStartTurnID = !steeringActivePrompt && state == .sessionOpen
-                && activePromptTurnID == nil && antigravityOpenToolIDs.isEmpty && !antigravityToolInventoryUncertain
-                ? promptTurnID : nil
-        }
         if !steeringActivePrompt {
             activePromptRequestKey = nil
             suppressSessionLoadReplayUpdates = false
@@ -173,6 +168,11 @@ extension ACPAgentSessionController {
                 state = .failed
             }
             await cancelPrompt()
+            // Keep stdout open for an expired OpenCode headless prompt so a late
+            // reply to session/cancel can still be received and ignored until shutdown.
+            if state == .failed, retiredOpenCodePromptKey == nil {
+                retireProcess(stdinEOFGrace: 0.25)
+            }
             throw error
         }
         diagnose(.phaseCompleted("prompt"))
@@ -190,7 +190,9 @@ extension ACPAgentSessionController {
                 return
             }
         }
-        if steersWithoutCancellingPrompt, activePromptTurnID != promptTurnID {
+        // A later line in the same read can retire the transport before this
+        // response resumes. It must never reopen the failed session or emit a stop.
+        if state != .promptRunning || (steersWithoutCancellingPrompt && activePromptTurnID != promptTurnID) {
             settlePromptTurn(promptTurnID, result: .success(()))
             return
         }
@@ -217,13 +219,7 @@ extension ACPAgentSessionController {
             emit(.stream(AIStreamResult(type: "final_content", text: diagnosticMessage)))
         }
         retireSupersededPromptRequest(with: .acknowledgedSuccessor)
-        var stop = messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)
-        if antigravityIdleStartTurnID == promptTurnID, stopReason == "end_turn",
-           antigravityOpenToolIDs.isEmpty, !antigravityToolInventoryUncertain
-        {
-            stop.antigravityQuietEvidence = .idleStartEndTurn
-        }
-        emit(.stream(stop))
+        emit(.stream(messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)))
         emitTerminal(
             state: terminalState(for: stopReason),
             errorText: terminalErrorText(for: stopReason),
@@ -760,7 +756,7 @@ extension ACPAgentSessionController {
     package func respondToPermissionRequestForOverseer(
         id: String,
         decision: AgentApprovalDecision,
-        authorize: @MainActor @Sendable () async -> Bool
+        authorize: @Sendable () async -> Bool
     ) async -> OverseerPermissionResponseResult {
         guard let storageKey = permissionStorageKeyByApprovalID[id],
               let initial = pendingPermissionRequests[storageKey]
@@ -781,7 +777,7 @@ extension ACPAgentSessionController {
         case .acceptForSession, .acceptWithExecpolicyAmendment:
             return .noOneTimeOption
         }
-        guard await authorize(),
+        guard await authorize(), !Task.isCancelled, !isRetired,
               permissionStorageKeyByApprovalID[id] == storageKey,
               let pending = pendingPermissionRequests[storageKey],
               pending.request.id == initial.request.id
@@ -811,7 +807,7 @@ extension ACPAgentSessionController {
     ) async -> Bool {
         guard let key = permissionStorageKeyByApprovalID[id],
               pendingPermissionRequests[key]?.request.id == expectedID,
-              await authorize(), state == .promptRunning,
+              await authorize(), !Task.isCancelled, state == .promptRunning,
               permissionStorageKeyByApprovalID[id] == key,
               let pending = pendingPermissionRequests[key], pending.request.id == expectedID
         else { return false }
@@ -907,6 +903,7 @@ extension ACPAgentSessionController {
             emitTerminal(state: .failed, errorText: message)
             if state != .closing, state != .closed {
                 state = .failed
+                retireProcess()
             }
         }
     }
@@ -1207,7 +1204,6 @@ extension ACPAgentSessionController {
     }
 
     func performShutdown() async {
-        await oracleRequestContext?.heartbeat?.stop()
         recentDevinToolCalls.removeAll()
         recentDevinToolCallIDs.removeAll()
         promptImagesSupported = false
@@ -1217,29 +1213,9 @@ extension ACPAgentSessionController {
         failAllPromptSettlementWaiters(with: ControllerError.transportClosed)
         failPendingRequests(with: ControllerError.transportClosed)
 
-        stdoutChannel?.finish()
-        stderrChannel?.finish()
-        stdoutConsumerTask?.cancel()
-        stderrConsumerTask?.cancel()
-        processWaitTask?.cancel()
+        await retireProcess().value
 
-        if let process {
-            process.stdout.readabilityHandler = nil
-            process.stderr.readabilityHandler = nil
-            process.stdin?.closeFile()
-            _ = await ProcessTermination.terminateAndReap(pid: process.pid, processGroupID: process.processGroupID)
-        }
-
-        await clearExpectedAgentPIDIfNeeded()
-        await cleanupLaunchArtifacts()
-        await host.finishControllerResources()
-
-        stdoutChannel = nil
-        stderrChannel = nil
-        stdoutConsumerTask = nil
-        stderrConsumerTask = nil
-        processWaitTask = nil
-        process = nil
+        processRetirementTask = nil
         discoveredSessionModels = nil
         sessionModelConfigOptionID = nil
         antigravityAdvertisedModels = []

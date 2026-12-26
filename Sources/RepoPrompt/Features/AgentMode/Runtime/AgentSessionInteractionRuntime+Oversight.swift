@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 
 /// Request-scoped managed responses. Endpoint and grant proofs are supplied separately;
 /// the runtime owns parsing, exact-object checks and the synchronous submission boundary.
@@ -310,7 +311,7 @@ extension AgentSessionInteractionRuntime {
         let result = await controller.respondToPermissionRequestForOverseer(
             id: requestID,
             decision: decision
-        ) { [weak self, weak session] in
+        ) { @MainActor [weak self, weak session] in
             guard await authorize(),
                   let self, let session,
                   owns(session), isCurrent(),

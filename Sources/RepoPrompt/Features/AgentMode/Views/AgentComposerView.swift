@@ -15,7 +15,6 @@ import RepoPromptWorkspaceContext
 //
 
 import AppKit
-import Combine
 import RepoPromptInstrumentation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -32,8 +31,8 @@ struct AgentComposerView: View, Equatable {
     let currentTabID: UUID?
     var repromptViewModel: AgentModeViewModel?
     var subject = AgentComposerSubject.currentTab
-    @ObservedObject var repromptStore = AgentRepromptUIStore()
-    @ObservedObject var pendingSubmissionStore = AgentComposerUIStore()
+    let repromptStore: AgentRepromptUIStore
+    let pendingSubmissionStore: AgentComposerUIStore
 
     @Binding var resetTextFieldTrigger: Bool
     @Binding var composerBottomInset: CGFloat
@@ -71,8 +70,8 @@ struct AgentComposerView: View, Equatable {
         self.currentTabID = currentTabID
         self.repromptViewModel = repromptViewModel
         self.subject = subject
-        _repromptStore = ObservedObject(wrappedValue: repromptStore)
-        _pendingSubmissionStore = ObservedObject(wrappedValue: pendingSubmissionStore)
+        self.repromptStore = repromptStore
+        self.pendingSubmissionStore = pendingSubmissionStore
         _resetTextFieldTrigger = resetTextFieldTrigger
         _composerBottomInset = composerBottomInset
         _transcriptBottomClearance = transcriptBottomClearance
@@ -92,61 +91,61 @@ struct AgentComposerView: View, Equatable {
             composerFocusActivationRequest = .init(overridableTextEntry: overridable)
             return
         }
-        let store = repromptViewModel.ui.runInteraction
-        store.clearPendingCardFocus()
-        guard repromptViewModel.hasPendingQuestionForFocus(tabID: tabID) else {
-            composerFocusActivationRequest = .init(overridableTextEntry: overridable)
-            return
+        repromptViewModel.ui.runInteraction.clearPendingCardFocus()
+        let requested = requestPendingQuestionFocus(in: repromptViewModel, tabID: tabID, excepting: overridable)
+        composerFocusActivationRequest = requested ? nil : .init(overridableTextEntry: overridable)
+    }
+
+    /// Bind focus to the live question. SwiftUI may not have observed a replacement yet,
+    /// and a user can start typing between the request and the card's layout pass.
+    private func requestPendingQuestionFocus(
+        in model: AgentModeViewModel, tabID: UUID, excepting overridable: ObjectIdentifier? = nil
+    ) -> Bool {
+        guard let key = model.pendingQuestionFocusKey(tabID: tabID) else { return false }
+        model.ui.runInteraction.requestPendingCardFocus(tabID: tabID) { [weak model, editor = nativeComposerEditor] in
+            model?.pendingQuestionFocusKey(tabID: tabID) == key
+                && !editor.isTextEntryActive(includingEditor: true, excepting: overridable)
         }
-        composerFocusActivationRequest = nil
-        // The composer is reused across sessions, so an automated switch must also count it as
-        // live: moving someone typing there onto a card would interrupt them.
-        store.requestPendingCardFocus(tabID: tabID, mayDeliver: { [editor = nativeComposerEditor] in
-            !editor.isTextEntryActive(includingEditor: true, excepting: overridable)
-        })
+        return true
     }
 
     /// Answering a card hands focus on: to the next pending card, or back to the composer. Both
     /// are polite, so resolving a card never pulls focus from something else the user moved to.
-    func handlePendingInteractionChange(_ snapshot: AgentRunInteractionUISnapshot) {
+    func handlePendingInteractionChange(_ focusState: AgentRunInteractionUIStore.PendingInteractionFocusState) {
         let previous = lastPendingInteractions
-        let keys = snapshot.pendingInteractionFocusKeys
-        lastPendingInteractions = (snapshot.currentTabID, keys)
-        guard previous.tabID == snapshot.currentTabID, let tabID = snapshot.currentTabID, tabID == currentTabID,
-              previous.keys != keys else { return }
+        let keys = focusState.keys
+        lastPendingInteractions = (focusState.tabID, keys)
+        guard previous.tabID == focusState.tabID, let tabID = focusState.tabID, tabID == currentTabID,
+              let repromptViewModel, let previousTop = previous.keys.first, previousTop != keys.first else { return }
         // A focus request for a card that has since changed must not fire later on another card.
-        let store = repromptViewModel?.ui.runInteraction
-        store?.clearPendingCardFocus()
+        repromptViewModel.ui.runInteraction.clearPendingCardFocus()
         pendingInteractionHandoffTask?.cancel()
         let handoff = AgentPendingInteractionFocusHandoff.evaluate(previousKeys: previous.keys, keys: keys)
         guard handoff != .none else { return }
+        let generation = repromptViewModel.ui.runInteraction.pendingCardFocusGeneration
         let editor = nativeComposerEditor
-        pendingInteractionHandoffTask = Task { @MainActor in
+        pendingInteractionHandoffTask = Task { @MainActor [weak repromptViewModel] in
             // The answered card's own field may still be attached; a field the user moved to
             // instead is a different entry and is left alone below.
             await editor.waitForOtherTextEntryToDepart()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let repromptViewModel,
+                  repromptViewModel.currentTabID == tabID,
+                  repromptViewModel.ui.runInteraction.pendingCardFocusGeneration == generation,
+                  repromptViewModel.makeRunInteractionUISnapshot().pendingInteractionFocusKeys.first == keys.first else { return }
             switch handoff {
             case .none:
                 break
             case .returnToComposer:
                 composerFocusRestoreRequest = UUID()
             case .focusNextCard:
-                store?.requestPendingCardFocus(tabID: tabID, mayDeliver: {
-                    !editor.isTextEntryActive(includingEditor: true)
-                })
+                _ = requestPendingQuestionFocus(in: repromptViewModel, tabID: tabID)
             }
         }
     }
 
-    var pendingInteractionSnapshots: AnyPublisher<AgentRunInteractionUISnapshot, Never> {
-        subject.isCurrent ? (repromptViewModel?.ui.runInteraction.$snapshot.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) : Empty().eraseToAnyPublisher()
-    }
-
     func flushDraftOnDeparture(tabID: UUID) {
-        guard AgentRepromptUIStore.shouldFlushDraftOnDeparture(
-            tabID: tabID, presentation: repromptStore.presentations[tabID], publication: repromptStore.draftUpdate,
-            acknowledged: acknowledgedRepromptPublicationsByTab[tabID]
+        guard repromptStore.shouldFlushDraftOnDeparture(
+            tabID: tabID, acknowledged: acknowledgedRepromptPublicationsByTab[tabID]
         ) else { return }
         actions.storeDraft(tabID, localInputText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
     }
@@ -180,13 +179,10 @@ struct AgentComposerView: View, Equatable {
     @State var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
     @State var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
 
-    @ObservedObject var fontScale = FontScaleManager.shared
-    @ObservedObject var globalSettings = GlobalSettingsStore.shared
+    @Environment(\.repoPromptFontScalePreset) var fontPreset
+    let globalSettings = GlobalSettingsStore.shared
     @Environment(\.agentAttachmentDropController) var attachmentDropController
     @Environment(\.agentAttachmentDropHandler) var attachmentDropHandler
-    var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     let attachmentIntake = AgentAttachmentIntake()
     static let staleSubmitTargetMessage = "This composer changed before the message could be sent. Please try again."
@@ -506,7 +502,11 @@ struct AgentComposerView: View, Equatable {
                   let tabID = notification.userInfo?["tabID"] as? UUID else { return }
             routeActivationFocus(tabID: tabID, overridesLiveText: true)
         }
-        .onReceive(pendingInteractionSnapshots) { handlePendingInteractionChange($0) }
+        .background {
+            if subject.isCurrent, let store = repromptViewModel?.ui.runInteraction {
+                AgentComposerPendingInteractionObserver(store: store, onChange: handlePendingInteractionChange)
+            }
+        }
         .onChange(of: localInputText) { _, newValue in
             isInputEmpty = newValue.isEmpty
             if draftSubmissionPending, newValue == draftSubmittedText,
@@ -527,15 +527,14 @@ struct AgentComposerView: View, Equatable {
                   repromptViewModel?.currentTabID == request.tabID else { return }
             composerFocusRestoreRequest = request.id
         }
-        .onReceive(repromptStore.$draftUpdate) { update in
-            guard let update, update.tabID == currentTabID else { return }
-            // Read the canonical draft, not a queued older payload, and acknowledge restoration fragments.
-            loadDraftFromSession(for: update.tabID)
-            // @Published delivers before the stored property changes; acknowledge the incoming revision.
-            acknowledgedRepromptPublicationsByTab[update.tabID] = update.identity
+        .onChange(of: currentTabID.flatMap { repromptStore.draftPublications[$0] }) { _, publication in
+            guard let tabID = currentTabID, let publication,
+                  repromptStore.draftPublications[tabID] == publication,
+                  acknowledgedRepromptPublicationsByTab[tabID] != publication else { return }
+            loadDraftFromSession(for: tabID)
         }
         .task(id: repromptAutoSendReadyID) { @MainActor in
-            // Submit after publication commits, never reentrantly inside @Published.willSet.
+            // Submit after the observed request has committed.
             // Automatic mode sends the operation-owned draft, not a possibly older native
             // streaming chunk. Native edits already revoke the operation before mutation.
             await Task.yield()
@@ -720,6 +719,8 @@ struct AgentComposerView: View, Equatable {
                     guard let tabID, let viewModel = repromptViewModel,
                           viewModel.currentTabID == tabID, let operation = viewModel.repromptOperation,
                           operation.sourceTabID == tabID, operation.id != yieldedID, operation.beginUserEditing() else { return nil }
+                    // The native editor takes ownership even if SwiftUI still owes us a streaming update.
+                    acknowledgedRepromptPublicationsByTab[tabID] = repromptStore.draftPublications[tabID]
                     setLocalInputText(text)
                     actions.storeDraft(tabID, text, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
                     return .init(id: operation.id, revision: externalTextUpdateTick)
@@ -864,6 +865,9 @@ struct AgentComposerView: View, Equatable {
             fileTagLookupContextIdentity: AnyHashable(props.fileTagLookupContextIdentity),
             fileTagLookupContextProvider: { [tabID = props.currentTabID] in await actions.agentWorkspaceLookupContext(tabID) },
             fileMentionPickerConfiguration: globalSettings.fileMentionPickerConfiguration(),
+            modelTagCandidatesProvider: { [actions, selectedAgent = props.selectedAgent] in
+                actions.modelMentionCandidates(selectedAgent)
+            },
             onFileTagCommitted: handleFileTagCommitted(_:),
             slashSkillSuggestionsProvider: { await actions.slashSkillSuggestions($0) }
         )
@@ -889,8 +893,8 @@ struct AgentComposerView: View, Equatable {
 
     private var canTriggerQueueButton: Bool {
         props.canQueueWhileRunning
-            && !hasPendingFileAttachments
-            && (!isInputEmpty || hasPendingTaggedFileAttachments || props.hasSelectedWorkflow)
+            && (!hasPendingFileAttachments || props.selectedAgent != .codexExec)
+            && (!isInputEmpty || hasPendingAttachments || props.hasSelectedWorkflow)
     }
 
     private var queueMessageChip: some View {
@@ -914,14 +918,29 @@ struct AgentComposerView: View, Equatable {
     }
 
     private func queueComposerMessageFromEditor() -> Bool {
-        guard let tabID = currentTabID else { return false }
-        let liveText = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))?.text ?? localInputText
-        switch actions.queueMessage(tabID, liveText) {
+        guard let target = renderedSubmitTarget, !isSubmissionPending else { return false }
+        let tabID = target.tabID
+        let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))
+        guard native?.hasMarkedText != true else { return true }
+        let liveText = native?.text ?? localInputText
+        setLocalInputText(liveText)
+        actions.storeDraft(tabID, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
+        return queueComposerSnapshot(target, text: liveText, onlyForFollowUp: false)
+    }
+
+    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, onlyForFollowUp: Bool) -> Bool {
+        let revision = submissionLatch.inputRevision
+        switch actions.queueMessage(target, text, onlyForFollowUp) {
         case .queued:
-            setLocalInputText("")
-            resetTextFieldTrigger = true
+            if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
+                setLocalInputText("", isExternalUpdate: true)
+                resetTextFieldTrigger = true
+            }
             return true
         case let .refused(message):
+            if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
+                loadDraftFromSession(for: target.tabID)
+            }
             showSteeringUnsupportedNotice(message)
             return true
         case .notEligible:
@@ -940,5 +959,22 @@ struct AgentComposerView: View, Equatable {
         if case let .blocked(message) = result, !message.isEmpty {
             showSteeringUnsupportedNotice(message)
         }
+    }
+}
+
+/// Isolated zero-layout observer tracking only `AgentRunInteractionUIStore.pendingInteractionFocusState`
+/// so streaming status text updates never invalidate `AgentComposerView`.
+private struct AgentComposerPendingInteractionObserver: View {
+    let store: AgentRunInteractionUIStore
+    let onChange: (AgentRunInteractionUIStore.PendingInteractionFocusState) -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: store.pendingInteractionFocusState, initial: true) { _, newValue in
+                onChange(newValue)
+            }
     }
 }

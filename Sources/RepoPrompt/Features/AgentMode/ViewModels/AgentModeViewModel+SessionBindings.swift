@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import MCP
 import OSLog
@@ -108,6 +107,7 @@ extension AgentModeViewModel {
             workspaceSwitchInFlight = false
             activeSessionLoadInProgressTabID = nil
             attachSelectedHostWriterIfNeeded(session)
+            ui.sharedSession.restoreDraftIfNeeded(session, in: self)
             applySessionToBindings(session)
             return
         }
@@ -150,6 +150,7 @@ extension AgentModeViewModel {
                 return
             }
             attachSelectedHostWriterIfNeeded(session)
+            ui.sharedSession.restoreDraftIfNeeded(session, in: self)
             applySessionToBindings(session)
             activeSessionLoadInProgressTabID = nil
             if session.operationAdmissionFailureMessage == nil,

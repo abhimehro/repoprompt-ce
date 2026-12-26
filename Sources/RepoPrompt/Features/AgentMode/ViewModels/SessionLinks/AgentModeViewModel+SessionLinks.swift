@@ -369,32 +369,17 @@ extension AgentModeViewModel {
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> DomainAgentSessionObservationSnapshot {
         guard let session = sessions[candidate.tabID] else {
-            return DomainAgentSessionObservationSnapshot(
-                sessionID: candidate.sessionID,
-                displayName: candidate.displayName,
-                providerDisplayName: candidate.providerDisplayName,
-                status: .idle,
-                board: DomainAgentSessionLaneBoard(
-                    runOutcome: .none,
-                    failureReason: nil,
-                    sendBlockers: [SendBlocker.sessionUnavailable.rawValue],
-                    subagentRunning: 0,
-                    subagentFinished: 0
-                ),
-                idleForSend: false,
-                pendingInteractionKind: nil,
-                latestVisibleAssistantPreview: nil,
-                visibleRowCount: 0,
-                lastActivityAt: Date()
-            )
+            return AgentSessionLinkObservationProjection.unavailableSnapshot(for: candidate)
         }
-        let counts = agentSessionLinkCensusWorkspaceID == candidate.workspaceID
+        let current = workspaceManager?.activeWorkspace.map { AgentSessionWorkspaceDescriptor($0) }
+        let counts = current?.id == candidate.workspaceID && current == agentSessionLinkCensusWorkspace
             ? agentSessionLinkSubagentCensus.counts(for: candidate.sessionID)
             : nil
-        return Self.observationSnapshot(
+        return AgentSessionLinkObservationProjection.observationSnapshot(
             for: session,
             candidate: candidate,
-            subagentCounts: counts.map { (running: $0.running, finished: $0.finished) }
+            subagentCounts: counts.map { (running: $0.running, finished: $0.finished) },
+            children: counts == nil ? [] : agentSessionLinkSubagentCensus.childrenByParent[candidate.sessionID] ?? []
         )
     }
 
@@ -406,77 +391,68 @@ extension AgentModeViewModel {
     func agentSessionLinkRefreshSubagentCensus(for workspace: WorkspaceModel) async {
         agentSessionLinkSubagentRefreshGeneration &+= 1
         let generation = agentSessionLinkSubagentRefreshGeneration
+        let source = AgentSessionWorkspaceDescriptor(workspace)
         let persisted = await agentSessionLinkPersistedSubagentMetaLoader(workspace)
         guard !Task.isCancelled,
               generation == agentSessionLinkSubagentRefreshGeneration,
-              workspaceManager?.activeWorkspace?.id == workspace.id
+              let current = workspaceManager?.activeWorkspace, source == AgentSessionWorkspaceDescriptor(current)
         else { return }
-        // An unavailable index keeps the last good list instead of flapping `finished` counts (and
-        // the change cursor) on a transient read failure. A list from another workspace is already
-        // excluded by the rebuild's workspace gate, and committed deletions are filtered on rebuild.
-        guard let persisted else { return }
-        agentSessionLinkPersistedSubagentWorkspaceID = workspace.id
-        agentSessionLinkPersistedSubagentMeta = persisted
+        guard persisted != nil || source != agentSessionLinkCensusMetadata.workspace else { return }
+        agentSessionLinkCensusMetadata.select(source)
+        agentSessionLinkCensusMetadata.accept(persisted, for: source)
         rebuildAgentSessionLinkSubagentCensus()
     }
 
     /// A durable tombstone is definitive even before all windows finish closing their tabs or
     /// metadata/index cleanup. Forget it process-wide so parked parent observers see removal.
     func agentSessionLinkForgetDeletedSubagent(_ sessionID: UUID) {
-        agentSessionLinkPersistedSubagentMeta.removeAll { $0.id == sessionID }
+        agentSessionLinkCensusMetadata.forget(sessionID)
         rebuildAgentSessionLinkSubagentCensus()
     }
 
-    func rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: Bool = false) {
-        if reconcileLiveObservers {
-            agentSessionLinkChildRunSubscriptions.removeAll()
-            for session in sessions.values {
-                agentSessionLinkChildRunSubscriptions[session.tabID] = session.$runState
-                    .dropFirst()
-                    .receive(on: DispatchQueue.main)
-                    .sink { [weak self] _ in
-                        MainActor.assumeIsolated {
-                            self?.rebuildAgentSessionLinkSubagentCensus()
-                        }
-                    }
-            }
-        }
+    private func isLocalCensusSession(_ session: AgentTabSession) -> Bool {
+        sessions[session.tabID] === session && workspaceManager?.sessionCarriers(sessionIDs: [], tabIDs: [session.tabID]).isEmpty == true
+    }
 
-        let activeWorkspaceID = workspaceManager?.activeWorkspace?.id
-        let persisted: [AgentSessionLinkSubagentCensus.Record] =
-            agentSessionLinkPersistedSubagentWorkspaceID == activeWorkspaceID
-                ? agentSessionLinkPersistedSubagentMeta.compactMap {
-                    guard !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0.id) else { return nil }
-                    return .init(sessionID: $0.id, parentSessionID: $0.parentSessionID, isLiveInFlight: false)
-                }
-                : []
-        let index = ownerValidatedSessionIndex.values.compactMap { entry -> AgentSessionLinkSubagentCensus.Record? in
-            guard !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: entry.id) else { return nil }
-            return .init(sessionID: entry.id, parentSessionID: entry.parentSessionID, isLiveInFlight: false)
+    func refreshAgentSessionLinkSubagentWriters(_ ids: Set<UUID>) {
+        guard let source = agentSessionLinkCensusWorkspace, runtimeHost.route.identity.kind != .independent else { return }
+        let runtime = runtimeSessionStore.store
+        guard let changedParents = agentSessionLinkSubagentCensus.updateWriters(ids, current: {
+            runtime.censusWriter(workspaceID: source.id, sessionID: $0, includingUnscoped: isLocalCensusSession)
+        }) else {
+            rebuildAgentSessionLinkSubagentCensus()
+            return
         }
-        var knownParentBySessionID: [UUID: UUID] = [:]
-        for record in persisted {
-            if let parentID = record.parentSessionID { knownParentBySessionID[record.sessionID] = parentID }
+        if !changedParents.isEmpty { agentSessionLinkSubagentCensusChanged.send(changedParents) }
+    }
+
+    func rebuildAgentSessionLinkSubagentCensus() {
+        // Independent production hosts share the workspace partition installed by WindowStatesManager.
+        guard runtimeHost.route.identity.kind != .independent else { return }
+        guard let workspaceManager, let workspace = workspaceManager.activeWorkspace, !workspace.composeTabsDecodeWasLossy else {
+            agentSessionLinkCensusWorkspace = nil
+            agentSessionLinkCensusMetadata.select(nil)
+            return
         }
-        for record in index {
-            if let parentID = record.parentSessionID { knownParentBySessionID[record.sessionID] = parentID }
-        }
-        let live = sessions.values.compactMap { session -> AgentSessionLinkSubagentCensus.Record? in
-            guard let sessionID = session.activeAgentSessionID,
-                  !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
-            else { return nil }
-            let isInFlight = session.runState.isActive
-            return .init(
-                sessionID: sessionID,
-                parentSessionID: session.parentSessionID
-                    ?? (session.hasLoadedPersistedState ? nil : knownParentBySessionID[sessionID]),
-                isLiveInFlight: isInFlight
-            )
-        }
-        let updated = AgentSessionLinkSubagentCensus(persisted: persisted, index: index, live: live)
+        let activeWorkspaceID = workspace.id
+        let source = AgentSessionWorkspaceDescriptor(workspace)
+        agentSessionLinkCensusMetadata.select(source)
+        let runtime = runtimeSessionStore.store
+        let live = runtime.censusSessions(workspaceID: activeWorkspaceID, includingUnscoped: isLocalCensusSession)
+        let updated = AgentSessionLinkSubagentCensus(
+            metadata: agentSessionLinkCensusMetadata.records ?? [],
+            entries: sessionIndexStore.censusIndex(for: source).entries,
+            sessions: live,
+            tabs: .init(workspace.composeTabs.map {
+                .init(tabID: $0.id, location: .composed, activeAgentSessionID: $0.activeAgentSessionID, isPinned: $0.isPinned)
+            } + workspace.stashedTabs.map {
+                .init(tabID: $0.tab.id, location: .stashed, activeAgentSessionID: $0.tab.activeAgentSessionID, isPinned: $0.tab.isPinned)
+            }),
+            isDeleted: { runtime.deletionStatus($0) == .deleted }
+        )
         let changedParents = updated.changedParents(comparedTo: agentSessionLinkSubagentCensus)
         agentSessionLinkSubagentCensus = updated
-        agentSessionLinkCensusWorkspaceID = activeWorkspaceID
+        agentSessionLinkCensusWorkspace = source
         if !changedParents.isEmpty {
             agentSessionLinkSubagentCensusChanged.send(changedParents)
         }
@@ -570,7 +546,7 @@ extension AgentModeViewModel {
         else { return false }
         guard session.oversight.waitingOn != waitingOn else { return true }
         session.oversight.waitingOn = waitingOn
-        session.monitorObservationSignal.send(())
+        session.emitMonitorObservationSignal()
         return true
     }
 
@@ -578,116 +554,7 @@ extension AgentModeViewModel {
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkStatusProjection? {
         guard let session = sessions[candidate.tabID] else { return nil }
-        return Self.statusProjection(for: session)
-    }
-
-    /// Single source of truth for observed status.
-    ///
-    /// Both the narrow UI projection and the full agent-facing snapshot derive from this, so the two
-    /// surfaces cannot report different states for the same session.
-    static func statusProjection(for session: TabSession) -> AgentSessionLinkStatusProjection {
-        let pendingInteraction = pendingInteractionKind(for: session)
-        return AgentSessionLinkStatusProjection(
-            status: linkStatus(for: session, pendingInteraction: pendingInteraction),
-            pendingInteractionKind: pendingInteraction,
-            lastActivityAt: session.lastActivityAt
-        )
-    }
-
-    /// Full agent-facing snapshot, including the redacted assistant preview.
-    ///
-    /// Reserved for target publication and `poll`; UI rendering must use `statusProjection` instead.
-    static func observationSnapshot(
-        for session: TabSession,
-        candidate: AgentSessionLinkEndpointCandidate,
-        subagentCounts: (running: Int, finished: Int)?
-    ) -> DomainAgentSessionObservationSnapshot {
-        let projection = statusProjection(for: session)
-        let blockers = sendBlockers(sendReadinessInputs(
-            session: session,
-            candidate: candidate,
-            status: projection.status
-        ))
-        return DomainAgentSessionObservationSnapshot(
-            sessionID: candidate.sessionID,
-            displayName: candidate.displayName,
-            providerDisplayName: candidate.providerDisplayName,
-            status: projection.status,
-            board: laneBoard(
-                for: session,
-                blockers: blockers,
-                subagentCounts: subagentCounts
-            ),
-            idleForSend: blockers.isEmpty,
-            waitingOn: session.oversight.waitingOn,
-            pendingInteractionKind: projection.pendingInteractionKind,
-            pendingApprovalID: session.pendingApproval?.id,
-            latestVisibleAssistantPreview: latestVisibleAssistantPreview(for: session),
-            visibleRowCount: session.transcriptCanonicalVisibleRowCount,
-            lastActivityAt: session.lastActivityAt,
-            context: observationContextLoad(for: session)
-        )
-    }
-
-    /// Passive board state from the target's own run, before `linkStatus` flattens terminal runs.
-    /// Subagent counts are supplied by the caller so this projection remains independent of the
-    /// view model's session collection; the caller reads them from `agentSessionLinkSubagentCensus`.
-    static func laneBoard(
-        for session: TabSession,
-        blockers: [SendBlocker],
-        subagentCounts: (running: Int, finished: Int)?
-    ) -> DomainAgentSessionLaneBoard {
-        let runOutcome: DomainAgentSessionLaneBoard.RunOutcome = switch session.runState {
-        case .idle: .none
-        case .running: .running
-        case .waitingForUser, .waitingForQuestion, .waitingForApproval: .awaitingUser
-        case .completed: .completed
-        case .cancelled: .cancelled
-        case .failed: .failed
-        }
-        let revision = session.lastTerminalCommitRevision
-        let stampedReason = revision.flatMap { revision -> DomainAgentRunSnapshot.FailureReason? in
-            guard revision.terminalState == session.runState else { return nil }
-            return revision.failureReason
-        }
-        let failureReason = laneFailureReason(for: session.runState, stamped: stampedReason)
-        return DomainAgentSessionLaneBoard(
-            runOutcome: runOutcome,
-            failureReason: failureReason,
-            sendBlockers: blockers.map(\.rawValue),
-            subagentRunning: subagentCounts?.running ?? 0,
-            subagentFinished: subagentCounts?.finished ?? 0,
-            subagentCountsKnown: subagentCounts != nil
-        )
-    }
-
-    static func laneFailureReason(
-        for runState: AgentSessionRunState,
-        stamped: DomainAgentRunSnapshot.FailureReason?
-    ) -> DomainAgentSessionLaneBoard.FailureReason? {
-        switch runState {
-        case .cancelled:
-            .cancelled
-        case .failed:
-            stamped.flatMap { DomainAgentSessionLaneBoard.FailureReason(rawValue: $0.rawValue) }
-        case .idle, .running, .waitingForUser, .waitingForQuestion, .waitingForApproval, .completed:
-            nil
-        }
-    }
-
-    /// The context load the target's context ring already shows, as recorded by its provider's usage
-    /// estimator: Claude-family stream usage, Codex native token usage, or ACP `usage_update`
-    /// occupancy.
-    ///
-    /// Usage written before the current provider was selected is not reported: a count or window is
-    /// reported only while it still equals the value the current provider's own live usage report
-    /// produced, since the last provider change, compaction (count only), or relaunch. The UI's
-    /// fallback windows and tool-derived estimates are never exported. An ACP count taken from
-    /// prompt-response billing stays in the ring only: it can be a per-turn total rather than
-    /// occupancy, just as Claude's billed aggregate is never used as a count. The confidence label is
-    /// the one the count was vouched with, and is `nil` whenever no count is exported.
-    static func observationContextLoad(for session: TabSession) -> DomainAgentSessionContextLoad? {
-        session.observationContextLoad
+        return AgentSessionLinkObservationProjection.statusProjection(for: session)
     }
 
     /// Installs the tab-scoped observation for one overseen target.
@@ -706,28 +573,19 @@ extension AgentModeViewModel {
             return nil
         }
 
-        let publishers: [AnyPublisher<Void, Never>] = [
-            session.$runState.map { _ in () }.eraseToAnyPublisher(),
-            session.$items.map { _ in () }.eraseToAnyPublisher()
-        ] + session.interactionStatePublishers(includeHookGate: false) + [
-            session.monitorObservationSignal.eraseToAnyPublisher(),
-            agentSessionLinkSubagentCensusChanged
-                .filter { $0.contains(candidate.sessionID) }
-                .map { _ in () }
-                .eraseToAnyPublisher()
-        ]
-
-        let cancellable = Publishers.MergeMany(publishers)
-            // `@Published` fires in `willSet`, so the snapshot must be built on a later turn to read
-            // settled state. `DispatchQueue.main` rather than `RunLoop.main`: a run-loop scheduler
-            // only runs in `.default` mode, so target publications would stall for the whole duration
-            // of a menu tracking session, a scroll/drag, or a modal sheet in the target window. Main
-            // queue blocks are serviced in every run-loop mode.
+        // Main queue (not RunLoop.main): a run-loop scheduler only runs in `.default` mode,
+        // so target publications would stall during menu tracking, scrolls/drags, or modal sheets.
+        let sessionSub = session.observeMonitorReadinessChanges(emitInitial: true, deliverOnMainAsync: true) {
+            onChange()
+        }
+        let censusCancellable = agentSessionLinkSubagentCensusChanged
+            .filter { $0.contains(candidate.sessionID) }
             .receive(on: DispatchQueue.main)
-            .sink { _ in
-                MainActor.assumeIsolated { onChange() }
-            }
-        return AgentSessionLinkObservationToken { cancellable.cancel() }
+            .sink { _ in MainActor.assumeIsolated { onChange() } }
+        return AgentSessionLinkObservationToken {
+            sessionSub.cancel()
+            censusCancellable.cancel()
+        }
     }
 
     /// Stores an Oversee projection for one **exact incarnation** and republishes the status-pill
@@ -781,11 +639,10 @@ extension AgentModeViewModel {
             sidebarCreatorDisplayNames = creatorNames
         }
         monitorPillPropsByEndpoint = updated
-        agentSessionLinkProjectionDidChange(reconcileRoles: propsChanged)
+        agentSessionLinkProjectionDidChange()
     }
 
-    func agentSessionLinkProjectionDidChange(reconcileRoles: Bool = true) {
-        if reconcileRoles { agentSessionLinkReconcileOversightColourSlots() }
+    func agentSessionLinkProjectionDidChange() {
         syncStatusPillsUIStateIfMonitorStale()
         NotificationCenter.default.post(
             name: .agentSessionLinkOverseerProjectionDidChange,
@@ -891,34 +748,8 @@ extension AgentModeViewModel {
         return agentSessionLinkIsOverseer(tabID: tabID, expectedSessionID: sessionID)
     }
 
-    /// Reconciles the palette allocator with the overseers present in the published projections.
-    /// Runs inside the sole storage-mutation boundary so every change notification already observes
-    /// a settled slot map. A row's overseer appears either in its own inbound rows or, when only the
-    /// overseer's row is projected here, through that row's outbound list.
-    private func agentSessionLinkReconcileOversightColourSlots() {
-        var firstLinkCreatedAt: [UUID: Date] = [:]
-        func consider(_ overseerSessionID: UUID, createdAt: Date) {
-            if let existing = firstLinkCreatedAt[overseerSessionID], existing <= createdAt {
-                return
-            }
-            firstLinkCreatedAt[overseerSessionID] = createdAt
-        }
-        for props in monitorPillPropsByEndpoint.values {
-            for row in props.inbound {
-                consider(row.observerSessionID, createdAt: row.linkCreatedAt ?? .distantFuture)
-            }
-            if let sessionID = props.endpoint?.sessionID ?? props.sessionID {
-                for row in props.outbound {
-                    consider(sessionID, createdAt: row.linkCreatedAt ?? .distantFuture)
-                }
-            }
-        }
-        agentOversightColourAllocator.reconcile(activeOverseerFirstLinkDates: firstLinkCreatedAt)
-    }
-
-    /// The row's oversight roles for the Fb mark model: its own palette slot when it oversees,
-    /// plus its overseers in link-creation order. Everything comes from the published projection
-    /// and the in-memory allocator — no disk reads, no authority hop.
+    /// The row's oversight roles from the published projection: the sessions it oversees
+    /// plus its overseers in link-creation order — no disk reads, no authority hop.
     func agentSidebarOversightRole(
         tabID: UUID,
         expectedSessionID: UUID
@@ -932,20 +763,7 @@ extension AgentModeViewModel {
         else {
             return .none
         }
-        let allocator = agentOversightColourAllocator
-        return AgentSessionOversightRole.make(
-            inbound: props.inbound.map {
-                .init(
-                    observerSessionID: $0.observerSessionID,
-                    displayName: $0.displayName,
-                    linkID: $0.linkID,
-                    linkCreatedAt: $0.linkCreatedAt
-                )
-            },
-            outbound: props.outbound.map { .init(displayName: $0.displayName) },
-            ownSessionID: props.sessionID ?? expectedSessionID,
-            slot: { allocator.slot(for: $0) }
-        )
+        return props.sidebarOversightRole
     }
 
     /// Current target-centric oversight choices for one exact active sidebar row.
@@ -1179,21 +997,13 @@ extension AgentModeViewModel {
         }
     }
 
-    /// Every exact incarnation this window currently holds.
-    ///
-    /// Resolved through the lifecycle identity rather than assembled from `sessions` alone, so it is
-    /// the same value space the bridge publishes against.
-    func agentSessionLinkLiveEndpoints() -> Set<DomainAgentSessionLinkEndpointIdentity> {
-        Set(sessions.keys.compactMap { linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: $0) })
-    }
-
     /// Drops projections whose exact incarnation is no longer live in this window.
     ///
     /// Pruning by endpoint rather than by session UUID is what makes an in-place rebind drop the
     /// previous incarnation's rows: the UUID survives a rebind, so a UUID-scoped sweep would keep a
     /// projection the new incarnation was never granted.
     func agentSessionLinkPruneProjections() {
-        let liveEndpoints = agentSessionLinkLiveEndpoints()
+        let liveEndpoints = Set(sessions.keys.compactMap { linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: $0) })
         // Prompt state is pruned unconditionally: an observer can lose its binding without ever
         // having had a published pill projection, and a stale acknowledgement would otherwise silence
         // the supplement for a later incarnation reusing the same session UUID.
@@ -1379,188 +1189,6 @@ extension AgentModeViewModel {
         }
         copyToClipboard(value)
         return true
-    }
-
-    // MARK: - Pure projections
-
-    static func pendingInteractionKind(
-        for session: TabSession
-    ) -> DomainAgentSessionLinkPendingInteractionKind? {
-        // Ordered most-blocking first so a session with several queued interactions reports the one
-        // the user must resolve next.
-        if session.pendingApproval != nil { return .approval }
-        if session.pendingPermissionsRequest != nil { return .permission }
-        if session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil {
-            return .review
-        }
-        if session.pendingAskUser != nil { return .question }
-        if session.pendingUserInputRequest != nil || session.pendingMCPElicitationRequest != nil {
-            return .input
-        }
-        return nil
-    }
-
-    static func linkStatus(
-        for session: TabSession,
-        pendingInteraction: DomainAgentSessionLinkPendingInteractionKind?
-    ) -> DomainAgentSessionLinkStatus {
-        if pendingInteraction != nil || session.waitingPrompt != nil { return .awaitingUser }
-        switch session.runState {
-        case .running:
-            return .running
-        case .waitingForUser, .waitingForQuestion, .waitingForApproval:
-            return .awaitingUser
-        case .idle, .completed, .cancelled, .failed:
-            // A completed/cancelled/failed run in a still-live session is idle, not ended. Endpoint
-            // closure revokes the link instead of publishing a terminal pollable state.
-            return .idle
-        }
-    }
-
-    /// Conservative send-readiness for the published snapshot.
-    ///
-    /// The authoritative admission decision belongs to the send transaction; this value only tells an
-    /// observer whether attempting a send is currently plausible, so it errs toward `false`.
-    ///
-    /// Every non-lifecycle blocker `AgentSessionLinkDeliveryReadiness.isTargetBusy` checks must appear
-    /// here too. A blocker the readiness matrix enforces but this projection omits publishes
-    /// `idle_for_send: true` for a target that `send` will still refuse, and `until: "sendable"` waits
-    /// on exactly this field — so an omission turns the documented wait-then-send recipe back into
-    /// the retry loop it exists to prevent.
-    enum SendBlocker: String {
-        case sessionUnavailable = "session_unavailable"
-        case statusNotIdle = "status_not_idle"
-        case runStateActive = "run_state_active"
-        case persistedStateNotLoaded = "persisted_state_not_loaded"
-        case bindingTransitionInProgress = "binding_transition_in_progress"
-        case terminalCommitInProgress = "terminal_commit_in_progress"
-        case mcpFollowUpRunPending = "mcp_follow_up_run_pending"
-        case composerSubmissionInFlight = "composer_submission_in_flight"
-        case preparingInitialWorktree = "preparing_initial_worktree"
-        case changingExecutionLocation = "changing_execution_location"
-        case pendingInstructions = "pending_instructions"
-        case pendingACPSteeringInstructions = "pending_acp_steering_instructions"
-        case pendingClaudeSteeringInstructions = "pending_claude_steering_instructions"
-        case pendingAutoWake = "pending_auto_wake"
-        case pendingSelfCompact = "pending_self_compact"
-        case stopInProgress = "stop_in_progress"
-        case backgroundCompactionSettling = "background_compaction_settling"
-        case candidateClosing = "candidate_closing"
-        case targetSubscriptionReadOnly = "target_subscription_read_only"
-        case providerSwitchUnconfirmed = "provider_switch_unconfirmed"
-        case providerHandoverNeedsReview = "provider_handover_needs_review"
-    }
-
-    /// One sample of every send-readiness condition. The board and `idleForSend` consume the same
-    /// evaluator below; tests can exercise conditions that are otherwise private lifecycle state.
-    struct SendReadinessInputs {
-        var status: DomainAgentSessionLinkStatus
-        var runStateIsActive: Bool
-        var hasLoadedPersistedState: Bool
-        var bindingTransitionInProgress: Bool
-        var terminalCommitInProgress: Bool
-        var mcpFollowUpRunPending: Bool
-        var isComposerSubmissionInFlight: Bool
-        var isPreparingInitialWorktree: Bool
-        var isChangingExecutionLocation: Bool
-        var hasPendingInstructions: Bool
-        var hasPendingACPSteeringInstructions: Bool
-        var hasPendingClaudeSteeringInstructions: Bool
-        var hasPendingAutoWake: Bool
-        var hasPendingSelfCompact: Bool
-        var stopInProgress: Bool
-        var backgroundCompactionSettling = false
-        var isCandidateClosing: Bool
-        var subscriptionAccountReadOnly = false
-        var providerSwitchUnconfirmed = false
-        var providerHandoverNeedsReview = false
-    }
-
-    static func sendReadinessInputs(
-        session: TabSession,
-        candidate: AgentSessionLinkEndpointCandidate,
-        status: DomainAgentSessionLinkStatus
-    ) -> SendReadinessInputs {
-        SendReadinessInputs(
-            status: status,
-            runStateIsActive: session.runState.isActive || AgentSessionLinkExecutionRuntime.providerSwitchHasOwnedCarryingAttempt(session),
-            hasLoadedPersistedState: session.hasLoadedPersistedState,
-            bindingTransitionInProgress: session.bindingTransitionInProgress,
-            terminalCommitInProgress: session.terminalCommitInProgress,
-            mcpFollowUpRunPending: session.mcpFollowUpRunPending,
-            isComposerSubmissionInFlight: session.isComposerSubmissionInFlight,
-            isPreparingInitialWorktree: session.isPreparingInitialWorktree,
-            isChangingExecutionLocation: session.isChangingExecutionLocation,
-            hasPendingInstructions: !session.pendingInstructions.isEmpty,
-            hasPendingACPSteeringInstructions: !session.pendingACPSteeringInstructions.isEmpty,
-            hasPendingClaudeSteeringInstructions: !session.pendingClaudeSteeringInstructions.isEmpty,
-            hasPendingAutoWake: session.oversight.pendingAutoWake != nil,
-            hasPendingSelfCompact: session.selfCompactState.blocksOverseerDelivery,
-            stopInProgress: session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
-            backgroundCompactionSettling: session.isSettlingACPBackgroundCompaction,
-            isCandidateClosing: candidate.isClosing,
-            subscriptionAccountReadOnly: session.subscriptionAccountBinding.blocksProviderOperations,
-            providerSwitchUnconfirmed: AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session),
-            providerHandoverNeedsReview: AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session)
-        )
-    }
-
-    static func sendBlockers(_ input: SendReadinessInputs) -> [SendBlocker] {
-        var blockers: [SendBlocker] = []
-        if input.status != .idle { blockers.append(.statusNotIdle) }
-        if input.runStateIsActive { blockers.append(.runStateActive) }
-        if !input.hasLoadedPersistedState { blockers.append(.persistedStateNotLoaded) }
-        if input.bindingTransitionInProgress { blockers.append(.bindingTransitionInProgress) }
-        if input.terminalCommitInProgress { blockers.append(.terminalCommitInProgress) }
-        if input.mcpFollowUpRunPending { blockers.append(.mcpFollowUpRunPending) }
-        if input.isComposerSubmissionInFlight { blockers.append(.composerSubmissionInFlight) }
-        if input.isPreparingInitialWorktree { blockers.append(.preparingInitialWorktree) }
-        if input.isChangingExecutionLocation { blockers.append(.changingExecutionLocation) }
-        if input.hasPendingInstructions { blockers.append(.pendingInstructions) }
-        if input.hasPendingACPSteeringInstructions { blockers.append(.pendingACPSteeringInstructions) }
-        if input.hasPendingClaudeSteeringInstructions { blockers.append(.pendingClaudeSteeringInstructions) }
-        if input.hasPendingAutoWake { blockers.append(.pendingAutoWake) }
-        if input.hasPendingSelfCompact { blockers.append(.pendingSelfCompact) }
-        if input.stopInProgress { blockers.append(.stopInProgress) }
-        if input.backgroundCompactionSettling { blockers.append(.backgroundCompactionSettling) }
-        if input.isCandidateClosing { blockers.append(.candidateClosing) }
-        if input.subscriptionAccountReadOnly { blockers.append(.targetSubscriptionReadOnly) }
-        if input.providerSwitchUnconfirmed { blockers.append(.providerSwitchUnconfirmed) }
-        if input.providerHandoverNeedsReview { blockers.append(.providerHandoverNeedsReview) }
-        return blockers.sorted { $0.rawValue < $1.rawValue }
-    }
-
-    static func latestVisibleAssistantPreview(for session: TabSession) -> String? {
-        latestVisibleAssistantPreview(items: session.items)
-    }
-
-    /// Redacted preview of the newest finished assistant message.
-    ///
-    /// Thinking, tool payloads, and streaming fragments are never previewed, and the surviving text
-    /// is model-generated prose that can contain anything the target's provider echoed — pasted
-    /// credentials, absolute paths, log excerpts. It therefore goes through the same oversight-scoped
-    /// redactor the transcript sanitizer uses.
-    ///
-    /// Redaction happens **here**, before `DomainAgentSessionObservationSnapshot` applies its 280-byte
-    /// cap. Capping first would let a secret straddling the boundary survive as a truncated fragment
-    /// that the redactor never sees.
-    ///
-    /// `nonisolated` and item-based so the redaction contract is testable without a view model.
-    nonisolated static func latestVisibleAssistantPreview(
-        items: [AgentChatItem],
-        homeDirectory: String = NSHomeDirectory()
-    ) -> String? {
-        for item in items.reversed() {
-            guard item.kind == .assistant || item.kind == .assistantInline else { continue }
-            guard !item.isStreaming else { continue }
-            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let redacted = AgentSessionLinkTextRedactor
-                .redact(trimmed, homeDirectory: homeDirectory)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return redacted.isEmpty ? nil : redacted
-        }
-        return nil
     }
 
     /// Never overlays a captured endpoint onto a replacement: recomputes only the live current

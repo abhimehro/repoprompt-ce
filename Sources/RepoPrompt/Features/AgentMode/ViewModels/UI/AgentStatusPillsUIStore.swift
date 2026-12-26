@@ -1,7 +1,8 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -53,6 +54,29 @@ struct AgentKeepAlivePillProps: Equatable {
     let intervalSeconds: Int
 }
 
+struct AgentCodexWindowProps: Equatable {
+    let sessionIdentity: ObjectIdentifier
+    let binding: AgentPersistentSessionBindingIdentity?
+    private let selectionRaw: String?
+    private let threadID: String?
+    let isBusy: Bool
+
+    var selection: CodexContextWindowPreferences.Selection? {
+        selectionRaw.flatMap(CodexContextWindowPreferences.Selection.init(rawValue:))
+    }
+
+    @MainActor
+    init?(_ session: AgentTabSession) {
+        guard session.selectedAgent == .codexExec, session.hasLoadedPersistedState,
+              session.operationAdmissionFailureMessage == nil else { return nil }
+        sessionIdentity = ObjectIdentifier(session)
+        binding = session.persistentSessionBindingIdentity
+        selectionRaw = session.codexContextWindowSelectionRaw
+        threadID = session.codexConversationID
+        isBusy = session.runState.isActive
+    }
+}
+
 struct AgentStatusPillsSnapshot: Equatable {
     let currentTabID: UUID?
     let selectedWorkflow: AgentWorkflowDefinition?
@@ -72,6 +96,7 @@ struct AgentStatusPillsSnapshot: Equatable {
     /// It lives in this snapshot so the pill row never has to observe the full view model; the link
     /// bridge owns the values and republishes them from authority change events.
     let monitor: AgentMonitorPillProps
+    var codexWindow: AgentCodexWindowProps?
     var keepAlive: AgentKeepAlivePillProps?
     var reprompt = AgentRepromptPillProps()
 
@@ -104,14 +129,36 @@ struct AgentStatusPillsSnapshot: Equatable {
     )
 }
 
+/// Status pills can still describe the old tab while the new one is being presented.
+struct AgentContextDrawerSession: Equatable {
+    let tabID: UUID?
+    let sessionID: UUID?
+
+    func sessionID(for presentedTabID: UUID?) -> UUID? {
+        guard let presentedTabID, tabID == presentedTabID else { return nil }
+        return sessionID
+    }
+}
+
+extension AgentStatusPillsSnapshot {
+    var drawerSession: AgentContextDrawerSession {
+        AgentContextDrawerSession(tabID: currentTabID, sessionID: activeAgentSessionID)
+    }
+}
+
 @MainActor
-final class AgentStatusPillsUIStore: ObservableObject {
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    @Published private(set) var snapshot: AgentStatusPillsSnapshot
-    @Published private(set) var revision: UInt64 = 0
+@Observable
+final class AgentStatusPillsUIStore {
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    private(set) var snapshot: AgentStatusPillsSnapshot
+    /// Narrow drawer-session slice updated only when the tab/session pair changes,
+    /// so the presented context drawer never invalidates on unrelated pill updates.
+    private(set) var drawerSession: AgentContextDrawerSession
+    @ObservationIgnored private(set) var revision: UInt64 = 0
 
     init(snapshot: AgentStatusPillsSnapshot = .empty) {
         self.snapshot = snapshot
+        drawerSession = snapshot.drawerSession
     }
 
     func update(_ nextSnapshot: AgentStatusPillsSnapshot) {
@@ -122,6 +169,9 @@ final class AgentStatusPillsUIStore: ObservableObject {
             return
         }
         snapshot = nextSnapshot
+        if drawerSession != nextSnapshot.drawerSession {
+            drawerSession = nextSnapshot.drawerSession
+        }
         revision &+= 1
         #if DEBUG
             perfRecorder.recordStoreUpdate(

@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -104,9 +105,21 @@ package struct AgentPendingSourceItemsMutationSummary: Equatable {
 /// prerequisite for persistence or control publication. Existing session and save owners retain
 /// their lifecycle, binding, restoration and durable-effect authority.
 @MainActor
+@Observable
 package final class AgentSessionObservationRuntime {
-    private weak var scope: AgentSessionRuntimeStore.Scope?
-    package var coalescesDerivedRefresh: () -> Bool = { true }
+    @ObservationIgnored private weak var scope: AgentSessionRuntimeStore.Scope?
+    @ObservationIgnored package var coalescesDerivedRefresh: () -> Bool = { true }
+
+    /// Opt-in lookup. Ordinary session map reads must not subscribe to unrelated tabs.
+    package subscript(tabID: UUID) -> AgentTabSession? {
+        access(keyPath: \.[tabID])
+        return scope?.sessions[tabID]
+    }
+
+    /// The scope owns storage and indexes. Invalidate the derived lookup only after both agree.
+    func membershipDidChange(for tabID: UUID) {
+        withMutation(keyPath: \.[tabID]) {}
+    }
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -119,9 +132,6 @@ package final class AgentSessionObservationRuntime {
             // canonical source itself, not from a subsequent presentation refresh.
             scope.persistence.scheduleSave(for: session)
             scheduleDerivedTranscriptRefresh(for: session, reason: .liveMutation, mutation: mutation)
-        }
-        session.onQuietDisplayMaskChanged = { [self] session in
-            scope?.presentation.requestUIRefresh(for: session, scope: .transcriptRuntime)
         }
         session.onTerminalCommitSettled = { [self] session in
             scope?.presentation.transcriptSnapshotChanged(session)
@@ -150,7 +160,7 @@ package final class AgentSessionObservationRuntime {
             }
             scope.presentation.runStateChanged(session)
         }
-        scope?.appHooks.installSessionStateObservation(session)
+        scope?.appDelegate?.installSessionStateObservation(for: session)
     }
 
     /// Derived projections may follow an unbound local draft, but a persistent session must
@@ -177,6 +187,12 @@ package final class AgentSessionObservationRuntime {
         guard let scope, let sessionID = session.activeAgentSessionID,
               case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
               writer.scope === scope, writer.session === session else { return }
+        if session.runState == .failed || session.runState == .cancelled
+            || (session.selectedAgent.acpProviderID != nil && session.acpController == nil)
+        {
+            scope.drafts.recoverFileQueue(session, message: "Recovered queued messages after the run ended")
+            guard writer.isCurrent else { return }
+        }
         scope.presentation.prepareTerminalPublication(session)
         guard writer.isCurrent else { return }
         scope.presentation.withActiveUISyncSuppressed {
@@ -223,7 +239,7 @@ package final class AgentSessionObservationRuntime {
     }
 
     private func scheduleOversightPresentation(for session: AgentTabSession) {
-        Task { @MainActor [weak self, weak session] in
+        Task { [weak self, weak session] in
             guard let self, let session, let scope, scope.sessions[session.tabID] === session else { return }
             scope.presentation.oversightBindingChanged(session)
         }
@@ -318,7 +334,7 @@ package final class AgentSessionObservationRuntime {
         let scheduledGeneration = session.derivedTranscriptRefreshGeneration
         session.derivedTranscriptRefreshTask?.cancel()
         session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = delaysForBackground
-        session.derivedTranscriptRefreshTask = Task { @MainActor [self, owner, session] in
+        session.derivedTranscriptRefreshTask = Task { [self, owner, session] in
             defer {
                 if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
                     session.derivedTranscriptRefreshTask = nil

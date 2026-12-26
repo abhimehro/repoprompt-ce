@@ -1,4 +1,3 @@
-import Combine
 import CryptoKit
 import Foundation
 import os
@@ -738,17 +737,6 @@ extension WorkspaceManagerViewModel {
             creationCommitted: provenance == .created,
             activationState: activationState
         )
-    }
-
-    private func persistentFolderOpenCandidates(
-        from snapshot: DomainWorkspaceCatalogSnapshot
-    ) throws -> [WorkspaceModel] {
-        guard let candidates = decodeDomainWorkspaceRoutingSnapshot(snapshot) else {
-            let error = PersistentFolderOpenError.authoritySnapshotUnavailable
-            reportDomainProjectionFailure(error)
-            throw error
-        }
-        return candidates
     }
 
     @MainActor

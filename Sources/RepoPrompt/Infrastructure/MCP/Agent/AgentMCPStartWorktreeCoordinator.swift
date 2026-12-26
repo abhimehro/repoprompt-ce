@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptProcess
 import RepoPromptSettingsCore
 import RepoPromptVCS
@@ -225,6 +226,9 @@ struct AgentMCPStartWorktreeCoordinator {
     }
 
     func prepare(request: Request, authority: PreparationTarget, startupContext: WorktreeStartupContext? = nil) async throws {
+        let timing = MCPToolCallTiming.current
+        timing?.begin(.agentRunStartWorktree)
+        defer { timing?.end(.agentRunStartWorktree) }
         let targetSessionID = authority.sessionID
         try await authority.requireCurrent()
         if let startupContext {

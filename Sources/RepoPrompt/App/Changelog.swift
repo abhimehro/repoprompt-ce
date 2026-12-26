@@ -2,6 +2,7 @@
 //  Changelog.swift
 import Foundation
 import MarkdownUI
+import Observation
 import OSLog
 import RepoPromptDesignSystem
 import RepoPromptFoundation
@@ -85,10 +86,12 @@ class Changelog {
     }
 }
 
-class VersionManager: ObservableObject {
-    @Published var shouldShowVersionPopup = false
-    @Published var shouldShowWelcomeView = false
-    @Published var shouldShowVersionButton = false
+@MainActor
+@Observable
+final class VersionManager {
+    var shouldShowVersionPopup = false
+    var shouldShowWelcomeView = false
+    var shouldShowVersionButton = false
 
     func showChangelog() {
         shouldShowVersionPopup = true
@@ -172,10 +175,7 @@ class VersionManager: ObservableObject {
 
 struct VersionPopupView: View {
     @Binding var isPresented: Bool
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) { // Adjusted spacing
@@ -227,11 +227,8 @@ struct VersionPopupView: View {
 
 struct WelcomeView: View {
     @Binding var isPresented: Bool
-    @ObservedObject var versionManager: VersionManager
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    let versionManager: VersionManager
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {

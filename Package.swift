@@ -254,7 +254,7 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptACPProviders",
-            dependencies: ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptMCPCore", "RepoPromptProcess"],
+            dependencies: ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptShared"],
             path: "Sources/RepoPromptACPProviders",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug)), .enableUpcomingFeature("BareSlashRegexLiterals")]
         ),
@@ -303,7 +303,7 @@ let package = Package(
                 "RepoPromptVCS"
             ],
             path: "Sources/RepoPromptAgentRuntime",
-            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+            swiftSettings: swift6LanguageMode + [.define("DEBUG", .when(configuration: .debug))]
         ),
         .testTarget(
             name: "RepoPromptAgentRuntimeTests",
@@ -320,7 +320,8 @@ let package = Package(
                 "RepoPromptShared",
                 "RepoPromptVCS"
             ],
-            path: "Tests/RepoPromptAgentRuntimeTests"
+            path: "Tests/RepoPromptAgentRuntimeTests",
+            swiftSettings: swift6LanguageMode
         ),
         .target(
             name: "RepoPromptDomainRuntime",
@@ -423,13 +424,13 @@ let package = Package(
         ),
         .testTarget(
             name: "RepoPromptSettingsCoreTests",
-            dependencies: ["RepoPromptSettingsCore", "RepoPromptProviderQuota"],
+            dependencies: ["RepoPromptSettingsCore"],
             path: "Tests/RepoPromptSettingsCoreTests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
             name: "RepoPromptSettingsCore",
-            dependencies: ["RepoPromptAIContracts", "RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptProviderQuota", "RepoPromptShared"],
+            dependencies: ["RepoPromptAIContracts", "RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptShared"],
             path: "Sources/RepoPromptSettingsCore",
             swiftSettings: repoPromptSettingsCoreSwiftSettings
         ),
@@ -558,6 +559,7 @@ let package = Package(
             name: "RepoPromptSettingsUI",
             dependencies: [
                 "RepoPromptDesignSystem",
+                "RepoPromptProviderQuota",
                 "RepoPromptSettingsCore",
                 "RepoPromptSecureStorage"
             ],
@@ -568,6 +570,8 @@ let package = Package(
             name: "RepoPromptSettingsUITests",
             dependencies: [
                 "RepoPromptSettingsUI",
+                "RepoPromptSettingsCore",
+                "RepoPromptProviderQuota",
                 "RepoPromptSecureStorage"
             ],
             path: "Tests/RepoPromptSettingsUITests",
@@ -577,6 +581,7 @@ let package = Package(
             name: "RepoPromptMCPToolOutput",
             dependencies: [
                 "RepoPromptACPProviders",
+                "RepoPromptAgentRuntime",
                 "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",
                 "RepoPromptFileSystem",
@@ -593,6 +598,9 @@ let package = Package(
             name: "RepoPromptMCPToolOutputTests",
             dependencies: [
                 "RepoPromptMCPToolOutput",
+                "RepoPromptACPProviders",
+                "RepoPromptAgentRuntime",
+                "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",
                 "RepoPromptFileSystem",
                 "RepoPromptFoundation",

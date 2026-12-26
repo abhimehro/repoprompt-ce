@@ -289,6 +289,7 @@ struct ResizableTextFieldFeatures {
     var fileTagLookupContextIdentity: AnyHashable?
     var fileTagLookupContextProvider: (() async -> WorkspaceLookupContext)?
     var fileTagPickerConfiguration: FileMentionPickerConfiguration = .compact
+    var modelTagCandidatesProvider: (() -> [AgentModelTagCandidate])?
     var onFileTagCommitted: ((MentionSuggestion) -> Void)?
     var enableSlashSkillOverlay: Bool = false
     var slashSkillSuggestionsProvider: ((String) async -> [MentionSuggestion])?
@@ -302,6 +303,7 @@ struct ResizableTextFieldFeatures {
         fileTagLookupContextIdentity: AnyHashable? = nil,
         fileTagLookupContextProvider: (() async -> WorkspaceLookupContext)? = nil,
         fileMentionPickerConfiguration: FileMentionPickerConfiguration = .compact,
+        modelTagCandidatesProvider: (() -> [AgentModelTagCandidate])? = nil,
         onFileTagCommitted: ((MentionSuggestion) -> Void)?,
         slashSkillSuggestionsProvider: ((String) async -> [MentionSuggestion])?
     ) -> ResizableTextFieldFeatures {
@@ -313,6 +315,7 @@ struct ResizableTextFieldFeatures {
             fileTagLookupContextIdentity: fileTagLookupContextIdentity,
             fileTagLookupContextProvider: fileTagLookupContextProvider,
             fileTagPickerConfiguration: fileMentionPickerConfiguration,
+            modelTagCandidatesProvider: modelTagCandidatesProvider,
             onFileTagCommitted: onFileTagCommitted,
             enableSlashSkillOverlay: true,
             slashSkillSuggestionsProvider: slashSkillSuggestionsProvider
@@ -464,10 +467,7 @@ struct ResizableTextField: View {
         presetIndex(forVisibleLineFragmentCount: lineFragmentCount, preset: .normal)
     }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @FocusState private var isFocused: Bool
     @State private var currentHeightPresetIndex: Int = 0
@@ -555,10 +555,7 @@ struct CustomTextField: NSViewRepresentable {
     /// Callback for height changes
     var onHeightChange: (CGFloat) -> Void = { _ in }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     static func shouldApplyTextSynchronization(
         isFirstResponder: Bool,
@@ -641,7 +638,8 @@ struct CustomTextField: NSViewRepresentable {
             selectionCoordinator: features.fileTagSelectionCoordinator,
             lookupContextIdentity: features.fileTagLookupContextIdentity,
             lookupContextProvider: features.fileTagLookupContextProvider,
-            configuration: features.fileTagPickerConfiguration
+            configuration: features.fileTagPickerConfiguration,
+            modelCandidatesProvider: features.modelTagCandidatesProvider
         )
         context.coordinator.configureSlashSkillSupport(
             textView: textView,
@@ -696,7 +694,8 @@ struct CustomTextField: NSViewRepresentable {
             selectionCoordinator: features.fileTagSelectionCoordinator,
             lookupContextIdentity: features.fileTagLookupContextIdentity,
             lookupContextProvider: features.fileTagLookupContextProvider,
-            configuration: features.fileTagPickerConfiguration
+            configuration: features.fileTagPickerConfiguration,
+            modelCandidatesProvider: features.modelTagCandidatesProvider
         )
         context.coordinator.configureSlashSkillSupport(
             textView: textView,
@@ -1203,7 +1202,8 @@ struct CustomTextField: NSViewRepresentable {
             selectionCoordinator: WorkspaceSelectionCoordinator?,
             lookupContextIdentity: AnyHashable?,
             lookupContextProvider: (() async -> WorkspaceLookupContext)?,
-            configuration: FileMentionPickerConfiguration
+            configuration: FileMentionPickerConfiguration,
+            modelCandidatesProvider: (() -> [AgentModelTagCandidate])?
         ) {
             fileTagHelper.configure(
                 textView: textView,
@@ -1213,7 +1213,8 @@ struct CustomTextField: NSViewRepresentable {
                 selectionCoordinator: selectionCoordinator,
                 lookupContextIdentity: lookupContextIdentity,
                 lookupContextProvider: lookupContextProvider,
-                configuration: configuration
+                configuration: configuration,
+                modelCandidatesProvider: modelCandidatesProvider
             )
         }
 

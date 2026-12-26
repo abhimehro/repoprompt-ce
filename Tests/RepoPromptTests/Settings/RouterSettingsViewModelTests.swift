@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -160,12 +161,57 @@ final class RouterSettingsViewModelTests: XCTestCase {
         await fulfillment(of: [changedProvidersRefresh], timeout: 1)
     }
 
+    @MainActor
+    private final class InvalidationObservation {
+        private var track: (@MainActor () -> Void)?
+        private var onChange: (@MainActor () -> Void)?
+
+        init(_ track: @escaping @MainActor () -> Void, onChange: @escaping @MainActor () -> Void) {
+            self.track = track
+            self.onChange = onChange
+            arm()
+        }
+
+        func cancel() {
+            track = nil
+            onChange = nil
+        }
+
+        private func arm() {
+            guard let track else { return }
+            withObservationTracking {
+                track()
+            } onChange: { [weak self] in
+                // All writes are on the main actor. Re-arm before the next synchronous edit.
+                MainActor.assumeIsolated {
+                    self?.onChange?()
+                    self?.arm()
+                }
+            }
+        }
+    }
+
+    func testCancellingObservationReleasesDraftWithoutAnotherEdit() {
+        weak var observedDraft: RouterSecretDraftState?
+        let observation: InvalidationObservation
+        do {
+            let draft = RouterSecretDraftState()
+            observedDraft = draft
+            observation = InvalidationObservation({ _ = draft.value }) {
+                XCTFail("No draft changes expected")
+            }
+        }
+
+        observation.cancel()
+        XCTAssertNil(observedDraft)
+    }
+
     func testRuntimePublicationsForwardOnlyChangedSnapshots() async throws {
         let controller = StreamingSettingsController(initial: .ready(generation: 1, policyVersion: "v1"))
         let fixture = try makeFixture(settingsController: controller)
         var forwardedChanges = 0
         var nextPublicationExpectation: XCTestExpectation?
-        let observation = fixture.viewModel.objectWillChange.sink {
+        let observation = InvalidationObservation({ _ = fixture.viewModel.readiness }) {
             forwardedChanges += 1
             nextPublicationExpectation?.fulfill()
             nextPublicationExpectation = nil
@@ -175,9 +221,11 @@ final class RouterSettingsViewModelTests: XCTestCase {
         await drainMainRunLoop()
         forwardedChanges = 0
 
-        fixture.runtime.objectWillChange.send()
-        await drainMainRunLoop()
-        XCTAssertEqual(forwardedChanges, 0)
+        #if DEBUG
+            fixture.runtime.sendReadinessChangeForTesting()
+            await drainMainRunLoop()
+            XCTAssertEqual(forwardedChanges, 0)
+        #endif
 
         await controller.waitUntilObserved()
         let readinessChanged = expectation(description: "Changed runtime readiness forwarded")
@@ -458,9 +506,15 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let callCount = await controller.callCount()
         XCTAssertEqual(callCount, 1)
         XCTAssertTrue(fixture.viewModel.isPerformingBackendOperation)
+        var operationChanges = 0
+        let observation = InvalidationObservation({ _ = fixture.viewModel.isPerformingBackendOperation }) {
+            operationChanges += 1
+        }
         await controller.complete()
         let oldResult = await old.value
+        observation.cancel()
         XCTAssertFalse(oldResult)
+        XCTAssertEqual(operationChanges, 1)
         XCTAssertFalse(fixture.viewModel.isPerformingBackendOperation)
         XCTAssertEqual(fixture.viewModel.backendOperationFeedback(for: .jev), .idle)
 
@@ -486,9 +540,13 @@ final class RouterSettingsViewModelTests: XCTestCase {
         var editedDraftNotifications = 0
         var siblingDraftNotifications = 0
         let observers = [
-            state.objectWillChange.sink { parentNotifications += 1 },
-            editedDraft.objectWillChange.sink { editedDraftNotifications += 1 },
-            siblingDraft.objectWillChange.sink { siblingDraftNotifications += 1 }
+            InvalidationObservation({
+                _ = state.isServiceExpanded(.jev)
+                _ = state.expandedDisclosureIDs
+                _ = state.configureRequest
+            }) { parentNotifications += 1 },
+            InvalidationObservation({ _ = editedDraft.value }) { editedDraftNotifications += 1 },
+            InvalidationObservation({ _ = siblingDraft.value }) { siblingDraftNotifications += 1 }
         ]
         defer { observers.forEach { $0.cancel() } }
 
@@ -602,10 +660,16 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let state = RouterSettingsViewState()
         var sharedStatePublications = 0
         var openAIExpansionPublications = 0
-        let sharedStateObservation = state.objectWillChange.sink {
+        let sharedStateObservation = InvalidationObservation({
+            _ = state.isServiceExpanded(.jev)
+            _ = state.expandedDisclosureIDs
+            _ = state.configureRequest
+        }) {
             sharedStatePublications += 1
         }
-        let openAIExpansionObservation = state.openAIServiceExpansion.objectWillChange.sink {
+        let openAIExpansionObservation = InvalidationObservation({
+            _ = state.openAIServiceExpansion.isExpanded
+        }) {
             openAIExpansionPublications += 1
         }
         defer {
@@ -634,10 +698,16 @@ final class RouterSettingsViewModelTests: XCTestCase {
         let state = RouterSettingsViewState()
         var sharedStatePublications = 0
         var openAIExpansionPublications = 0
-        let sharedStateObservation = state.objectWillChange.sink {
+        let sharedStateObservation = InvalidationObservation({
+            _ = state.isServiceExpanded(.jev)
+            _ = state.expandedDisclosureIDs
+            _ = state.configureRequest
+        }) {
             sharedStatePublications += 1
         }
-        let openAIExpansionObservation = state.openAIServiceExpansion.objectWillChange.sink {
+        let openAIExpansionObservation = InvalidationObservation({
+            _ = state.openAIServiceExpansion.isExpanded
+        }) {
             openAIExpansionPublications += 1
         }
         defer {
@@ -659,7 +729,9 @@ final class RouterSettingsViewModelTests: XCTestCase {
         state.setSecretDraft("openai-key", for: .openAIDecisions)
         let draft = state.secretDraftSnapshot(for: .openAIDecisions)
         var openAIExpansionPublications = 0
-        let openAIExpansionObservation = state.openAIServiceExpansion.objectWillChange.sink {
+        let openAIExpansionObservation = InvalidationObservation({
+            _ = state.openAIServiceExpansion.isExpanded
+        }) {
             openAIExpansionPublications += 1
         }
         defer { openAIExpansionObservation.cancel() }
@@ -1415,6 +1487,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
             keyManager: keyManager,
             loadStoredDataOnInit: false,
             antigravityRuntimeInstalledProvider: { directlyConnectedProviders.contains(.antigravity) },
+            antigravityCLIInstalledProvider: { false },
             devinRuntimeInstalledProvider: { directlyConnectedProviders.contains(.devin) }
         )
         api.isClaudeCodeConnected = directlyConnectedProviders.contains(.claudeCode)
@@ -1423,6 +1496,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
         api.isCursorConnected = directlyConnectedProviders.contains(.cursor)
         api.isGrokBuildConnected = directlyConnectedProviders.contains(.grokBuild)
         api.refreshDirectConnectedCLIProviders()
+        api.refreshAgentAvailability()
         if let verifiedProviders {
             api.test_completeContextBuilderProviderValidation(verifiedProviders: verifiedProviders)
         }
@@ -1864,5 +1938,81 @@ final class SettingsWindowScrollingFixture {
 
     private enum ScrollLayoutFailure: Error {
         case timedOut
+    }
+}
+
+@MainActor
+final class WindowRouterPresentationTests: XCTestCase {
+    func testRouterIsCreatedOnlyForTheWindowThatOpensSettings() async {
+        let first = WindowState(windowStatesManager: .shared)
+        let second = WindowState(windowStatesManager: .shared)
+        first.apiSettingsViewModel.setAvailableCodexModels([])
+        XCTAssertEqual(first.$routerSettingsViewModel.presentationCount, 0)
+        XCTAssertEqual(second.$routerSettingsViewModel.presentationCount, 0)
+        let presenter = first.routerSettingsViewModel
+        await presenter.refresh()
+        XCTAssertTrue(first.routerSettingsViewModel === presenter)
+        XCTAssertEqual(first.$routerSettingsViewModel.presentationCount, 1)
+        first.beginClose(preservingOversightIntent: false)
+        second.beginClose(preservingOversightIntent: false)
+        await first.tearDown()
+        await second.tearDown()
+        XCTAssertEqual(second.$routerSettingsViewModel.presentationCount, 0)
+    }
+
+    private func makeStore() throws -> (store: GlobalSettingsStore, file: GlobalSettingsFileStore) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let suite = "RouterSettings.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let fileStore = GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json"))
+        try fileStore.save(GlobalSettingsDocument(scalarPreferences: .init(modelRouter: .init(enabled: false, selectedBackendRawValue: nil))))
+        return (GlobalSettingsStore(defaults: defaults, fileStore: fileStore), fileStore)
+    }
+
+    func testBundledRuntimeSelectsDefaultBeforePresentation() async throws {
+        let (store, file) = try makeStore()
+        XCTAssertNil(store.modelRouterConfiguration().selectedBackendRawValue)
+        let runtime = AgentTaskRouterRuntime(
+            secureKeys: SecureKeysService(secureStorage: TestSecureStorageBackend()),
+            settingsStore: store
+        )
+        XCTAssertEqual(store.modelRouterConfiguration().selectedBackendRawValue, DecisionServiceID.jev.rawValue)
+
+        try file.save(GlobalSettingsDocument(scalarPreferences: .init(modelRouter: .init(enabled: false, selectedBackendRawValue: nil))))
+        XCTAssertTrue(store.reloadFromDisk())
+        await runtime.reconcileDemand(waitForBootstrap: false)
+        XCTAssertEqual(store.modelRouterConfiguration().selectedBackendRawValue, DecisionServiceID.jev.rawValue)
+
+        try file.save(GlobalSettingsDocument(scalarPreferences: .init(modelRouter: .init(enabled: false, selectedBackendRawValue: "future"))))
+        XCTAssertTrue(store.reloadFromDisk())
+        await runtime.reconcileDemand(waitForBootstrap: false)
+        XCTAssertEqual(store.modelRouterConfiguration().selectedBackendRawValue, "future")
+        await runtime.teardown()
+    }
+
+    func testDeferredFactoryUsesInjectedRuntimeAndSettings() async throws {
+        let store = try makeStore().store
+        let backend = AgentRepromptDecisionBackend()
+        let runtime = try AgentTaskRouterRuntime(registrations: [.init(service: backend, configuration: nil)], demandSource: store)
+        let composition = WindowStateCompositionFactory.make(
+            windowID: -1918,
+            sharedMCPService: WindowState.sharedMCPService,
+            settingsStore: store,
+            keyManager: KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false,
+            modelRouterRuntime: runtime
+        )
+        XCTAssertNil(store.modelRouterConfiguration().selectedBackendRawValue)
+        let presenter = composition.makeRouterSettingsViewModel()
+        await presenter.refresh()
+        XCTAssertEqual(presenter.serviceRows.map(\.displayName), [backend.displayName])
+        XCTAssertEqual(store.modelRouterConfiguration().selectedBackendRawValue, backend.id.rawValue)
+        composition.apiSettingsViewModel.prepareForWindowClose()
+        await composition.agentModeViewModel.test_retireAndCancelFixture()
+        await runtime.teardown()
     }
 }

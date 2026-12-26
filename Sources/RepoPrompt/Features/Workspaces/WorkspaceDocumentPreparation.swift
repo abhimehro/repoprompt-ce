@@ -13,6 +13,11 @@ private enum DomainWorkspaceModelEncoder {
 /// App-model encoding and its lossless-recovery verdict belong to workspace preparation, not
 /// the generic domain authority transport. These synchronous helpers also serve digest receipts.
 extension DomainWorkspaceAuthorityClient {
+    /// Session hosts share the catalog's bounded decode cache and serialized codec work.
+    var documentPreparation: WorkspaceDocumentPreparation {
+        WorkspaceFileDecodeCache.shared.documentPreparation
+    }
+
     /// The exact digest used by document submission, shared with presentation write receipts.
     static func documentDigest(for workspace: WorkspaceModel) throws -> String {
         try DomainContentDigest.sha256(DomainWorkspaceModelEncoder.encode(workspace))
@@ -35,6 +40,7 @@ extension DomainWorkspaceAuthorityClient {
 actor WorkspaceDocumentPreparation {
     struct Catalog {
         let models: [UUID: WorkspaceModel]
+        let decodedByteCosts: [UUID: Int]
         let failedIDs: Set<UUID>
         let wasOnMainThread: Bool
     }
@@ -47,6 +53,20 @@ actor WorkspaceDocumentPreparation {
 
     init(decodeMutex: AsyncMutex = AsyncMutex()) {
         self.decodeMutex = decodeMutex
+    }
+
+    nonisolated static func decodeRecordBytes(_ record: DomainWorkspaceSnapshot) throws -> WorkspaceModel {
+        let model = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+            documentBytes: record.document.documentBytes,
+            fileURL: record.document.fileURL,
+            knownDigest: record.document.contentDigest
+        )
+        guard model.id == record.document.workspaceID else {
+            throw NSError(domain: "WorkspaceChooserCatalog", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Decoded workspace identity does not match authoritative record identity."
+            ])
+        }
+        return model
     }
 
     func decode(_ records: [DomainWorkspaceSnapshot]) async throws -> Catalog {
@@ -67,7 +87,7 @@ actor WorkspaceDocumentPreparation {
             for record in records {
                 try Task.checkCancellation()
                 do {
-                    models[record.document.workspaceID] = try WorkspaceManagerViewModel.decodeDomainWorkspaceCatalogRecordBytes(record)
+                    models[record.document.workspaceID] = try Self.decodeRecordBytes(record)
                 } catch {
                     failedIDs.insert(record.document.workspaceID)
                 }
@@ -92,7 +112,7 @@ actor WorkspaceDocumentPreparation {
                             try Task.checkCancellation()
                             let record = records[index]
                             do {
-                                let decoded = try WorkspaceManagerViewModel.decodeDomainWorkspaceCatalogRecordBytes(record)
+                                let decoded = try Self.decodeRecordBytes(record)
                                 localModels.append((index, decoded))
                             } catch {
                                 localFailed.append(record.document.workspaceID)
@@ -116,6 +136,19 @@ actor WorkspaceDocumentPreparation {
                 }
             }
         }
+        // Estimate retained memory here. The main actor only publishes the prepared batch
+        // and updates the bounded LRU, without walking the selections in each tab again.
+        var costs: [UUID: Int] = [:]
+        costs.reserveCapacity(models.count)
+        for record in records {
+            try Task.checkCancellation()
+            let id = record.document.workspaceID
+            guard let model = models[id] else { continue }
+            costs[id] = WorkspaceFileDecodeCache.estimatedDecodedHeapBytes(
+                for: model,
+                inputByteCount: record.document.documentBytes.count
+            )
+        }
         try Task.checkCancellation()
         let isMainThread = Self.currentIsMainThread()
         #if DEBUG
@@ -126,7 +159,61 @@ actor WorkspaceDocumentPreparation {
                 "onMainThread": String(isMainThread)
             ])
         #endif
-        return Catalog(models: models, failedIDs: failedIDs, wasOnMainThread: isMainThread)
+        return Catalog(models: models, decodedByteCosts: costs, failedIDs: failedIDs, wasOnMainThread: isMainThread)
+    }
+
+    /// Decodes an entire workspace catalog off the main thread, throwing the exact error of the
+    /// first unreadable record so all-or-nothing reconciliation paths never decode on `@MainActor`.
+    func decodeAllOrThrow(_ records: [DomainWorkspaceSnapshot]) async throws -> (models: [WorkspaceModel], wasOnMainThread: Bool) {
+        try await decodeMutex.withLock {
+            // Preserve input order and error identity even for a repeated ID. The
+            // partial catalog path intentionally collapses records by ID.
+            let models = try records.map { record in
+                try Task.checkCancellation()
+                return try Self.decodeRecordBytes(record)
+            }
+            try Task.checkCancellation()
+            return (models, Self.currentIsMainThread())
+        }
+    }
+
+    /// Every agent-session save re-reads its canonical workspace. Resolving that here keeps a
+    /// large document's decode off the main actor, which MCP dispatch also needs, and an unchanged
+    /// document is answered by the digest cache. This is a read: it never writes a recovery copy.
+    func sessionWorkspace(from document: DomainWorkspaceDocument) throws -> WorkspaceModel {
+        let workspace = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+            documentBytes: document.documentBytes, fileURL: document.fileURL,
+            knownDigest: document.contentDigest, preserveUnreadableDocument: false
+        )
+        guard workspace.id == document.workspaceID else { throw CocoaError(.fileReadCorruptFile) }
+        return workspace
+    }
+
+    /// First send writes the full model, including when rebasing on another editor's
+    /// changes. Never publish a projection that normalized an existing tab away.
+    func workspaceForAgentCreation(from document: DomainWorkspaceDocument) throws -> WorkspaceModel {
+        try Task.checkCancellation()
+        let workspace = try sessionWorkspace(from: document)
+        guard !workspace.composeTabsDecodeWasLossy, !workspace.discardedOverlappingStashDuringDecode else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return workspace
+    }
+
+    /// The session may have been named while the provider was preparing a reply.
+    /// Check the exact document that will be patched, on the same actor as first send.
+    func namingDefaultAgentTab(
+        _ name: String, in document: DomainWorkspaceDocument, tabID: UUID, sessionID: UUID
+    ) throws -> DomainWorkspaceDocument? {
+        try Task.checkCancellation()
+        let workspace = try sessionWorkspace(from: document)
+        guard !workspace.composeTabsDecodeWasLossy,
+              let tab = workspace.composeTabs.first(where: { $0.id == tabID }),
+              tab.activeAgentSessionID == sessionID
+        else { throw DomainWorkspaceDocumentError.invalidContext(tabID) }
+        guard tab.hasDefaultName, tab.name != name else { return nil }
+        try Task.checkCancellation()
+        return try document.patchingAgentTabName(name, contextID: tabID, sessionID: sessionID, modified: Date())
     }
 
     func document(for workspace: WorkspaceModel, fileURL: URL) throws -> DomainWorkspaceDocument {

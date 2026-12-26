@@ -1,12 +1,14 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 
 @MainActor
-final class RouterSettingsViewModel: ObservableObject {
+@Observable
+final class RouterSettingsViewModel {
     enum BackendOperationFeedback: Equatable {
         case idle
         case running(String)
@@ -83,9 +85,10 @@ final class RouterSettingsViewModel: ObservableObject {
         let actionKind: DecisionServiceSettingsCredentialActionKind
     }
 
-    @Published private(set) var serviceRows: [ServiceRow] = []
-    @Published private var credentialStatesByID: [DecisionServiceID: ServiceState] = [:]
+    private(set) var serviceRows: [ServiceRow] = []
+    private var credentialStatesByID: [DecisionServiceID: ServiceState] = [:]
     var serviceStatesByID: [DecisionServiceID: ServiceState] {
+        _ = lastForwardedReadinessByID
         let readinessByID = runtime.decisionServiceReadinessByID
         return Dictionary(uniqueKeysWithValues: serviceRows.map { row in
             (
@@ -99,12 +102,12 @@ final class RouterSettingsViewModel: ObservableObject {
         })
     }
 
-    @Published private(set) var configuration: AgentTaskRouterConfiguration
-    @Published private(set) var autoEffortConfiguration: AutoEffortConfiguration
-    @Published private(set) var autoWorkflowConfiguration: AutoWorkflowConfiguration
-    @Published private(set) var targetPreviews: [TargetPreview] = []
-    @Published private(set) var unavailableTargetPreviews: [UnavailableTargetPreview] = []
-    @Published private(set) var policyCanBuildCandidates = false
+    private(set) var configuration: AgentTaskRouterConfiguration
+    private(set) var autoEffortConfiguration: AutoEffortConfiguration
+    private(set) var autoWorkflowConfiguration: AutoWorkflowConfiguration
+    private(set) var targetPreviews: [TargetPreview] = []
+    private(set) var unavailableTargetPreviews: [UnavailableTargetPreview] = []
+    private(set) var policyCanBuildCandidates = false
 
     private let settingsStore: GlobalSettingsStore
     private let runtime: AgentTaskRouterRuntime
@@ -113,21 +116,21 @@ final class RouterSettingsViewModel: ObservableObject {
     private let targetPreviewBuilder: @MainActor (AgentModelCatalog.AvailabilityContext) throws -> [TargetPreview]
     private let unavailableTargetPreviewBuilder: @MainActor (AgentModelCatalog.AvailabilityContext) -> [UnavailableTargetPreview]
     private let refreshCompletionObserver: (@MainActor (AgentTaskRouterConfiguration) -> Void)?
-    private weak var workspaceManager: WorkspaceManagerViewModel?
+    @ObservationIgnored private weak var workspaceManager: WorkspaceManagerViewModel?
     private struct VerifiedProviderValidationSnapshot: Equatable {
         let providers: Set<AgentProviderKind>
         let isValidationComplete: Bool
     }
 
-    private var lastObservedRouterConfiguration: AgentTaskRouterConfiguration
-    private var lastObservedAutoEffortConfiguration: AutoEffortConfiguration
-    private var lastObservedAutoWorkflowConfiguration: AutoWorkflowConfiguration
+    @ObservationIgnored private var lastObservedRouterConfiguration: AgentTaskRouterConfiguration
+    @ObservationIgnored private var lastObservedAutoEffortConfiguration: AutoEffortConfiguration
+    @ObservationIgnored private var lastObservedAutoWorkflowConfiguration: AutoWorkflowConfiguration
     private var lastForwardedReadinessByID: [DecisionServiceID: DecisionReadiness]
-    private var targetPreviewAvailability: AgentModelCatalog.AvailabilityContext?
-    private var refreshTask: Task<Void, Never>?
-    private var refreshRequested = false
+    @ObservationIgnored private var targetPreviewAvailability: AgentModelCatalog.AvailabilityContext?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshRequested = false
     private var activeCredentialOperation: ActiveCredentialOperation?
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     init(
         settingsStore: GlobalSettingsStore,
@@ -160,41 +163,37 @@ final class RouterSettingsViewModel: ObservableObject {
         lastObservedAutoEffortConfiguration = initialAutoEffortConfiguration
         lastObservedAutoWorkflowConfiguration = settingsStore.autoWorkflowConfiguration()
         lastForwardedReadinessByID = runtime.decisionServiceReadinessByID
-        settingsStore.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.settingsStoreDidChange() }
-            .store(in: &cancellables)
-        runtime.objectWillChange
+        let settingsObservation = settingsStore.observeChanges { [weak self] _ in
+            RunLoop.main.perform { MainActor.assumeIsolated { self?.settingsStoreDidChange() } }
+        }
+        AnyCancellable { settingsObservation.cancel() }.store(in: &cancellables)
+        runtime.readinessChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.forwardReadinessChangeIfNeeded() }
             .store(in: &cancellables)
-        apiSettingsViewModel.$directConnectedCLIProviders
+        apiSettingsViewModel.events.directConnectedCLIProvidersChanges
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.scheduleRefresh() }
             .store(in: &cancellables)
-        apiSettingsViewModel.$agentAvailability
+        apiSettingsViewModel.events.agentAvailabilityChanges
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.scheduleRefresh() }
             .store(in: &cancellables)
-        apiSettingsViewModel.$availableCodexModels
-            .dropFirst()
+        apiSettingsViewModel.events.availableCodexModelsChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in _ = self?.agentExecutionCatalogDidChange() }
             .store(in: &cancellables)
-        Publishers.CombineLatest(
-            apiSettingsViewModel.$contextBuilderVerifiedCLIProviders,
-            apiSettingsViewModel.$isContextBuilderProviderValidationComplete
-        )
-        .map { providers, isComplete in
-            VerifiedProviderValidationSnapshot(providers: providers, isValidationComplete: isComplete)
-        }
-        .removeDuplicates()
-        .receive(on: RunLoop.main)
-        .sink { [weak self] _ in self?.scheduleRefresh() }
-        .store(in: &cancellables)
-        workspaceManager.$activeWorkspaceID
+        apiSettingsViewModel.events.contextBuilderProviderValidationChanges
+            .map { providers, isComplete in
+                VerifiedProviderValidationSnapshot(providers: providers, isValidationComplete: isComplete)
+            }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleRefresh() }
+            .store(in: &cancellables)
+        workspaceManager.events.activeWorkspaceIDChanges
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.scheduleRefresh() }
@@ -223,6 +222,7 @@ final class RouterSettingsViewModel: ObservableObject {
     }
 
     var autoEffortReadiness: DecisionReadiness {
+        _ = lastForwardedReadinessByID
         if let id = selectedAutoEffortBackendID,
            autoEffortBackendOptions.contains(where: { $0.id == id }),
            let readiness = runtime.backendReadiness(id)
@@ -234,6 +234,7 @@ final class RouterSettingsViewModel: ObservableObject {
     }
 
     var readiness: DecisionReadiness {
+        _ = lastForwardedReadinessByID
         if let selectedBackendID, let readiness = runtime.backendReadiness(selectedBackendID) {
             return readiness
         }
@@ -255,6 +256,7 @@ final class RouterSettingsViewModel: ObservableObject {
     }
 
     var autoWorkflowReadiness: DecisionReadiness {
+        _ = lastForwardedReadinessByID
         guard let id = autoWorkflowConfiguration.selectedBackendID,
               serviceRows.contains(where: { $0.id == id && $0.isAutoWorkflowEligible }),
               let readiness = runtime.backendReadiness(id)
@@ -290,7 +292,8 @@ final class RouterSettingsViewModel: ObservableObject {
     }
 
     func serviceState(for backendID: DecisionServiceID) -> ServiceState? {
-        Self.serviceState(
+        _ = lastForwardedReadinessByID
+        return Self.serviceState(
             for: backendID,
             in: serviceRows,
             readinessForID: runtime.backendReadiness,
@@ -413,7 +416,6 @@ final class RouterSettingsViewModel: ObservableObject {
         }
         defer {
             if activeCredentialOperation?.token == token {
-                objectWillChange.send()
                 activeCredentialOperation = nil
                 updateServiceState(backendID) { state in
                     guard state.operationToken == token else { return }
@@ -626,7 +628,6 @@ final class RouterSettingsViewModel: ObservableObject {
         let current = runtime.decisionServiceReadinessByID
         guard current != lastForwardedReadinessByID else { return }
         lastForwardedReadinessByID = current
-        objectWillChange.send()
     }
 
     @discardableResult

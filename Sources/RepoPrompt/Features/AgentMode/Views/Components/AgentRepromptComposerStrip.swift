@@ -5,7 +5,7 @@ import SwiftUI
 /// Inline composer status only; the existing composer is the sole editable text authority.
 struct AgentRepromptComposerStrip: View {
     let viewModel: AgentModeViewModel
-    @ObservedObject var store: AgentRepromptUIStore
+    let store: AgentRepromptUIStore
     let tabID: UUID?
     var onUndo: ((UUID) -> Void)?
     var onSendOriginal: ((UUID) -> Void)?
@@ -14,7 +14,7 @@ struct AgentRepromptComposerStrip: View {
     @State private var confirmingReplacement = false
     @State private var confirmingOriginal = false
     /// Live assignments: both commands are user-configurable composer-local bindings.
-    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+    private let shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     private var sendOriginalKey: String {
         shortcutDisplay.localLabel(for: .repromptSendOriginal)
@@ -192,7 +192,7 @@ struct AgentRepromptShortcutLabel: View {
 /// Transient presentation, deliberately outside AgentChatItem/provider history and runtime ask_user.
 struct AgentRepromptQuestionsView: View {
     let viewModel: AgentModeViewModel
-    @ObservedObject var store: AgentRepromptUIStore
+    let store: AgentRepromptUIStore
     let tabID: UUID?
     var onReturnToComposer: () -> Void = {}
     @State private var contentHeight: CGFloat = 80

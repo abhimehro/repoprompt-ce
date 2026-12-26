@@ -70,113 +70,15 @@ package enum AgentTranscriptIO {
         policy: AgentTranscriptImportPolicy = .canonical,
         compact: Bool = true,
         protection: AgentTranscriptProjectionProtection = .none,
-        quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:],
         includeSummaries: Bool = true
     ) -> AgentTranscript {
         let transcript = importLegacyItems(
             filteredLegacyItems(items, policy: policy),
             terminalState: terminalState,
             nextSequenceIndex: nextSequenceIndex,
-            quietLocalBaselines: quietLocalBaselines,
             includeSummaries: includeSummaries
         )
         return compact ? AgentTranscriptCompactor.compact(transcript, protection: protection) : transcript
-    }
-
-    /// Stage only the current final source unit, before any grouping/counting/anchor work.
-    /// The returned value is display input only; the caller retains the canonical transcript.
-    package static func stagingQuietCandidate(
-        _ candidate: AgentRunQuietDisplayCandidate?, in transcript: AgentTranscript
-    ) -> AgentTranscript {
-        guard let candidate, let index = transcript.turns.indices.last,
-              transcript.turns[index].id == candidate.turnID,
-              transcript.turns[index].retentionTier == .full else { return transcript }
-        var local = transcript
-        for spanIndex in local.turns[index].responseSpans.indices {
-            local.turns[index].responseSpans[spanIndex].activities.removeAll {
-                $0.sequenceIndex >= candidate.startKey && ($0.itemKind != .system || $0.id == candidate.wakeID)
-            }
-            local.turns[index].responseSpans[spanIndex].fullRenderGroupedHistoryCache = nil
-        }
-        local.turns[index].summary = candidate.local.summary
-        local.turns[index].quietLocal = candidate.local
-        local.turns[index].conclusionActivityID = candidate.local.conclusionActivityID
-        local.turns[index].completedAt = candidate.local.completedAt
-        local.turns[index].terminalState = .completed
-        return local
-    }
-
-    /// A shallow view at the existing projection boundary. Activities stay canonical; the
-    /// leaf/descriptor passes exclude certified members while doing their normal work.
-    static func quietLocalProjectionTurn(_ turn: AgentTranscriptTurn) -> AgentTranscriptTurn {
-        guard let baseline = turn.quietLocal else { return turn }
-        // Retention keeps the canonical conclusion. If it differs from the local anchor,
-        // its own certificate must still be present; damaged metadata cannot hide that row.
-        // Full source is handled in the existing leaf passes, without another history scan.
-        var retainedConclusionIsCertified = turn.retentionTier == .full || turn.conclusionActivityID == nil
-            || turn.conclusionActivityID == baseline.conclusionActivityID
-        var localConclusionIsRenderable = turn.retentionTier == .full || baseline.conclusionActivityID == nil
-            || AgentDisplayableText.hasDisplayableBody(baseline.summary?.conclusionText ?? "")
-            || AgentDisplayableText.hasDisplayableBody(baseline.summary?.compactConclusionText ?? "")
-        // Use the same retained-activity inspection for both the canonical witness and
-        // an ordinary conclusion whose text is still retained. Full turns do not scan.
-        if !retainedConclusionIsCertified || !localConclusionIsRenderable {
-            activityInspection: for span in turn.responseSpans {
-                for activity in span.activities {
-                    if activity.id == turn.conclusionActivityID, activity.quietCheckInWakeID != nil {
-                        retainedConclusionIsCertified = true
-                    }
-                    if activity.id == baseline.conclusionActivityID, AgentDisplayableText.hasDisplayableBody(activity.text) {
-                        localConclusionIsRenderable = true
-                    }
-                    if retainedConclusionIsCertified, localConclusionIsRenderable {
-                        break activityInspection
-                    }
-                }
-            }
-        }
-        let complete = retainedConclusionIsCertified && localConclusionIsRenderable && baseline.completedAt != nil && (
-            turn.retentionTier == .full ||
-                (baseline.summary != nil && (turn.retentionTier == .archived || turn.responseSpans.allSatisfy { $0.quietLocal != nil }))
-        )
-        guard complete else {
-            var ordinary = turn
-            ordinary.quietLocal = nil
-            return ordinary
-        }
-        var local = turn
-        // Saved certification excludes the canonical quiet conclusion even while a
-        // successor is active or not yet qualified. Do not complete that active turn.
-        local.conclusionActivityID = baseline.conclusionActivityID
-        if turn.isCompleted {
-            local.completedAt = baseline.completedAt
-        }
-        local.summary = baseline.summary
-        return local
-    }
-
-    #if DEBUG
-        /// Inject only the already-established ordinary baseline. No classification/lifecycle is faked.
-        package static func test_installQuietLocalBaseline(
-            _ ordinaryTurn: AgentTranscriptTurn, in transcript: inout AgentTranscript
-        ) {
-            guard let index = transcript.turns.firstIndex(where: { $0.id == ordinaryTurn.id }) else {
-                preconditionFailure("The exact ordinary turn must still be retained")
-            }
-            transcript.turns[index].quietLocal = AgentTranscriptQuietLocalTurn(
-                summary: nil,
-                conclusionActivityID: ordinaryTurn.conclusionActivityID,
-                completedAt: ordinaryTurn.completedAt
-            )
-        }
-    #endif
-
-    static func quietLocalBaselines(in transcript: AgentTranscript) -> [UUID: AgentTranscriptQuietLocalTurn] {
-        Dictionary(transcript.turns.compactMap { turn in
-            guard turn.retentionTier == .full, let baseline = turn.quietLocal,
-                  baseline.completedAt != nil else { return nil }
-            return (turn.id, baseline)
-        }, uniquingKeysWith: { _, _ in AgentTranscriptQuietLocalTurn(summary: nil, conclusionActivityID: nil, completedAt: nil) })
     }
 
     package static func runtimeNormalizedTranscript(
@@ -399,7 +301,7 @@ package enum AgentTranscriptIO {
             var usedIncrementalFinalTurnUpdate = false
         #endif
         let existingWorkingTranscript = workingDetailTranscript(from: existingTranscript)
-        let rebuiltWorkingTranscript: AgentTranscript
+        var rebuiltWorkingTranscript: AgentTranscript
         if let earliestChangedIndex,
            !workingItems.isEmpty,
            let incrementallyUpdatedTranscript = incrementallyUpdatedTranscriptForFinalTurn(
@@ -423,9 +325,9 @@ package enum AgentTranscriptIO {
                 nextSequenceIndex: nextSequenceIndex,
                 policy: policy,
                 compact: false,
-                protection: protection,
-                quietLocalBaselines: quietLocalBaselines(in: existingWorkingTranscript)
+                protection: protection
             )
+            restoreSettledOutcomes(from: existingWorkingTranscript, in: &rebuiltWorkingTranscript)
         }
         var mergedTranscript = transcriptByReplacingWorkingTurns(
             in: existingTranscript,
@@ -475,6 +377,39 @@ package enum AgentTranscriptIO {
             }
         #endif
         return (compacted, preservedFrozenPrefixTurnCount)
+    }
+
+    /// Import closes earlier turns without a run outcome. Match by request identity,
+    /// never by position, since retention can change the prefix.
+    private static func restoreSettledOutcomes(from existing: AgentTranscript, in rebuilt: inout AgentTranscript) {
+        let prior = Dictionary(existing.turns.indices.map { (existing.turns[$0].id, $0) }, uniquingKeysWith: { _, newest in newest })
+        let last = rebuilt.turns.indices.last
+        for index in rebuilt.turns.indices {
+            guard let oldIndex = prior[rebuilt.turns[index].id] else { continue }
+            let old = existing.turns[oldIndex]
+            if index != last, let state = old.terminalState, !state.isActive, state != .idle {
+                rebuilt.turns[index].terminalState = state
+            }
+            if index == last {
+                preserveRequestReply(from: old, in: &rebuilt.turns[index])
+            } else {
+                rebuilt.turns[index].recordedRequestReply = old.recordedRequestReply
+            }
+        }
+    }
+
+    /// A compact or periodic wake can finish, fail, or even add another assistant
+    /// message without a new request. Keep the live lifecycle for that run. A user
+    /// row with only host notices may still be waiting for startup.
+    private static func preserveRequestReply(from previous: AgentTranscriptTurn, in turn: inout AgentTranscriptTurn) {
+        guard let request = turn.request, request.id == previous.request?.id else { return }
+        if let recorded = previous.recordedRequestReply {
+            turn.recordedRequestReply = recorded
+        } else if let reply = previous.settledRequestReply, turn.settledRequestReply != reply,
+                  previous.responseSpans.contains(where: { span in span.activities.contains { $0.itemKind != .system } })
+        {
+            turn.recordedRequestReply = reply
+        }
     }
 
     package static func validatedReusableFrozenPrefixTurnCount(in transcript: AgentTranscript) -> Int? {
@@ -533,16 +468,16 @@ package enum AgentTranscriptIO {
             policy: policy,
             compact: false,
             protection: protection,
-            quietLocalBaselines: existingTranscript.turns.last.map { quietLocalBaselines(in: .init(turns: [$0])) } ?? [:],
             includeSummaries: false
         )
         guard rebuiltSuffixTranscript.turns.count == 1,
-              let rebuiltFinalTurn = rebuiltSuffixTranscript.turns.first,
+              var rebuiltFinalTurn = rebuiltSuffixTranscript.turns.first,
               let existingFinalTurn = existingTranscript.turns.last,
               existingFinalTurn.request?.id == rebuiltFinalTurn.request?.id
         else {
             return nil
         }
+        preserveRequestReply(from: existingFinalTurn, in: &rebuiltFinalTurn)
         var updatedTranscript = existingTranscript
         updatedTranscript.turns[updatedTranscript.turns.count - 1] = rebuiltFinalTurn
         updatedTranscript.nextSequenceIndex = nextSequenceIndex ?? updatedTranscript.nextSequenceIndex
@@ -802,7 +737,6 @@ package enum AgentTranscriptIO {
         _ items: [AgentChatItem],
         terminalState: AgentSessionRunState? = nil,
         nextSequenceIndex: Int? = nil,
-        quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:],
         includeSummaries: Bool = true
     ) -> AgentTranscript {
         guard !items.isEmpty else {
@@ -871,11 +805,6 @@ package enum AgentTranscriptIO {
                     completedAt: nil
                 )
             }
-            if let turnID = currentTurn?.id, currentTurn?.quietLocal == nil,
-               let baseline = quietLocalBaselines[turnID], baseline.completedAt != nil
-            {
-                currentTurn?.quietLocal = baseline
-            }
             if currentSpan == nil, let turnID = currentTurn?.id {
                 currentSpan = AgentTranscriptProviderResponseSpan(
                     id: deterministicSpanID(turnID: turnID, ordinal: currentTurn?.responseSpans.count ?? 0),
@@ -899,9 +828,6 @@ package enum AgentTranscriptIO {
                     id: deterministicSpanID(turnID: item.id, ordinal: 0),
                     startedAt: item.timestamp
                 )
-                if let baseline = quietLocalBaselines[item.id], baseline.completedAt != nil {
-                    currentTurn?.quietLocal = baseline
-                }
                 continue
             }
             ensureCurrentTurn(for: item)

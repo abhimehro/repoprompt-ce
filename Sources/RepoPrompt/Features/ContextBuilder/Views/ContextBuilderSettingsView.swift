@@ -21,20 +21,17 @@ import SwiftUI
 /// - Context Builder VM:                        /RepoPrompt/Features/ContextBuilder/ViewModels/ContextBuilderAgentViewModel.swift
 /// - Plan:                               /docs/plans/settings-ui-agent-mode-progressive-disclosure-plan-2026-04-17.md
 struct ContextBuilderSettingsView: View {
-    @ObservedObject var contextBuilderVM: ContextBuilderAgentViewModel
-    @ObservedObject var promptVM: PromptViewModel
-    @ObservedObject var apiSettingsVM: APISettingsViewModel
+    let contextBuilderVM: ContextBuilderAgentViewModel
+    let promptVM: PromptViewModel
+    let apiSettingsVM: APISettingsViewModel
     let windowID: Int
     var onNavigate: ((SettingsTab) -> Void)?
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var showPromptsOverlay = false
     @State private var selectedPromptIDsForSettings: Set<UUID> = [] // Dummy binding for settings view
-    @ObservedObject private var promptStorage = ContextBuilderPromptStorage.shared
+    private let promptStorage = ContextBuilderPromptStorage.shared
 
     var body: some View {
         List {

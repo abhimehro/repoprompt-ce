@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
@@ -8,70 +8,36 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 
-package extension AgentQuietMarkerProducerLifetime {
-    @MainActor
-    convenience init(wakeID: UUID, binding: AgentSessionRestorationBindingToken, session: AgentTabSession) {
-        self.init { [weak session, binding, wakeID] in
-            Task { @MainActor in
-                guard let session, session.currentRestorationBindingToken == binding else { return }
-                session.retireQuietUnmaterializedWake(wakeID)
-            }
-        }
-    }
-}
-
 // MARK: - Agent Tab Session
 
 /// Authoritative per-tab Agent Mode state for session binding, creation, runs, and the transcript.
 /// Presentation observes this state through the existing session observation callbacks.
 @MainActor
-package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
+@Observable
+package final class AgentTabSession: ClaudeCoordinatorSession {
+    package typealias SessionAction = @MainActor () -> Void
+
     package let tabID: UUID
-    package var quietLedger = AgentRunQuietLedger() {
-        didSet {
-            guard oldValue.displayCandidate != quietLedger.displayCandidate else { return }
-            // Candidate loss may have no source mutation (Stop, uncertainty, successor).
-            // Reuse the existing UI refresh owner; never build from this callback.
-            derivedTranscriptSyncState = nil
-            uiState.quietTranscriptDisplayCacheStorage = nil
-            onQuietDisplayMaskChanged?(self)
-        }
-    }
-
-    package var quietDisplayCandidate: AgentRunQuietLedger.DisplayCandidate? {
-        guard let candidate = quietLedger.displayCandidate,
-              isCurrentRunAttemptForCurrentBinding(candidate.owner) else { return nil }
-        return candidate
-    }
-
-    package let perfRecorder: any AgentModePerfRecording
-    package var suppressSourceItemsChanged = false
+    @ObservationIgnored package let perfRecorder: any AgentModePerfRecording
+    @ObservationIgnored package var suppressSourceItemsChanged = false
 
     /// Canonical runtime source-item suffix. Coordinators and tests mutate this list,
     /// but it only retains the mutable full-detail working turns; older compacted
     /// history lives in `transcript` and should not be rehydrated back into this array.
-    @Published package var items: [AgentChatItem] = [] {
+    package var items: [AgentChatItem] = [] {
         didSet {
             guard !suppressSourceItemsChanged else { return }
-            if let owner = activeRunOwnership { quietLedger.invalidateRange(owner: owner) }
-            let previousIDs = liveItemIDs
-            let reconciled = reconcilingQuietCertificates(in: items, previousItems: oldValue)
-            if reconciled != items {
-                suppressSourceItemsChanged = true
-                items = reconciled
-                suppressSourceItemsChanged = false
-            }
             repairStoredSourceItemsIfNeeded(diagnosticContext: "items.didSet")
             rebuildSourceItemDerivedState()
-            reconcileQuietSourceIDs(previousLiveIDs: previousIDs)
             invalidateLocalInputStructure()
             onSourceItemsChanged?(self, .structural)
+            notifySourceItemsCommitted()
         }
     }
 
-    package var localInputIndex = AgentSessionLinkRetainedLocalInputIndex()
-    package var localInputCanonicalCommitPending = false
-    package var localComposerCandidates: [UUID: LocalComposerCandidate] = [:]
+    @ObservationIgnored package var localInputIndex = AgentSessionLinkRetainedLocalInputIndex()
+    @ObservationIgnored package var localInputCanonicalCommitPending = false
+    @ObservationIgnored package var localComposerCandidates: [UUID: LocalComposerCandidate] = [:]
 
     package typealias LocalComposerCandidate = AgentLocalComposerCandidate
 
@@ -200,7 +166,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package private(set) var remoteTranscriptMutationRevision: UInt64 = 0
     /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state.
     package var uiState = AgentTabSessionUIState()
-    private var draftIntake: (binding: AgentPersistentSessionBindingIdentity?, generation: UInt64, count: Int)?
+    @ObservationIgnored private var draftIntake: (binding: AgentPersistentSessionBindingIdentity?, generation: UInt64, count: Int)?
 
     package var hasDraftIntake: Bool {
         guard let draftIntake else { return false }
@@ -209,14 +175,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// A drop can be abandoned without invoking its completion. The captured
     /// lifetime also covers the gap between paste and publication of the imported file.
-    package func beginDraftAttachmentIntake() -> AnyCancellable {
+    package func beginDraftAttachmentIntake() -> AgentRuntimeSubscription {
         let binding = persistentSessionBindingIdentity
         let generation = bindingTransitionGeneration
         let wasOccupied = hasLinkedWakeDraft
         let pending = hasDraftIntake ? draftIntake?.count ?? 0 : 0
         draftIntake = (binding, generation, pending + 1)
         if !wasOccupied { noteDraftOccupancyChanged() }
-        return AnyCancellable { [weak self] in
+        return AgentRuntimeSubscription { [weak self] in
             Task { @MainActor in
                 guard let self, let intake = self.draftIntake, intake.binding == binding, intake.generation == generation,
                       self.hasDraftIntake else { return }
@@ -236,11 +202,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
+    @ObservationIgnored package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
 
-    /// Owned composer draft, workflow, and pending-attachment state (non-`@Published` so keystrokes
-    /// never emit `objectWillChange`; attachment setters publish explicitly).
-    package var composerState = AgentTabSessionComposerState() {
+    /// Owned composer draft, workflow, and pending-attachment state (`@ObservationIgnored` so
+    /// keystrokes never trigger Observation invalidation; attachment setters notify explicitly).
+    @ObservationIgnored package var composerState = AgentTabSessionComposerState() {
         didSet {
             if oldValue.hasDraft != composerState.hasDraft, !hasDraftIntake {
                 noteDraftOccupancyChanged()
@@ -249,7 +215,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Owned ephemeral raw tool-result payloads and per-item render revisions.
-    package var ephemeralToolResultPayloads = AgentEphemeralToolResultPayloadStore()
+    @ObservationIgnored package var ephemeralToolResultPayloads = AgentEphemeralToolResultPayloadStore()
     /// Owned context-window capacity and live usage vouching state machine.
     package var contextUsageState = AgentSessionContextUsageState()
     /// Owned durable origin workflow and latest run-start metadata.
@@ -272,10 +238,23 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         set { ephemeralToolResultPayloads.nextRevision = newValue }
     }
 
-    package var onQuietDisplayMaskChanged: ((AgentTabSession) -> Void)?
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
+    weak var writerStore: AgentSessionRuntimeStore?
+
+    func invalidateWriterState() {
+        if let activeAgentSessionID {
+            writerStore?.invalidateWriterRunState(sessionID: activeAgentSessionID)
+        }
+    }
+
+    func withdrawStartupCatalog() {
+        if let activeAgentSessionID {
+            writerStore?.withdrawStartupCatalog(sessionID: activeAgentSessionID)
+        }
+    }
+
     package var onRunStateChanged: ((AgentTabSession) -> Void)?
     package var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
     /// Activation went set → cleared/replaced. Fired synchronously from `oversight.didSet`; never
@@ -290,40 +269,20 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     #endif
 
     /// Run state
-    @Published package var runState: AgentSessionRunState = .idle {
+    package var runState: AgentSessionRunState = .idle {
         didSet {
             guard runState != oldValue else { return }
-            if runState == .waitingForApproval || runState == .waitingForQuestion {
-                noteAcceptedTaskInput()
-            }
-            noteMonitorObservationInputsChanged()
+            invalidateWriterState()
             onRunStateChanged?(self)
+            notifyInteractionStateChanged()
         }
     }
 
-    @Published package var runningStatusText: String? = nil
-
-    /// Mutates the shared status value; each provider retains its own publication policy.
-    /// Shared prompt/approval observations, in their original subscription order.
-    package func interactionStatePublishers(includeHookGate: Bool) -> [AnyPublisher<Void, Never>] {
-        var publishers: [AnyPublisher<Void, Never>] = [
-            $waitingPrompt.map { _ in () }.eraseToAnyPublisher(),
-            $pendingAskUser.map { _ in () }.eraseToAnyPublisher(),
-            $pendingUserInputRequest.map { _ in () }.eraseToAnyPublisher(),
-            $pendingApproval.map { _ in () }.eraseToAnyPublisher()
-        ]
-        if includeHookGate {
-            publishers += [
-                $pendingCodexHookReview.map { _ in () }.eraseToAnyPublisher(),
-                $codexHookGateAudit.map { _ in () }.eraseToAnyPublisher()
-            ]
+    package var runningStatusText: String? {
+        didSet {
+            guard runningStatusText != oldValue else { return }
+            sessionChanges.send([.presentation, .mcp])
         }
-        return publishers + [
-            $pendingPermissionsRequest.map { _ in () }.eraseToAnyPublisher(),
-            $pendingMCPElicitationRequest.map { _ in () }.eraseToAnyPublisher(),
-            $pendingApplyEditsReview.map { _ in () }.eraseToAnyPublisher(),
-            $pendingWorktreeMergeReview.map { _ in () }.eraseToAnyPublisher()
-        ]
     }
 
     /// Empty input destination; workflows are deliberately checked by the caller.
@@ -361,18 +320,27 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         return true
     }
 
+    var directSends = AgentDirectSendQueue()
+
     /// Ephemeral cancellation generation and managed-stop gate; never persisted.
     package var stopState = AgentRunStopState() {
         didSet {
+            if oldValue.explicitStopGeneration != stopState.explicitStopGeneration {
+                withdrawDirectSends()
+            }
             if oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
+                withdrawStartupCatalog()
                 noteMonitorObservationInputsChanged()
             }
         }
     }
 
     package var claudeTerminalAnchor: (AgentRunOwnership, AgentRunTerminalCommitBarrier.TerminalAnchor)?
+    /// Sequence index recorded when the active run attempt began, used so a trailing `final_content`
+    /// cannot overwrite an assistant bubble from an earlier turn.
+    package var activeRunAttemptStartSequenceIndex: (attemptID: UUID, startSequenceIndex: Int)?
     /// A provider execution that starts after host input owns a fresh assistant segment,
     /// even when its deferred predecessor keeps the same run attempt alive.
     package var claudeProviderOutputBoundary: (attemptID: UUID, startSequenceIndex: Int)?
@@ -536,22 +504,22 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Wait/question state
-    @Published package var waitingPrompt: String? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var waitingPrompt: String? {
+        didSet { notifyInteractionStateChanged() }
     }
 
-    @Published package var pendingAskUser: AgentAskUserPendingState? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingAskUser: AgentAskUserPendingState? {
+        didSet { notifyInteractionStateChanged() }
     }
 
-    @Published package var pendingUserInputRequest: AgentRequestUserInputRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingUserInputRequest: AgentRequestUserInputRequest? {
+        didSet { notifyInteractionStateChanged() }
     }
 
     package private(set) var pendingApprovals: [AgentApprovalRequest] = []
 
-    @Published package private(set) var pendingApproval: AgentApprovalRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package private(set) var pendingApproval: AgentApprovalRequest? {
+        didSet { notifyInteractionStateChanged() }
     }
 
     package func enqueuePendingApproval(_ request: AgentApprovalRequest) {
@@ -634,12 +602,12 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         pendingApproval = head
     }
 
-    @Published package var pendingCodexHookReview: AgentCodexHookReviewRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingCodexHookReview: AgentCodexHookReviewRequest? {
+        didSet { notifyInteractionStateChanged() }
     }
 
-    package var codexHookReviewContinuation: CheckedContinuation<Void, Error>?
-    package var codexHookGateCoalescedContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
+    @ObservationIgnored package var codexHookReviewContinuation: CheckedContinuation<Void, Error>?
+    @ObservationIgnored package var codexHookGateCoalescedContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
     package var codexHookGateGeneration: UInt64 = 0
     package var codexHookGateAttemptToken: UUID? {
         didSet { noteMonitorObservationInputsChanged() }
@@ -647,55 +615,40 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package var codexHookGateDispatchOwnerToken: UUID?
     package var codexHookGateInventoryFingerprint: String?
-    @Published package var codexHookGateAudit: AgentCodexHookGateAudit?
+    package var codexHookGateAudit: AgentCodexHookGateAudit? {
+        didSet {
+            sessionChanges.send([.presentation, .mcp])
+        }
+    }
+
     package var codexHookGateBindingMemo: CodexHookGateBindingIdentity?
     package var codexHookGateActiveBinding: CodexHookGateBindingIdentity?
-    @Published package var pendingPermissionsRequest: AgentPermissionsRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingPermissionsRequest: AgentPermissionsRequest? {
+        didSet { notifyInteractionStateChanged() }
     }
 
-    @Published package var pendingMCPElicitationRequest: AgentMCPElicitationRequest? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingMCPElicitationRequest: AgentMCPElicitationRequest? {
+        didSet { notifyInteractionStateChanged() }
     }
 
-    @Published package var pendingApplyEditsReview: PendingApplyEditsReview? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingApplyEditsReview: PendingApplyEditsReview? {
+        didSet { notifyInteractionStateChanged() }
     }
 
-    @Published package var pendingWorktreeMergeReview: PendingWorktreeMergeReview? = nil {
-        didSet { noteMonitorObservationInputsChanged() }
+    package var pendingWorktreeMergeReview: PendingWorktreeMergeReview? {
+        didSet { notifyInteractionStateChanged() }
     }
 
-    /// Explicit change channel for oversight inputs that are not `@Published`.
-    /// A non-replaying subject avoids perturbing unrelated session observers.
-    package let monitorObservationSignal = PassthroughSubject<Void, Never>()
+    private var attachmentStateRevision: UInt64 = 0
+    let sessionChanges = AgentRuntimeEventBroadcaster<SessionChange>()
 
-    /// Every change channel that can move this session's send/wake readiness.
-    ///
-    /// The merged set is explicit and includes both review publishers. Non-`@Published` readiness
-    /// inputs reach it through `monitorObservationSignal`, which is the only way terminal-commit,
-    /// follow-up/steering/composer-queue, binding-transition, and hydration changes can wake an
-    /// observer.
-    ///
-    /// Owned here, beside the state it reports on, and shared by both readers: the cross-window
-    /// oversight observation and the auto-wake coordinator's settlement wait. Two copies of this list
-    /// would be two chances to forget a blocker — and the auto-wake copy forgetting one means an
-    /// attempt parks forever waiting for an event that is never published.
-    package var monitorReadinessChangePublisher: AnyPublisher<Void, Never> {
-        Publishers.MergeMany([
-            $runState.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $items.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $waitingPrompt.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingAskUser.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingUserInputRequest.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingApproval.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingPermissionsRequest.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingMCPElicitationRequest.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingApplyEditsReview.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $pendingWorktreeMergeReview.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            monitorObservationSignal.eraseToAnyPublisher()
-        ])
-        .eraseToAnyPublisher()
+    func trackAttachmentStateAccess() {
+        _ = attachmentStateRevision
+    }
+
+    func notifyAttachmentStateChanged() {
+        attachmentStateRevision &+= 1
+        notifyStateChanged()
     }
 
     /// Every oversight-subsystem value this exact incarnation owns: durable Auto-wake selection, the
@@ -714,10 +667,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             }
         }
         didSet {
+            oversightSnoozeDeadlineTask = oversight.snoozeDeadlineTask
+            oversightPeriodicDeadlineTask = oversight.periodicDeadlineTask
             if let retired = oldValue.overseerActivation, retired != oversight.overseerActivation {
                 onOverseerActivationRetired?(self, retired)
             }
             if oldValue.hasPendingAutoWake != oversight.hasPendingAutoWake
+                || oldValue.pendingAutoWakeOwnsTransportBoundary != oversight.pendingAutoWakeOwnsTransportBoundary
                 || oldValue.autoWakeSnoozes != oversight.autoWakeSnoozes
             {
                 noteMonitorObservationInputsChanged()
@@ -725,10 +681,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    package func noteMonitorObservationInputsChanged() {
-        invalidatePeriodicIdleSpanIfLocallyBlocked()
-        monitorObservationSignal.send(())
-    }
+    // Nonisolated deinit can cancel these Sendable handles without reading the
+    // actor-bound observation state. Only oversight.didSet updates them.
+    @ObservationIgnored private var oversightSnoozeDeadlineTask: Task<Void, Never>?
+    @ObservationIgnored private var oversightPeriodicDeadlineTask: Task<Void, Never>?
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
         guard oversight.periodicIdleSince != nil,
@@ -746,9 +702,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         pendingAskUser != nil || pendingUserInputRequest != nil || pendingMCPElicitationRequest != nil
     }
 
-    package var applyEditsApprovalSubscriptionID: UUID?
-    package var applyEditsApprovalSubscriptionTask: Task<Void, Never>?
-    package var worktreeMergeReviewWait: AgentWorktreeMergeReviewWait?
+    @ObservationIgnored package var applyEditsApprovalSubscriptionID: UUID?
+    @ObservationIgnored package var applyEditsApprovalSubscriptionTask: Task<Void, Never>?
+    @ObservationIgnored package var worktreeMergeReviewWait: AgentWorktreeMergeReviewWait?
 
     /// External MCP control attachment. Its presence and effective task label determine whether this
     /// exact session may act as an oversight observer.
@@ -764,7 +720,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    package var mcpStateObservationCancellable: AnyCancellable?
+    @ObservationIgnored package var mcpStateObservationCancellable: AgentRuntimeSubscription?
     package var mcpControlCleanupTask: Task<Void, Never>?
     package var mcpControlActivationGeneration: UInt64 = 0
     private var mcpControlPreparationHolds: [UUID: AgentSessionRestorationBindingToken] = [:]
@@ -773,7 +729,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// The domain registration can change before MCP control or its next epoch becomes visible.
     /// Keep that preparation busy for cleanup only while this exact binding owns it.
-    package func holdMCPControlPreparation(for binding: AgentSessionRestorationBindingToken) -> @MainActor () -> Void {
+    package func holdMCPControlPreparation(for binding: AgentSessionRestorationBindingToken) -> SessionAction {
         let token = UUID()
         mcpControlPreparationHolds[token] = binding
         return { [weak self] in self?.mcpControlPreparationHolds.removeValue(forKey: token) }
@@ -781,7 +737,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// A scoped eligibility fence, not link authority. Independent ownership transitions cannot
     /// release each other's hold, and a rebound endpoint still releases its captured session.
-    package func holdCodexComputerUseAdmission() -> @MainActor () -> Void {
+    package func holdCodexComputerUseAdmission() -> SessionAction {
         let token = UUID()
         codexComputerUseOwnershipTransitionHolds.insert(token)
         return { [weak self] in self?.codexComputerUseOwnershipTransitionHolds.remove(token) }
@@ -821,7 +777,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Persisted logical-root to worktree bindings for this Agent session.
-    package var worktreeBindings: [AgentSessionWorktreeBinding] = []
+    package var worktreeBindings: [AgentSessionWorktreeBinding] = [] {
+        willSet { if newValue != worktreeBindings { withdrawStartupCatalog() } }
+    }
+
     /// Persisted resumable worktree-merge operations for this Agent session.
     package var worktreeMergeOperations: [AgentSessionWorktreeMergeOperation] = []
     /// Permission profile for the current session. Set to `.mcpSafeDefaults`
@@ -1294,6 +1253,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         didSet {
             // Usage recorded under another provider must never be reported as this provider's load.
             if selectedAgent != oldValue {
+                withdrawStartupCatalog()
+                withdrawDirectSends()
                 selectedClaudeEffortRaw = nil
                 // The cap came from the previous provider's process; the next process reports its own.
                 claudeAutoCompactWindowTokens = nil
@@ -1437,8 +1398,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var codexRolloutPath: String?
     package var codexModel: String?
     package var codexReasoningEffort: String?
-    @Published package var codexContextUsage: AgentContextUsage? = nil
-    @Published package var contextUsageSnapshot: ContextUsageSnapshot? = nil {
+    package var codexContextUsage: AgentContextUsage? {
+        didSet { notifyStateChanged() }
+    }
+
+    package var contextUsageSnapshot: ContextUsageSnapshot? {
         didSet {
             if contextUsageSnapshot == nil {
                 batchingContextVouchSignals {
@@ -1449,6 +1413,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 // No stored count is left for a vouch to describe.
                 vouchedContextCount = nil
             }
+            notifyStateChanged()
         }
     }
 
@@ -1554,10 +1519,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     ///
     /// Until then the provider may still be compacting in the background, where the session's next
     /// prompt cancels the work. Delivery readiness, the published `idle_for_send`, and every
-    /// automatic wake treat the session as not idle for the whole span, so a parked `when_sendable`
-    /// send, another overseer, or an Auto-wake cannot start that cancelling turn. The session's own
-    /// user is never held. Every transition — including expiry — publishes an observation change,
-    /// which is what lets parked work resume the moment the hold lifts.
+    /// automatic wake treat the session as busy for the whole span. Its own user can still start
+    /// a turn. Every transition, including expiry, publishes an observation change to waiters.
     package var acpBackgroundCompactionSettlesAt: Date? {
         didSet {
             if oldValue != acpBackgroundCompactionSettlesAt {
@@ -1575,10 +1538,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     // repeated attempts against the same oversized reference must not spawn another process.
     package var codexOversizedResumeTarget: AgentCodexOversizedResumeTarget?
     package var codexToolPreferencesGeneration: Int = 0
-    package var codexControllerStorage: AnyObject? {
+    package var codexControllerHandle: (any AgentCodexControllerHandle)? {
         didSet {
             let oldIdentity = oldValue.map { ObjectIdentifier($0) }
-            let newIdentity = codexControllerStorage.map { ObjectIdentifier($0) }
+            let newIdentity = codexControllerHandle.map { ObjectIdentifier($0) }
             guard oldIdentity != newIdentity else { return }
             resetCodexHookGateBinding()
             codexControllerGeneration = UUID()
@@ -1610,8 +1573,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     ///
     /// Never persisted: it describes a live process-local controller generation.
     package var codexSessionLinkCatalogRepairCycle: AgentSessionLinkCodexCatalogRepair.Cycle?
-    /// Retained across controller replacements, but not persisted across cold restoration.
-    package var codexContextWindowSelection: CodexContextWindowPreferences.Selection?
+    /// Nil follows Settings. Keep unknown future presets intact through a load/save cycle.
+    package var codexContextWindowSelectionRaw: String?
+    package var codexContextWindowSelection: CodexContextWindowPreferences.Selection? {
+        get { codexContextWindowSelectionRaw.flatMap(CodexContextWindowPreferences.Selection.init(rawValue:)) }
+        set { codexContextWindowSelectionRaw = newValue?.rawValue }
+    }
+
     /// How the current Codex conversation's base instructions were chosen; persisted with the
     /// conversation identity and nil for conversations saved before it was recorded.
     package var codexInstructionMode: CodexThreadInstructionMode?
@@ -1619,13 +1587,12 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package func clearCodexConversationIdentity() {
         codexConversationID = nil
         codexContextWindowSelection = nil
+        codexWindowResumeThreadID = nil
         codexInstructionMode = nil
     }
 
     package func codexContextWindowForBinding(current: CodexContextWindowPreferences.Selection) -> CodexContextWindowPreferences.Selection {
-        if let selection = codexContextWindowSelection { return selection }
-        codexContextWindowSelection = current
-        return current
+        codexContextWindowSelection ?? current
     }
 
     /// The permission profile the current Codex controller was created with.
@@ -1638,6 +1605,82 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Controller replacement key: the provider is recycled when either directory changes,
     /// e.g. when a session worktree binding moves the execution cwd.
     package var codexControllerWorkspacePaths: CodexRuntimeWorkspacePaths?
+    /// Launch configuration, independent of the window later reported by the model.
+    package var codexControllerContextWindow: CodexContextWindowPreferences.Selection?
+    /// A window change must resume this thread even if the local transcript has no assistant rows.
+    package var codexWindowResumeThreadID: String?
+
+    package var hasResumeEligibleCodexHistory: Bool {
+        items.contains { item in
+            switch item.kind {
+            case .assistant, .assistantInline, .toolCall, .toolResult, .system, .error, .thinking:
+                true
+            case .user:
+                false
+            }
+        }
+    }
+
+    package func matchingCodexWindowResumeThreadID(_ candidate: String?) -> String? {
+        guard let candidate, candidate == codexConversationID,
+              !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return candidate
+    }
+
+    package var codexWindowResumeCandidateThreadID: String? {
+        // A prior change may already have retired the live controller. A second
+        // edit or a cold restore must not discard its mandatory resume.
+        if let required = matchingCodexWindowResumeThreadID(codexWindowResumeThreadID) { return required }
+        guard let threadID = codexConversationID,
+              !threadID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              (codexControllerHandle as? any CodexSessionControlling)?.hasActiveThread == true || hasResumeEligibleCodexHistory
+        else { return nil }
+        return threadID
+    }
+
+    package func codexResumeCandidate(
+        skipResumeWhenNoPriorCodexHistory: Bool
+    ) -> CodexNativeSessionController.SessionRef? {
+        // Transport recovery alone cannot supply a thread ID. A saved rollout still needs
+        // the controller's normal reference validation, even after a failed pre-turn start.
+        guard codexRolloutPath != nil || codexConversationID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+              codexNeedsReconnect || (codexControllerHandle as? any CodexSessionControlling)?.hasActiveThread != true
+        else { return nil }
+        if skipResumeWhenNoPriorCodexHistory,
+           !hasResumeEligibleCodexHistory
+        {
+            return nil
+        }
+        return CodexNativeSessionController.SessionRef(
+            conversationID: codexConversationID ?? "",
+            rolloutPath: codexRolloutPath,
+            model: codexModel,
+            reasoningEffort: codexReasoningEffort,
+            instructionMode: codexInstructionMode
+        )
+    }
+
+    package func codexContextWindowRequiresReconnect(defaults: UserDefaults) -> Bool {
+        guard let launched = codexControllerContextWindow else { return false }
+        return launched != codexContextWindowForBinding(current: CodexContextWindowPreferences.selection(defaults: defaults))
+    }
+
+    package func prepareCodexWindowChange(defaults: UserDefaults) -> Bool {
+        guard codexControllerHandle == nil || codexContextWindowRequiresReconnect(defaults: defaults) else {
+            if (codexControllerHandle as? any CodexSessionControlling)?.hasActiveThread == true {
+                codexWindowResumeThreadID = nil
+            }
+            return false
+        }
+        codexWindowResumeThreadID = codexWindowResumeCandidateThreadID
+        return codexControllerHandle != nil
+    }
+
+    package func canRetireCodexControllerForWindowChange(isQuiescent: Bool, hasStartupClaim: Bool) -> Bool {
+        isQuiescent && activeRunOwnership == nil && !hasStartupClaim
+            && codexAuthoritativeActiveTurn == nil && codexAnonymousActiveTurn == nil
+    }
+
     package struct CodexControllerFeatureState: Equatable {
         package var computerUseEnabled: Bool
         package var goalSupportEnabled: Bool
@@ -1658,6 +1701,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             self.memoriesEnabled = memoriesEnabled
             self.capabilities = capabilities
         }
+    }
+
+    /// Computer Use activation, arming, or negotiated enablement excludes overseer messages.
+    package var isExcludedFromOverseerMessages: Bool {
+        isCodexComputerUseArmed
+            || codexComputerUseArmingRequestID != nil
+            || codexControllerFeatureState?.computerUseEnabled == true
     }
 
     // In-memory authority for this chat, never written to AgentSession persistence. Runtime
@@ -1710,21 +1760,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         runLifecycle.terminalCommitInProgress
     }
 
-    private var quietDisplayDeferredForTerminalCommit = false
-
-    /// Only quiet-relevant publication needs to wait for the terminal stamp/settlement cut.
-    /// Remember an actual deferral even if the attempt or last live marker retires before phase end.
-    package func deferQuietDisplayForTerminalCommitIfNeeded() -> Bool {
-        guard terminalCommitInProgress else { return false }
-        let routineAttempt = activeRunOwnership.map {
-            isCurrentRunAttemptForCurrentBinding($0) && quietLedger.routineWakeID(owner: $0) != nil
-        } == true
-        guard quietDisplayDeferredForTerminalCommit || routineAttempt || !quietLedger.hiddenSourceIDs.isEmpty else { return false }
-        quietDisplayDeferredForTerminalCommit = true
-        uiState.quietTranscriptDisplayCacheStorage = nil
-        return true
-    }
-
     package var lastTerminalCommitRevision: AgentRunTerminalCommitRevision? {
         runLifecycle.lastTerminalCommitRevision
     }
@@ -1751,8 +1786,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 || oldValue.sourceItemID != pendingHandoff.sourceItemID
                 || oldValue.isStagedForSend != pendingHandoff.isStagedForSend
             {
-                noteMonitorObservationInputsChanged()
-                objectWillChange.send()
+                noteMonitorObservationInputsChanged(also: .presentation)
             }
         }
     }
@@ -1788,7 +1822,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Notes need the same ownership proof, but not the expired compact-start deadline.
     package var selfCompactNoteOwnerIsCurrent: AgentDispatchCondition?
 
-    @MainActor
     package func selfCompactNoteDispatchIsCurrent(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
         guard (selfCompactNoteOwnerIsCurrent ?? selfCompactDispatchIsCurrent)?() != false else {
             selfCompactNativeCompletion?.cancelUnattemptedNoteIfOwnerLost(dispatchID)
@@ -1837,6 +1870,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var parentSessionID: UUID? {
         didSet {
             if parentSessionID != nil { oversight.overseerActivation = nil }
+            if parentSessionID != oldValue { invalidateWriterState() }
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange() }
         }
     }
@@ -1866,6 +1900,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var hasLoadedPersistedState: Bool = false {
         didSet {
             if oldValue != hasLoadedPersistedState {
+                invalidateWriterState()
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange()
             }
@@ -1875,7 +1910,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package func clearAgentSessionLinkWaitingOnAfterAcceptedTurn() {
         guard oversight.waitingOn != nil else { return }
         oversight.waitingOn = nil
-        monitorObservationSignal.send(())
+        emitMonitorObservationSignal()
     }
 
     package var persistedLoadTask: Task<Void, Never>?
@@ -1911,25 +1946,21 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         codexTurnState.onMonitorObservationInputsChanged = { [weak self] in
             self?.noteMonitorObservationInputsChanged()
         }
+        runLifecycle.onIdentityChange = { [weak self] in self?.withdrawStartupCatalog() }
         // The lifecycle facade owns terminal-commit phase state, so bridge it into the explicit
         // oversight change channel from that authority.
         runLifecycle.onTerminalCommitPhaseChange = { [weak self] in
             guard let self else { return }
             noteMonitorObservationInputsChanged()
             guard !terminalCommitInProgress else { return }
-            let deferred = quietDisplayDeferredForTerminalCommit
-            quietDisplayDeferredForTerminalCommit = false
-            if deferred || (uiState.quietTranscriptDisplayCacheStorage == nil && !quietLedger.hiddenSourceIDs.isEmpty) {
-                onQuietDisplayMaskChanged?(self)
-            }
             onTerminalCommitSettled?(self)
         }
     }
 
     deinit {
         applyEditsApprovalSubscriptionTask?.cancel()
-        oversight.snoozeDeadlineTask?.cancel()
-        oversight.periodicDeadlineTask?.cancel()
+        oversightSnoozeDeadlineTask?.cancel()
+        oversightPeriodicDeadlineTask?.cancel()
     }
 
     /// Cancels all ephemeral runtime tasks and clears transient state on this
@@ -1942,6 +1973,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// instruction, applyEditsReview, MCP control, run cancellation) remain
     /// on the VM and are called separately by each teardown path.
     package func cancelEphemeralRuntimeState() {
+        withdrawDirectSends()
         selfCompactNativeCompletion?.cancelRuntimeWork()
         selfCompactNativeCompletion = nil
         // Without its worker, an active request could never settle and would hold overseer delivery,
@@ -2058,7 +2090,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         codexHookGateAudit = nil
     }
 
-    // MARK: - Restoration, Creation & Quiet Diagnostics Stored State
+    // MARK: - Restoration & Creation Stored State
 
     /// A negative lifecycle fact read from the holding runtime scopes, not another writer or a
     /// replacement for the earned restoration proof. Installation/removal follows scope membership.
@@ -2066,7 +2098,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package var unboundConversationOrigin: LocalConversationOrigin?
 
-    @Published package var activeCreationSaveOwnerID: UUID?
+    package var activeCreationSaveOwnerID: UUID? {
+        didSet { notifyStateChanged() }
+    }
 
     /// The fresh writer owns an unbound tab until the first acknowledged transcript.
     /// Only this creation owner may publish its ID, including on a configured retry.
@@ -2083,15 +2117,4 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     package var unpublishedCarrier: PendingCarrier?
-
-    #if DEBUG
-        package var test_beforeQuietMetadataSeal: (() -> Void)?
-        package var test_observeQuietSealEligibility: ((Bool) -> Void)?
-        package var test_flushQuietToolObservations: (@MainActor () async -> Bool)?
-        package var test_quietToolObservationsAreComplete: @MainActor () -> Bool = { true }
-        package var test_quietDeclarationMembership: ((AIStreamResult) -> Bool)?
-        package var test_codexQuietDeclarationMembership: ((CodexMCPToolIdentity) -> Bool)?
-        /// Actual member validation/write visits; excludes source-boundary lookup and array CoW.
-        package var test_quietMetadataVisitedItems = 0
-    #endif
 }

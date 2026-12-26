@@ -879,8 +879,8 @@ print_matches \
     Sources/RepoPromptAgentRuntime
 
 # 7. Removed IDE-era Prompt selected-files panel and Prompt-owned preset bottom bar
-# artifacts must not return. The live compact selected-files surface is
-# SelectedFilesGrid/FilePreviewPopover, and Settings owns its chat preset picker.
+# artifacts must not return. Context Composer owns selected files in Agent Mode.
+# Settings owns its chat preset picker.
 removed_prompt_cleanup_paths=(
   "Sources/RepoPrompt/Features/Prompt/Views/Components/PresetBottomBar.swift"
   "Sources/RepoPrompt/Features/Prompt/Views/Components/SelectedFileView.swift"
@@ -940,6 +940,7 @@ allowed_tracked_docs=(
   "docs/migrations/build-modularization/ratchets.json"
   "docs/migrations/build-modularization/build-ratchets.json"
   "docs/migrations/build-modularization/core-purity-ratchets.json"
+  "docs/migrations/build-modularization/app-shell-reactivity-ratchets.json"
   "docs/migrations/build-modularization/phase4-4a4-subsystem-simplification-audit.md"
   "docs/open-source-readiness.md"
   "docs/plans/agent-mode-reprompter-2026-10-20.md"

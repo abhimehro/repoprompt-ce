@@ -1,34 +1,114 @@
-import Combine
 import Foundation
 import Logging
 import MCP // For ServerNetworkManager.broadcastToolListChanged()
+import Observation
+import os
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
 /// Shared runtime & persistence layer for per-tool enable/disable flags.
 @MainActor
-final class ToolAvailabilityStore: ObservableObject {
-    // MARK: - Published state
+@Observable
+final class ToolAvailabilityStore {
+    // MARK: - Lock-backed off-main snapshot
 
-    @Published private(set) var disabledTools: Set<String> {
+    private typealias DisabledToolsSnapshot = OSAllocatedUnfairLock<Set<String>?>
+    private nonisolated static let sharedEffectiveDisabledLock = DisabledToolsSnapshot(initialState: nil)
+    @ObservationIgnored private let effectiveDisabledLock: DisabledToolsSnapshot
+    @ObservationIgnored private nonisolated let effectiveDisabledWillChangeObserversLock = OSAllocatedUnfairLock(
+        initialState: [UUID: @MainActor @Sendable (Set<String>) -> Void]()
+    )
+
+    nonisolated var effectiveDisabledToolsSnapshot: Set<String> {
+        Self.readSnapshot(effectiveDisabledLock)
+    }
+
+    nonisolated func isEnabledSnapshot(_ name: String) -> Bool {
+        !effectiveDisabledToolsSnapshot.contains(name)
+    }
+
+    nonisolated static func sharedEffectiveDisabledToolsSnapshot() -> Set<String> {
+        readSnapshot(sharedEffectiveDisabledLock)
+    }
+
+    nonisolated static func isSharedToolEnabledSnapshot(_ name: String) -> Bool {
+        !sharedEffectiveDisabledToolsSnapshot().contains(name)
+    }
+
+    private nonisolated static func canonicalNames(_ names: Set<String>) -> Set<String> {
+        Set(names.map { $0 == "agent_self" ? "self_compact" : $0 })
+    }
+
+    private nonisolated static func readSnapshot(_ snapshot: DisabledToolsSnapshot) -> Set<String> {
+        if let cached = snapshot.withLock({ $0 }) { return cached }
+        // Only the singleton is readable before initialization. Defaults can be slow,
+        // so yield to a newer in-memory value if the store loaded during that read.
+        let saved = canonicalNames(Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? []))
+        return snapshot.withLock { $0 ?? saved }
+    }
+
+    private func publishEffectiveDisabledSnapshot(_ snapshot: Set<String>) {
+        effectiveDisabledLock.withLock { value in
+            // Invalidate first. A reader observing the new catalog revision must wait
+            // for its matching availability value. The clock never calls back here.
+            ServerNetworkManager.catalogAdvertisementDidChange()
+            value = snapshot
+        }
+        let observers = effectiveDisabledWillChangeObserversLock.withLock { Array($0.values) }
+        for observer in observers {
+            observer(snapshot)
+        }
+    }
+
+    /// Registers a synchronous observer invoked with the current effective-disabled set immediately
+    /// (when `emitInitial` is true) and with each proposed effective-disabled set synchronously inside
+    /// `willSet` before assignment, preserving ABA revocation fences without Combine `@Published`.
+    @discardableResult
+    func addEffectiveDisabledToolsWillChangeObserver(
+        emitInitial: Bool = true,
+        _ observer: @escaping @MainActor @Sendable (Set<String>) -> Void
+    ) -> UUID {
+        let token = UUID()
+        effectiveDisabledWillChangeObserversLock.withLock { $0[token] = observer }
+        if emitInitial {
+            observer(effectiveDisabledTools)
+        }
+        return token
+    }
+
+    nonisolated func removeEffectiveDisabledToolsWillChangeObserver(_ token: UUID) {
+        _ = effectiveDisabledWillChangeObserversLock.withLock { $0.removeValue(forKey: token) }
+    }
+
+    // MARK: - Observed state
+
+    private(set) var disabledTools: Set<String> {
         willSet {
             if disabledTools != newValue {
-                ServerNetworkManager.catalogAdvertisementDidChange()
+                publishEffectiveDisabledSnapshot(newValue.union(globallySuppressedTools))
             }
         }
     }
 
-    @Published private(set) var globallySuppressedTools: Set<String> {
+    private(set) var globallySuppressedTools: Set<String> {
         willSet {
             if globallySuppressedTools != newValue {
-                ServerNetworkManager.catalogAdvertisementDidChange()
+                publishEffectiveDisabledSnapshot(disabledTools.union(newValue))
             }
         }
     }
 
-    /// NOTE: allTools is intentionally not @Published to avoid large UI invalidations
-    private(set) var allTools: [Tool] = [] // full metadata
+    /// Monotonic signal bumped when `ServerNetworkManager.shared.toolsGloballyEnabled` toggles,
+    /// so `@Observable` views reading workflow availability redraw without broad invalidation.
+    private(set) var globalMCPEnabledRevision: UInt64 = 0
+
+    func noteGlobalMCPEnabledChanged() {
+        globalMCPEnabledRevision &+= 1
+    }
+
+    /// NOTE: allTools is intentionally not observed to avoid large UI invalidations
+    @ObservationIgnored private(set) var allTools: [Tool] = [] // full metadata
 
     struct ToolSummary: Identifiable, Equatable {
         var id: String {
@@ -39,7 +119,7 @@ final class ToolAvailabilityStore: ObservableObject {
         let description: String
     }
 
-    @Published private(set) var toolSummaries: [ToolSummary] = []
+    private(set) var toolSummaries: [ToolSummary] = []
 
     /// Tools that should be shown in end-user MCP settings and status surfaces.
     /// Excludes policy-gated tools that are only available in discovery/agent runs.
@@ -54,36 +134,46 @@ final class ToolAvailabilityStore: ObservableObject {
 
     // MARK: - Singleton
 
-    static let shared = ToolAvailabilityStore()
-    private var cancellables = Set<AnyCancellable>()
-    private let defaults: UserDefaults
+    static let shared = ToolAvailabilityStore(defaults: .standard, snapshot: sharedEffectiveDisabledLock)
+    @ObservationIgnored private var codeMapsSubscription: SettingsSubscription?
+    @ObservationIgnored private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
+    convenience init(defaults: UserDefaults = .standard) {
+        self.init(defaults: defaults, snapshot: DisabledToolsSnapshot(initialState: nil))
+    }
+
+    private init(defaults: UserDefaults, snapshot: DisabledToolsSnapshot) {
         self.defaults = defaults
+        effectiveDisabledLock = snapshot
         let saved = Set(defaults.stringArray(forKey: Self.defaultsKey) ?? [])
-        disabledTools = Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
-        globallySuppressedTools = Self.suppressedToolNames(
+        let initialDisabled = Self.canonicalNames(saved)
+        let initialSuppressed = Self.suppressedToolNames(
             codeMapsGloballyDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
         )
+        disabledTools = initialDisabled
+        globallySuppressedTools = initialSuppressed
+        snapshot.withLock { $0 = initialDisabled.union(initialSuppressed) }
         if disabledTools != saved {
             save()
         }
 
-        GlobalSettingsStore.shared.$codeMapsGloballyDisabled
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] disabled in
+        codeMapsSubscription = GlobalSettingsStore.shared.observeCodeMapsGloballyDisabledChanges(emitInitial: true) { [weak self] disabled in
+            DispatchQueue.main.async { [weak self] in
                 Task { @MainActor in
                     self?.setGloballySuppressedTools(Self.suppressedToolNames(codeMapsGloballyDisabled: disabled))
                 }
             }
-            .store(in: &cancellables)
+        }
+    }
+
+    deinit {
+        codeMapsSubscription?.cancel()
     }
 
     // MARK: - Broadcast Debounce
 
-    private var broadcastWorkItem: DispatchWorkItem?
-    private let broadcastWorkGate = WorkItemGate()
+    @ObservationIgnored private var broadcastWorkItem: DispatchWorkItem?
+    @ObservationIgnored private let broadcastWorkGate = WorkItemGate()
     private func scheduleBroadcast() {
         broadcastWorkItem?.cancel()
         broadcastWorkGate.cancel()
@@ -223,7 +313,7 @@ final class ToolAvailabilityStore: ObservableObject {
         defaults.set(Array(disabledTools), forKey: Self.defaultsKey)
     }
 
-    private static let defaultsKey = "mcp.disabledTools"
+    private nonisolated static let defaultsKey = "mcp.disabledTools"
 
     nonisolated static func suppressedToolNames(codeMapsGloballyDisabled _: Bool) -> Set<String> {
         []

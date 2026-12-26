@@ -215,8 +215,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         let original = AgentTabSession(tabID: UUID())
         scope.replaceSessions([original.tabID: original])
         var delivered = 0
-        let attachment = scope.presentation.attach(original, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        let attachment = scope.presentation.attach(original, presenter: TestAgentSessionPresenter(
             draftRestored: { _, _ in delivered += 1 }
         ))
         let hooks = scope.drafts.makeRunHooks()
@@ -242,15 +241,13 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         replacement.draftText = "replacement typing"
         scope.replaceSessions([original.tabID: original])
         var restoredEvents = 0
-        _ = scope.presentation.attach(original, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        _ = scope.presentation.attach(original, presenter: TestAgentSessionPresenter(
             draftChanged: { [weak scope] _, _ in
                 scope?.replaceSessions([replacement.tabID: replacement])
             },
             draftRestored: { _, _ in restoredEvents += 1 }
         ))
-        _ = scope.presentation.attach(replacement, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        _ = scope.presentation.attach(replacement, presenter: TestAgentSessionPresenter(
             draftRestored: { _, _ in restoredEvents += 1 }
         ))
         scope.drafts.makeRunHooks().restoreDraftText(original, "originating work", "Stopped", .prependAlways)
@@ -307,6 +304,54 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(host.draftRuntime.text(for: tab.id), "edited")
         XCTAssertTrue(try XCTUnwrap(host.draftRestorationLedger.tabs[tab.id]).pendingFragments.isEmpty)
     }
+
+    #if DEBUG
+        func testDuplicatePendingDraftSkipsSlashProjectionButStillAcknowledgesRecovery() throws {
+            let host = makeViewModel()
+            let tabID = UUID()
+            host.storeDraftText(for: tabID, "typed")
+            let beforeDuplicate = host.test_stagedSlashCommandPropsCallCount
+            host.storeDraftText(for: tabID, "typed")
+            XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, beforeDuplicate)
+
+            host.restoreComposerDraft(tabID: tabID, text: "queued", message: "Recovered", strategy: .prependAlways)
+            let sequence = try XCTUnwrap(host.draftRestorationEvent?.operation?.fragments.last?.sequence)
+            let beforeAck = host.test_stagedSlashCommandPropsCallCount
+            host.storeDraftText(for: tabID, "queued\ntyped", acknowledgingThrough: sequence)
+            XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, beforeAck)
+            XCTAssertTrue(try XCTUnwrap(host.draftRestorationLedger.tabs[tabID]).pendingFragments.isEmpty)
+            XCTAssertEqual(host.tabDraftText[tabID], "queued\ntyped")
+            XCTAssertNil(host.sessions[tabID])
+        }
+
+        func testDuplicateLiveDraftSkipsSlashProjectionButPreservesCancellationAndTransitions() {
+            CodexGoalSupport.setEnabledForTesting(true)
+            defer { CodexGoalSupport.setEnabledForTesting(nil) }
+            let host = makeViewModel()
+            let tabID = UUID()
+            let session = host.session(for: tabID)
+            host.test_currentTabIDOverride = tabID
+            session.selectedAgent = .codexExec
+            let goal = "/goal ship it"
+            host.storeDraftText(for: tabID, goal)
+            XCTAssertEqual(host.ui.statusPills.snapshot.stagedSlashCommand?.kind, .codexGoal)
+
+            let calls = host.test_stagedSlashCommandPropsCallCount
+            let syncs = host.test_syncComposerCallCount
+            host.repromptUIStore.rememberCancelledDraft(tabID: tabID, text: goal)
+            host.storeDraftText(for: tabID, goal)
+            XCTAssertTrue(host.repromptUIStore.hasCancelledDraft(tabID: tabID, text: goal))
+            host.repromptUIStore.rememberCancelledDraft(tabID: tabID, text: "stale")
+            host.storeDraftText(for: tabID, goal)
+            XCTAssertFalse(host.repromptUIStore.hasCancelledDraft(tabID: tabID, text: "stale"))
+            XCTAssertEqual(host.test_stagedSlashCommandPropsCallCount, calls)
+            XCTAssertEqual(host.test_syncComposerCallCount, syncs)
+
+            host.storeDraftText(for: tabID, "plain")
+            XCTAssertNil(host.ui.statusPills.snapshot.stagedSlashCommand)
+            XCTAssertGreaterThan(host.test_syncComposerCallCount, syncs)
+        }
+    #endif
 
     func testRuntimeRouteRefusalRestoresOnlyLosslessOriginatingUserTurnWithoutUI() {
         let scope = AgentSessionRuntimeStore().makeScope()

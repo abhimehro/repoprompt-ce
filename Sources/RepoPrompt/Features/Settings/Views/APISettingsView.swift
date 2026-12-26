@@ -5,12 +5,12 @@ import RepoPromptSettingsUI
 import SwiftUI
 
 struct APISettingsView: View {
-    @ObservedObject var viewModel: APISettingsViewModel
+    @Bindable var viewModel: APISettingsViewModel
     let windowID: Int
     var onAPIKeyUpdated: (() -> Void)?
     var closeAction: (() -> Void)?
 
-    @StateObject private var secureStorageRepairViewModel = SecureStorageRepairViewModel()
+    @State private var secureStorageRepairViewModel = SecureStorageRepairViewModel()
     @State private var showSecureStorageRepair = false
     @State private var showAlert = false
     @State private var alertMessage = ""
@@ -29,10 +29,7 @@ struct APISettingsView: View {
     @State private var isLoadingZAI = false
 
     @State private var showOpenAIAdvanced = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var hasAnyValidAPIKey: Bool {
         viewModel.isAnthropicKeyValid || viewModel.isOpenAIKeyValid || viewModel.isGeminiKeyValid

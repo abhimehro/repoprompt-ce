@@ -10,6 +10,12 @@ enum ChatTranscriptActionPolicy: Equatable {
         self == .standard
     }
 
+    /// Popovers can display a sibling session without switching chat focus.
+    /// Message IDs can be shared across forks, so the row must keep its owner.
+    func mutationSessionID(rendered: UUID?, current: UUID?) -> UUID? {
+        allowsMutatingActions && rendered == current ? rendered : nil
+    }
+
     /// Whether this transcript displays provider token accounting.
     var showsTokenUsage: Bool {
         self == .standard
@@ -48,7 +54,7 @@ enum ChatTranscriptNearBottomZone: Equatable {
 }
 
 struct ChatMessagesView: View {
-    @ObservedObject var viewModel: OracleViewModel
+    let viewModel: OracleViewModel
 
     /// Tracks whether we automatically scroll to bottom when new messages arrive.
     @Binding var autoScrollEnabled: Bool
@@ -119,7 +125,6 @@ struct ChatMessagesView: View {
 
     private var renderedMessages: [AIChatMessage] {
         _ = transcriptRevision
-        guard let sessionIDOverride else { return viewModel.messages }
         return viewModel.messagesSnapshot(for: sessionIDOverride)
     }
 
@@ -288,6 +293,12 @@ struct ChatMessagesView: View {
         // Read the rendered messages and latest id once so both stay coherent.
         let messages = renderedMessages
         let latestMessageID = messages.last?.id
+        let owner = actionPolicy.mutationSessionID(
+            rendered: renderedSessionID,
+            current: viewModel.sessionSwitchInProgressID == nil ? viewModel.currentSessionID : nil
+        )
+        let isSessionStreaming = owner != nil && isRenderedSessionStreaming
+        let debugMode = viewModel.debugMode
         return VStack(alignment: .leading, spacing: 20) {
             LazyVStack(alignment: .leading, spacing: 20) {
                 topSentinel
@@ -297,8 +308,12 @@ struct ChatMessagesView: View {
                         viewModel: viewModel,
                         isLatestMessage: message.id == latestMessageID,
                         actionPolicy: actionPolicy,
-                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message)
+                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message),
+                        mutationSessionID: owner,
+                        isSessionStreaming: message.isUser && isSessionStreaming,
+                        debugMode: !message.isUser && debugMode
                     )
+                    .equatable()
                     .id(message.id)
                 }
             }

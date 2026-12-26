@@ -1,10 +1,13 @@
 import AppKit
 import Combine
 import Foundation
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 @testable import RepoPromptFoundation
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -220,10 +223,12 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
     @MainActor
     final class WorkspaceDigestDecodeCacheTests: XCTestCase {
         private var savedLimits: (maxEntries: Int, maxInputBytes: Int)?
+        private var savedDecodedByteLimit: Int?
 
         override func setUp() async throws {
             let cache = WorkspaceFileDecodeCache.shared
             savedLimits = cache.decodeCacheLimitsForTesting()
+            savedDecodedByteLimit = cache.decodedByteLimitForTesting()
             cache.removeAllForTesting()
         }
 
@@ -234,6 +239,9 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
                     maxEntries: savedLimits.maxEntries,
                     maxInputBytes: savedLimits.maxInputBytes
                 )
+            }
+            if let savedDecodedByteLimit {
+                cache.setDecodedByteLimitForTesting(savedDecodedByteLimit)
             }
             cache.removeAllForTesting()
         }
@@ -330,6 +338,29 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(remaining, 0)
         }
 
+        func testSessionSaveReadReusesUnchangedDocumentAndObservesTheNextRevision() async throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.removeAllForTesting()
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("session-save-\(UUID().uuidString)/workspace.json")
+            var model = WorkspaceModel(name: "Before", repoPaths: ["/synthetic/repo"])
+            let first = try DomainWorkspaceAuthorityClient.document(for: model, fileURL: fileURL)
+            let baseline = cache.digestDecodeStatsForTesting()
+            for _ in 0 ..< 3 {
+                let workspace = try await cache.documentPreparation.sessionWorkspace(from: first)
+                XCTAssertEqual(workspace.name, "Before")
+                XCTAssertEqual(workspace.registeredDocumentURL, fileURL.standardizedFileURL)
+            }
+            let reused = cache.digestDecodeStatsForTesting()
+            XCTAssertEqual(reused.misses - baseline.misses, 1, "An unchanged document decodes once")
+            XCTAssertEqual(reused.hits - baseline.hits, 2)
+
+            model.name = "After"
+            let second = try DomainWorkspaceAuthorityClient.document(for: model, fileURL: fileURL)
+            let updated = try await cache.documentPreparation.sessionWorkspace(from: second)
+            XCTAssertEqual(updated.name, "After")
+        }
+
         func testWorkspaceDocumentPreparationDecodesBatchOffMainThreadWithKnownDigest() async throws {
             let cache = WorkspaceFileDecodeCache.shared
             cache.removeAllForTesting()
@@ -420,38 +451,58 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(refreshed.failedIDs, [corruptID])
         }
 
-        func testRecoveryBackupBlockObserverSuppressesNoOpEmissionsWhenUnblocked() {
-            let blocks = CurrentValueSubject<[UUID: WorkspaceRecoveryBackupBlock], Never>([:])
-            let activeID = CurrentValueSubject<UUID?, Never>(nil)
-            let observer = WorkspaceRecoveryBackupBlockObserver(
-                initialBlock: nil,
-                blocksPublisher: blocks,
-                activeWorkspaceIDPublisher: activeID
+        func testRecoveryBackupBlockBannerSuppressesNoOpInvalidationsWhenUnblocked() throws {
+            _ = try WorkspaceTestProcessSandbox.validate()
+            let files = WorkspaceFilesViewModel()
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let api = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys),
+                keyManager: keys,
+                loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { false },
+                antigravityCLIInstalledProvider: { false },
+                devinRuntimeInstalledProvider: { false }
             )
-            var emissions = 0
-            let cancellable = observer.objectWillChange.sink { _ in
-                emissions += 1
+            defer { api.prepareForWindowClose() }
+            let prompt = PromptViewModel(
+                fileManager: files,
+                apiSettingsViewModel: api,
+                windowID: -1,
+                settingsManager: WindowSettingsManager(windowID: -1)
+            )
+            let manager = WorkspaceManagerViewModel(
+                fileManager: files,
+                promptViewModel: prompt,
+                performInitialWorkspaceActivation: false
+            )
+            defer { manager.prepareForWindowClose() }
+
+            let invalidations = OSAllocatedUnfairLock(initialState: 0)
+            @MainActor func observeActiveBlock() -> WorkspaceRecoveryBackupBlock? {
+                withObservationTracking {
+                    WorkspaceRecoveryBackupBlockBanner.activeBlock(in: manager)
+                } onChange: {
+                    invalidations.withLock { $0 += 1 }
+                }
             }
-            defer { cancellable.cancel() }
 
-            XCTAssertNil(observer.block)
-            XCTAssertEqual(emissions, 0)
+            XCTAssertNil(observeActiveBlock())
+            XCTAssertEqual(invalidations.withLock { $0 }, 0)
 
-            // Active workspace changes while no recovery block exists must never republish nil.
+            // Active workspace changes while no recovery block exists must never invalidate the banner.
             let firstID = UUID()
             let secondID = UUID()
-            activeID.send(firstID)
-            activeID.send(secondID)
-            activeID.send(nil)
-            blocks.send([:])
-            XCTAssertNil(observer.block)
+            manager.setActiveWorkspaceID(firstID)
+            manager.setActiveWorkspaceID(secondID)
+            manager.setActiveWorkspaceID(nil)
+            XCTAssertNil(WorkspaceRecoveryBackupBlockBanner.activeBlock(in: manager))
             XCTAssertEqual(
-                emissions,
+                invalidations.withLock { $0 },
                 0,
-                "Recovery backup observer must not emit spurious updates when the active block stays nil"
+                "Recovery backup banner must not invalidate when the active block stays nil"
             )
 
-            // Setting a real block for the active workspace must emit exactly once; repeating it must not re-emit.
+            // Setting a real block for the active workspace must invalidate once; repeating it must not re-invalidate.
             let draft = WorkspaceModel(id: firstID, name: "Blocked", repoPaths: [])
             let block = WorkspaceRecoveryBackupBlock(
                 workspaceID: firstID,
@@ -461,16 +512,17 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
                 draftStateVersion: 1,
                 baseDigest: nil
             )
-            activeID.send(firstID)
-            blocks.send([firstID: block])
-            blocks.send([firstID: block])
-            XCTAssertEqual(observer.block, block)
-            XCTAssertEqual(emissions, 1)
+            manager.setActiveWorkspaceID(firstID)
+            manager.setRecoveryBackupBlock(block, for: firstID)
+            XCTAssertEqual(invalidations.withLock { $0 }, 1)
+            XCTAssertEqual(observeActiveBlock(), block)
+            manager.setRecoveryBackupBlock(block, for: firstID)
+            XCTAssertEqual(invalidations.withLock { $0 }, 1)
 
-            // Switching to an unblocked workspace clears the banner once.
-            activeID.send(secondID)
-            XCTAssertNil(observer.block)
-            XCTAssertEqual(emissions, 2)
+            // Switching to an unblocked workspace invalidates once and clears the banner.
+            manager.setActiveWorkspaceID(secondID)
+            XCTAssertNil(WorkspaceRecoveryBackupBlockBanner.activeBlock(in: manager))
+            XCTAssertEqual(invalidations.withLock { $0 }, 2)
         }
 
         /// Decode failures must not be cached: a later decode of the same bad
@@ -680,6 +732,158 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             XCTAssertEqual(stats.entries, 1)
             XCTAssertEqual(stats.orderCount, 1)
             XCTAssertEqual(stats.inputBytes, bytes.count)
+        }
+
+        /// Re-loading the same workspace file after its fingerprint changes must
+        /// prune superseded keys for that path instead of retaining every historical
+        /// `WorkspaceModel` generation in `cachedWorkspacesByKey`.
+        func testLoadWorkspacePrunesSupersededFingerprintForSamePath() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            let fixture = WorkspaceProjectionDecodeFixture(workload: .ordinary)
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("decode-cache-prune-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let fileURL = dir.appendingPathComponent("workspace.json")
+
+            let rev1Bytes = try fixture.bytes(revision: 1)
+            try rev1Bytes.write(to: fileURL, options: .atomic)
+            let first = try cache.loadWorkspace(at: fileURL)
+            XCTAssertFalse(first.cacheHit)
+            XCTAssertEqual(cache.fileCacheStatsForTesting().entries, 1)
+
+            // Mutate file size and mtime so the metadata key changes.
+            var rev2Model = fixture.model(revision: 2)
+            rev2Model.composeTabs[0].promptText += String(repeating: "x", count: 512)
+            let rev2Bytes = try JSONEncoder().encode(rev2Model)
+            try rev2Bytes.write(to: fileURL, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(10)],
+                ofItemAtPath: fileURL.path
+            )
+
+            let second = try cache.loadWorkspace(at: fileURL)
+            XCTAssertFalse(second.cacheHit)
+            XCTAssertNotEqual(first.cacheKey, second.cacheKey)
+            let fileStats = cache.fileCacheStatsForTesting()
+            XCTAssertEqual(fileStats.entries, 1, "Superseded fingerprint for the same path must be pruned on insert")
+            XCTAssertEqual(fileStats.orderCount, 1)
+        }
+
+        /// Combined decoded-heap-cost LRU must bound BOTH `cachedWorkspacesByKey`
+        /// and `cachedDecodesByDigest` even when raw JSON input bytes fit comfortably
+        /// inside the input-byte budget.
+        func testCombinedDecodedByteBudgetBoundsBothFileAndDigestTiers() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("decode-cache-budget-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            func makeTabHeavyWorkspace(seed: Int) -> WorkspaceModel {
+                let tabs = (0 ..< 25).map { idx -> ComposeTabState in
+                    let slices = Dictionary(uniqueKeysWithValues: (0 ..< 10).map { fileIdx in
+                        ("src/file_\(idx)_\(fileIdx).swift", [LineRange(start: 1, end: 20), LineRange(start: 30, end: 50)])
+                    })
+                    return ComposeTabState(
+                        name: "Tab-\(seed)-\(idx)",
+                        selection: StoredSelection(selectedPaths: ["src/a_\(idx).swift"], slices: slices),
+                        promptText: "Prompt \(seed)-\(idx)"
+                    )
+                }
+                return WorkspaceModel(name: "Heavy-\(seed)", repoPaths: ["/tmp/repo-\(seed)"], composeTabs: tabs)
+            }
+
+            let model1 = makeTabHeavyWorkspace(seed: 1)
+            let bytes1 = try JSONEncoder().encode(model1)
+            let singleCost = WorkspaceFileDecodeCache.estimatedDecodedHeapBytes(for: model1, inputByteCount: bytes1.count)
+            XCTAssertGreaterThan(singleCost, bytes1.count, "Decoded heap cost should reflect expanded tab/slice structures")
+
+            // Allow room for at most one heavy workspace across both tiers combined.
+            let budget = singleCost + singleCost / 2
+            cache.setDecodeCacheLimitsForTesting(maxEntries: 100, maxInputBytes: .max)
+            cache.setDecodedByteLimitForTesting(budget)
+
+            let fileURL = dir.appendingPathComponent("workspace.json")
+            try bytes1.write(to: fileURL, options: .atomic)
+            _ = try cache.loadWorkspace(at: fileURL)
+
+            let model2 = makeTabHeavyWorkspace(seed: 2)
+            let bytes2 = try JSONEncoder().encode(model2)
+            _ = try WorkspaceFileDecodeCache.decodeWorkspace(documentBytes: bytes2)
+
+            XCTAssertLessThanOrEqual(cache.combinedDecodedBytesForTesting(), budget)
+            let totalEntries = cache.fileCacheStatsForTesting().entries + cache.digestDecodeStatsForTesting().entries
+            XCTAssertLessThanOrEqual(totalEntries, 1)
+        }
+
+        func testOversizedLegacyWorkspaceRetainsTabIdentityUntilNormalizationFinishes() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.setDecodedByteLimitForTesting(1)
+            var legacy = WorkspaceProjectionDecodeFixture(workload: .ordinary).model(revision: 1)
+            legacy.composeTabs = []
+            legacy.activeComposeTabID = nil
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("normalization-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let url = dir.appendingPathComponent("workspace.json")
+            try JSONEncoder().encode(legacy).write(to: url, options: .atomic)
+
+            var first = try cache.loadWorkspace(at: url)
+            var competitor = try cache.loadWorkspace(at: url)
+            let id = try XCTUnwrap(first.workspace.activeComposeTabID)
+            XCTAssertNotEqual(competitor.workspace.activeComposeTabID, id)
+            XCTAssertTrue(first.normalizationRequiresSave)
+            XCTAssertEqual(cache.combinedDecodedBytesForTesting(), 0)
+            let claimID = try XCTUnwrap(cache.claimNormalizationSave(for: &first))
+            XCTAssertNil(cache.claimNormalizationSave(for: &competitor))
+            XCTAssertEqual(competitor.workspace.activeComposeTabID, id)
+            XCTAssertTrue(competitor.cacheHit)
+            let second = try cache.loadWorkspace(at: url)
+            XCTAssertEqual(second.cacheKey, first.cacheKey)
+            XCTAssertEqual(second.workspace.activeComposeTabID, id)
+            XCTAssertEqual(second.workspace.composeTabs.map(\.id), [id])
+            cache.finishNormalizationSave(for: first.cacheKey, claimID: claimID)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: first.cacheKey, claimID: claimID))
+            XCTAssertEqual(cache.combinedDecodedBytesForTesting(), 0)
+            let after = try cache.loadWorkspace(at: url)
+            XCTAssertFalse(after.cacheHit)
+            XCTAssertNotEqual(after.workspace.activeComposeTabID, id)
+        }
+
+        /// Evicting LRU entries under tight cache limits must not drop an active
+        /// normalization-save claim, and `finishNormalizationSave` must reclaim its
+        /// file-cache accounting cleanly.
+        func testEvictionPreservesScheduledNormalizationSaveClaim() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            let fixture = WorkspaceProjectionDecodeFixture(workload: .ordinary)
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("decode-cache-norm-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let fileURL = dir.appendingPathComponent("workspace.json")
+
+            let rev1Bytes = try fixture.bytes(revision: 1)
+            try rev1Bytes.write(to: fileURL, options: .atomic)
+            var loaded = try cache.loadWorkspace(at: fileURL)
+            let claimID = try XCTUnwrap(cache.claimNormalizationSave(for: &loaded))
+
+            cache.setDecodeCacheLimitsForTesting(maxEntries: 2, maxInputBytes: .max)
+            _ = try fixture.decode(fixture.bytes(revision: 2))
+            _ = try fixture.decode(fixture.bytes(revision: 3))
+
+            XCTAssertTrue(cache.isNormalizationSaveClaimed(for: loaded.cacheKey, claimID: claimID))
+            cache.invalidate(url: fileURL)
+            var reloaded = try cache.loadWorkspace(at: fileURL)
+            XCTAssertEqual(reloaded.cacheKey, loaded.cacheKey)
+            let replacement = try XCTUnwrap(cache.claimNormalizationSave(for: &reloaded))
+            cache.finishNormalizationSave(for: loaded.cacheKey, claimID: claimID)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: loaded.cacheKey, claimID: claimID))
+            XCTAssertTrue(cache.isNormalizationSaveClaimed(for: reloaded.cacheKey, claimID: replacement))
+            cache.finishNormalizationSave(for: reloaded.cacheKey, claimID: replacement)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: reloaded.cacheKey, claimID: replacement))
+            XCTAssertEqual(cache.fileCacheStatsForTesting().entries, 0)
+            XCTAssertEqual(cache.fileCacheStatsForTesting().decodedBytes, 0)
         }
     }
 #endif

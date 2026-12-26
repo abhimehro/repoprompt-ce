@@ -77,30 +77,26 @@ func agentContextDrawerEmptyState(fontPreset: FontScalePreset, icon: String, tit
 
 struct AgentContextControlDrawerView: View {
     let drawerStore: AgentContextDrawerUIStore
-    @ObservedObject var detailStore: AgentContextDrawerDetailStore
+    let detailStore: AgentContextDrawerDetailStore
     let isPresented: Bool
-    @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject var runtimeVM: AgentRuntimeSidebarViewModel
+    @Bindable var promptManager: PromptViewModel
+    let runtimeVM: AgentRuntimeSidebarViewModel
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let oracleViewModel: OracleViewModel
     let selectionCoordinator: WorkspaceSelectionCoordinator
-    @ObservedObject var fileBrowseModel: AgentContextFileBrowseModel
+    let fileBrowseModel: AgentContextFileBrowseModel
     let windowID: Int
     let currentTabID: UUID?
     let activeAgentSessionID: UUID?
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @StateObject private var modelCoordinator = AgentSelectedFilesModelCoordinator()
+    @State private var modelCoordinator = AgentSelectedFilesModelCoordinator()
     @State private var hoveredTab: AgentContextDrawerUIStore.Tab?
     @State private var observedSwitchKey: AgentContextDrawerSwitchKey?
     @State private var selectedFilesBlankingIdentity: AgentSelectedFilesModelIdentity?
     @State private var tokenBlankingSelection: StoredSelection?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var exportContext: AgentContextExportViewContext {
         AgentContextExportViewContext(
@@ -461,6 +457,8 @@ struct AgentContextControlDrawerView: View {
             AgentContextDrawerBuilderTab(
                 contextBuilderAgentVM: contextBuilderAgentVM,
                 oracleViewModel: oracleViewModel,
+                planningModelName: $promptManager.planningModelName,
+                availableModels: promptManager.availableModels,
                 windowID: windowID
             )
         case .prompt:

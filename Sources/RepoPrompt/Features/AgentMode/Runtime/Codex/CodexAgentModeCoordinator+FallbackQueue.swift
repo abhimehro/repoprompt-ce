@@ -45,6 +45,11 @@ extension CodexAgentModeCoordinator {
         {
             return .queuedFallback(queueID: submission.queueID, reason: reason)
         }
+        if case let .mcp(attemptID) = submission.origin,
+           !session.codexSteerAckTracker.canDispatch(attemptID: attemptID)
+        {
+            return .cancelled
+        }
         if var attempt = session.oversight.pendingAutoWake, attempt.isPeriodic,
            attempt.phase == .dispatching
         {
@@ -386,7 +391,7 @@ extension CodexAgentModeCoordinator {
                 && session.codexControllerGeneration == head.originControllerGeneration
                 && session.codexConversationID == head.originThreadID
         }
-        if session.codexNeedsReconnect || compactedCodexThread(for: session) != nil {
+        if session.codexNeedsReconnect || compactedCodexThread(for: session) != nil || session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults) {
             guard ownsFallbackDispatch() else {
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                     for: session,
@@ -445,6 +450,7 @@ extension CodexAgentModeCoordinator {
             guard !Task.isCancelled,
                   head.stopFence?.permitsStart(of: session) ?? true,
                   !session.codexNeedsReconnect,
+                  !session.codexContextWindowRequiresReconnect(defaults: preferenceDefaults),
                   compactedCodexThread(for: session) == nil,
                   let reconnectedController = session.codexController,
                   reconnectedController.hasActiveThread,
@@ -523,7 +529,6 @@ extension CodexAgentModeCoordinator {
             session: session,
             dispatchID: promptDispatchID
         )
-        defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
         let requiredLaneUnavailable = monitoring?.mustAbortDispatch == true
             || (monitoring == nil && AgentSessionLinkExecutionRuntime.dispatchRequiresLaneBatch(session, promptDispatchID))
         guard !requiredLaneUnavailable else {
@@ -534,10 +539,9 @@ extension CodexAgentModeCoordinator {
             await failCodexFallbackDispatch(session: session, entry: head, message: nil)
             return false
         }
-        session.noteAcceptedTaskInput() // Fallback replay on reused/new ownership remains ordinary.
         await controller.prepareUserTurnPermissions()
         let inputProof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
-        // Managed metadata and quiet qualification can suspend too, even without local input.
+        // Managed metadata proof can suspend too, even without local input.
         guard ownsFallbackDispatch()
         else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
@@ -600,18 +604,17 @@ extension CodexAgentModeCoordinator {
                     attachments: head.attachments,
                     model: head.model,
                     reasoningEffort: head.reasoningEffort,
-                    serviceTier: head.serviceTier
+                    serviceTier: head.serviceTier, isolation: #isolation
                 ) {
-                    guard let claim = carryingClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
                     guard ownsFallbackDispatch(), !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
                           head.stopFence?.permitsStart(of: session) ?? true, reconnectLaunchInput?.isCurrent(for: session) != false,
                           session.codexControllerFeatureState?.computerUseEnabled != true, let linkExecutionRuntime,
                           linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification)
                     else { throw CancellationError() }
-                    carryingClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
-                        for: session, dispatchID: promptDispatchID, claim: claim, proof: inputProof
+                    let retry = try AgentSessionProviderInputRuntime.codexStartRetryText(
+                        head.providerText, session: session, dispatchID: promptDispatchID, links: linkExecutionRuntime,
+                        claim: &carryingClaim, proof: inputProof, disclosedLocalInputs: released?.disclosedLocalInputs == true
                     )
-                    let retry = AgentSessionLinkPromptComposer.decorated(head.providerText, with: carryingClaim)
                     return oracle?.decorating(retry) ?? retry
                 }
             }

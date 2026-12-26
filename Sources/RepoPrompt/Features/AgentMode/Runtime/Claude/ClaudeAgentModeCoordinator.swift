@@ -20,8 +20,7 @@ final class ClaudeAgentModeCoordinator {
     /// Closure that waits until the given runID has zero active MCP tool executions.
     /// Throws `CancellationError` if the calling Task is cancelled.
     typealias MCPToolIdleWaiter = (_ runID: UUID) async throws -> Void
-    typealias MCPToolEndedCountProvider = (_ runID: UUID) -> Int
-    typealias MCPActiveToolQuery = (_ runID: UUID) -> Bool
+    typealias MCPRunActivityProvider = (_ runID: UUID) -> MCPToolExecutionRuntime.RunActivity
     typealias ActiveAgentRunWaitQuery = (_ runID: UUID) -> Bool
 
     struct CooperativeSteeringContext: Equatable {
@@ -204,8 +203,7 @@ final class ClaudeAgentModeCoordinator {
     private let workspacePathProvider: (AgentTabSession) throws -> String?
     private let claudeControllerFactory: ClaudeControllerFactory
     private let awaitNoActiveMCPTools: MCPToolIdleWaiter?
-    private let toolEndedCount: MCPToolEndedCountProvider
-    private let hasActiveMCPTools: MCPActiveToolQuery
+    private let mcpRunActivity: MCPRunActivityProvider
     private let hasActiveChildAgentRunWaits: ActiveAgentRunWaitQuery
     private let steeringInterruptSafePointTimeoutSeconds: TimeInterval
     let autoEffortConfigurationProvider: @MainActor () -> AutoEffortConfiguration
@@ -234,8 +232,7 @@ final class ClaudeAgentModeCoordinator {
         workspacePathProvider: @escaping (AgentTabSession) throws -> String?,
         claudeControllerFactory: ClaudeControllerFactory? = nil,
         awaitNoActiveMCPTools: MCPToolIdleWaiter? = nil,
-        toolEndedCount: @escaping MCPToolEndedCountProvider = { _ in 0 },
-        hasActiveMCPTools: @escaping MCPActiveToolQuery = { _ in false },
+        mcpRunActivity: @escaping MCPRunActivityProvider = { _ in .init(endedCount: 0, hasActiveTools: false) },
         hasActiveChildAgentRunWaits: @escaping ActiveAgentRunWaitQuery = { _ in false },
         steeringInterruptSafePointTimeoutSeconds: TimeInterval = 2.0,
         autoEffortConfigurationProvider: @escaping @MainActor () -> AutoEffortConfiguration = { GlobalSettingsStore.shared.autoEffortConfiguration() },
@@ -246,8 +243,7 @@ final class ClaudeAgentModeCoordinator {
         self.workspacePathProvider = workspacePathProvider
         self.claudeControllerFactory = claudeControllerFactory ?? Self.makeDefaultController
         self.awaitNoActiveMCPTools = awaitNoActiveMCPTools
-        self.toolEndedCount = toolEndedCount
-        self.hasActiveMCPTools = hasActiveMCPTools
+        self.mcpRunActivity = mcpRunActivity
         self.hasActiveChildAgentRunWaits = hasActiveChildAgentRunWaits
         self.steeringInterruptSafePointTimeoutSeconds = steeringInterruptSafePointTimeoutSeconds
         self.autoEffortConfigurationProvider = autoEffortConfigurationProvider
@@ -523,12 +519,10 @@ final class ClaudeAgentModeCoordinator {
         if let id = status.sessionID, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updateProviderSessionIDIfNeeded(id, for: session)
         }
-        if let controller = session.claudeController, status.supportsCooperativeSteering {
-            session.claudeCooperativeSteeringControllerID = ObjectIdentifier(controller as AnyObject)
-        } else {
-            session.claudeCooperativeSteeringControllerID = nil
-        }
+        session.claudeCooperativeSteeringControllerID = status.supportsCooperativeSteering
+            ? session.claudeController.map { ObjectIdentifier($0 as AnyObject) } : nil
         session.claudeAutoCompactWindowTokens = status.autoCompactWindowTokens
+        ClaudeDiscoveredModelStore.current.accept(status.initializeResponse, for: session.selectedAgent)
         guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
         return ClaudeContextUsageEstimator.reconcileContextWindow(session: session, createsUsage: true)
     }
@@ -617,40 +611,17 @@ final class ClaudeAgentModeCoordinator {
     }
 
     func bindingTerminalObservations(
-        _ binding: AgentRunTerminalSessionBinding, session: AgentTabSession,
-        owner: AgentRunOwnership, runID: UUID
-    ) -> AgentRunTerminalSessionBinding {
-        var binding = binding
-        if let listener = controllerListeners[session.tabID] {
-            let installation = listener.installationWitness
-            binding.hooks.deferQueuedFollowUp = { [weak listener, weak session] revision in
-                guard let listener, let session, listener.hasInstallation(installation), revision.ownership == owner else { return false }
-                return listener.deferFollowUps(session.pendingInstructions, after: revision.commitID)
-            }
-        }
-        #if DEBUG
-            if session.test_flushQuietToolObservations != nil { return binding }
-        #endif
-        binding.hooks.flushQuietToolObservations = { [weak self, weak session] in
-            guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
-                  session.quietLedger.acceptedDeclarationInvocationID(owner: owner) != nil,
-                  !hasActiveMCPTools(runID),
-                  !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID),
-                  let handler = toolHandlerByTabID[session.tabID] else { return false }
-            // Returned MCP calls may have enqueued their first host callback without delivering it.
-            // Drain that existing FIFO before requiring its exact native/host join at the second cut.
-            await handler.waitForPendingEventDeliveries()
-            return true
-        }
-        binding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
-            guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
-                  let id = session.quietLedger.acceptedDeclarationInvocationID(owner: owner),
-                  !hasActiveMCPTools(runID),
-                  !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID),
-                  let handler = toolHandlerByTabID[session.tabID] else { return false }
-            return handler.hasCompleteExactAssociation(hostInvocationID: id, owner: owner, session: session)
-                && session.quietLedger.declarationMaySeal(owner: owner, canonicalInvocations: [id])
-        }
+        _ binding: any AgentRunTerminalSessionBinding, session: AgentTabSession,
+        owner: AgentRunOwnership, runID _: UUID
+    ) -> any AgentRunTerminalSessionBinding {
+        let listener = controllerListeners[session.tabID]
+        let installation = listener?.installationWitness
+        binding.terminalObservations = ClaudeTerminalObservationDelegate(
+            session: session,
+            listener: listener,
+            installation: installation,
+            owner: owner
+        )
         return binding
     }
 
@@ -739,7 +710,7 @@ final class ClaudeAgentModeCoordinator {
                   let runID = session.runID, let owner = session.activeRunOwnership
             else { return }
             for receipt in approvalReceipts {
-                _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
+                _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { @MainActor appliedMode in
                     guard self.sessionOwnsClaudeController(controller, for: session),
                           session.pendingApproval(matching: .claudeControl(receipt)) != nil,
                           session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
@@ -1305,85 +1276,88 @@ final class ClaudeAgentModeCoordinator {
     ) async -> SteeringInterruptSafePointResult {
         let effectiveTimeoutSeconds = timeoutSeconds ?? steeringInterruptSafePointTimeoutSeconds
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(effectiveTimeoutSeconds * 1000)))
+        let isCurrent: @MainActor () -> Bool = {
+            !Task.isCancelled && session.runID == runID && session.runState.isActive
+        }
         while true {
-            guard session.runID == runID, session.runState.isActive else {
-                return .cancelled
-            }
+            guard isCurrent() else { return .cancelled }
 
             do {
                 if let awaitNoActiveMCPTools {
                     let reachedLocalIdle = try await awaitOperationUntilDeadline(deadline: deadline) {
                         try await awaitNoActiveMCPTools(runID)
                     }
+                    guard isCurrent() else { return .cancelled }
                     guard reachedLocalIdle else {
                         let snapshot = handler.explicitProviderToolResultAckSnapshot(for: runID)
-                        let localCount = toolEndedCount(runID)
-                        let stillActive = hasActiveMCPTools(runID) || hasActiveChildAgentRunWaits(runID)
-                        logSteeringInterruptSafePointTimeout(
+                        let activity = mcpRunActivity(runID)
+                        let localCount = activity.endedCount
+                        let stillActive = activity.hasActiveTools || hasActiveChildAgentRunWaits(runID)
+                        return steeringInterruptTimeout(
                             runID: runID,
                             snapshot: snapshot,
                             localCount: localCount,
                             stillActive: stillActive
                         )
-                        return .timedOut(snapshot: snapshot, localCount: localCount, stillActive: stillActive)
                     }
                 }
 
-                let requiredAckCount = toolEndedCount(runID)
+                let requiredAckCount = mcpRunActivity(runID).endedCount
                 let reachedAckParity = try await awaitOperationUntilDeadline(deadline: deadline) {
                     try await handler.awaitExplicitProviderToolResultAcks(
                         for: runID,
                         atLeast: requiredAckCount
                     )
                 }
+                // Let queued provider events settle before the final check. A worker may
+                // finish another call or the session can change while we are suspended.
+                if reachedAckParity { await Task.yield() }
+                guard isCurrent() else { return .cancelled }
                 let snapshot = handler.explicitProviderToolResultAckSnapshot(for: runID)
-                let currentLocalCount = toolEndedCount(runID)
-                let ordinaryMCPActive = hasActiveMCPTools(runID)
                 let childWaitActive = hasActiveChildAgentRunWaits(runID)
-                let stillActive = ordinaryMCPActive || childWaitActive
+                let activity = mcpRunActivity(runID)
+                let currentLocalCount = activity.endedCount
+                let stillActive = activity.hasActiveTools || childWaitActive
 
                 guard reachedAckParity else {
-                    logSteeringInterruptSafePointTimeout(
+                    return steeringInterruptTimeout(
                         runID: runID,
                         snapshot: snapshot,
                         localCount: currentLocalCount,
                         stillActive: stillActive
                     )
-                    return .timedOut(snapshot: snapshot, localCount: currentLocalCount, stillActive: stillActive)
                 }
 
                 if !stillActive,
                    currentLocalCount == requiredAckCount,
                    snapshot.ackCount >= requiredAckCount
                 {
-                    await Task.yield()
                     return .ready
                 }
 
                 guard ContinuousClock.now < deadline else {
-                    logSteeringInterruptSafePointTimeout(
+                    return steeringInterruptTimeout(
                         runID: runID,
                         snapshot: snapshot,
                         localCount: currentLocalCount,
                         stillActive: stillActive
                     )
-                    return .timedOut(snapshot: snapshot, localCount: currentLocalCount, stillActive: stillActive)
                 }
                 try await Task.sleep(nanoseconds: 25_000_000)
             } catch is CancellationError {
                 return .cancelled
             } catch {
                 let snapshot = handler.explicitProviderToolResultAckSnapshot(for: runID)
-                let localCount = toolEndedCount(runID)
-                let stillActive = hasActiveMCPTools(runID) || hasActiveChildAgentRunWaits(runID)
-                logSteeringInterruptSafePointTimeout(
+                let activity = mcpRunActivity(runID)
+                let localCount = activity.endedCount
+                let stillActive = activity.hasActiveTools || hasActiveChildAgentRunWaits(runID)
+                return steeringInterruptTimeout(
                     runID: runID,
                     snapshot: snapshot,
                     localCount: localCount,
                     stillActive: stillActive,
                     error: error
                 )
-                return .timedOut(snapshot: snapshot, localCount: localCount, stillActive: stillActive)
             }
         }
     }
@@ -1408,13 +1382,13 @@ final class ClaudeAgentModeCoordinator {
         }
     }
 
-    private func logSteeringInterruptSafePointTimeout(
+    private func steeringInterruptTimeout(
         runID: UUID,
         snapshot: ClaudeAgentToolTrackingHandler.ExplicitProviderToolResultAckSnapshot,
         localCount: Int,
         stillActive: Bool,
         error: Error? = nil
-    ) {
+    ) -> SteeringInterruptSafePointResult {
         let recent = snapshot.recentObservations.map { observation in
             "\(observation.toolName)#\(observation.invocationID?.uuidString ?? "nil"):\(observation.reason):\(observation.ackCountAfterEvent)"
         }.joined(separator: ", ")
@@ -1422,5 +1396,32 @@ final class ClaudeAgentModeCoordinator {
         Self.logger.error(
             "Claude steering safe-point timed out runID=\(runID.uuidString, privacy: .public) localCount=\(localCount) ackCount=\(snapshot.ackCount) stillActive=\(stillActive) trackedRunID=\(snapshot.trackedRunID?.uuidString ?? "nil", privacy: .public) recent=\(recent, privacy: .public) error=\(errorDescription, privacy: .public)"
         )
+        return .timedOut(snapshot: snapshot, localCount: localCount, stillActive: stillActive)
+    }
+}
+
+@MainActor
+private final class ClaudeTerminalObservationDelegate: AgentRunTerminalObservationDelegate {
+    private weak var session: AgentTabSession?
+    private weak var listener: ClaudeControllerEventListener?
+    private let installation: UUID?
+    private let owner: AgentRunOwnership
+
+    init(
+        session: AgentTabSession,
+        listener: ClaudeControllerEventListener?,
+        installation: UUID?,
+        owner: AgentRunOwnership
+    ) {
+        self.session = session
+        self.listener = listener
+        self.installation = installation
+        self.owner = owner
+    }
+
+    func deferQueuedFollowUp(_ revision: AgentRunTerminalCommitRevision) -> Bool {
+        guard let listener, let installation, let session,
+              listener.hasInstallation(installation), revision.ownership == owner else { return false }
+        return listener.deferFollowUps(session.pendingInstructions, after: revision.commitID)
     }
 }
